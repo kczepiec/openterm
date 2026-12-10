@@ -32,8 +32,9 @@ gh auth status >/dev/null 2>&1 || die "gh is not logged in (run: gh auth login)"
 [[ -z "$(git status --porcelain)" ]] || die "Working tree is not clean — commit first"
 
 set -a; source "$NOTARY_ENV"; set +a
-[[ -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY:-}" ]] || die "APPLE_API_ISSUER and APPLE_API_KEY must be set in $NOTARY_ENV"
-[[ -z "${APPLE_API_KEY_PATH:-}" || -f "$APPLE_API_KEY_PATH" ]] || die "APPLE_API_KEY_PATH does not exist: $APPLE_API_KEY_PATH"
+[[ -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_PATH:-}" ]] \
+  || die "APPLE_API_ISSUER, APPLE_API_KEY and APPLE_API_KEY_PATH must be set in $NOTARY_ENV"
+[[ -f "$APPLE_API_KEY_PATH" ]] || die "APPLE_API_KEY_PATH does not exist: $APPLE_API_KEY_PATH"
 
 if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   APPLE_SIGNING_IDENTITY="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
@@ -82,7 +83,7 @@ spctl --assess --type execute "$BUNDLE/macos/OpenTerm.app" || die "Gatekeeper re
 
 DMG_SRC="$(ls "$BUNDLE/dmg/"OpenTerm_*"_${ARCH}.dmg")"
 step "Notarizing the disk image"
-xcrun notarytool submit "$DMG_SRC" --key "${APPLE_API_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_${APPLE_API_KEY}.p8}" \
+xcrun notarytool submit "$DMG_SRC" --key "$APPLE_API_KEY_PATH" \
   --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
 xcrun stapler staple "$DMG_SRC"
 

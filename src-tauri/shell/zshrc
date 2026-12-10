@@ -1,0 +1,11 @@
+# Auri shell integration: restores the user's ZDOTDIR, sources their .zshrc, then installs the hooks.
+ZDOTDIR="$AURI_USER_ZDOTDIR"
+# /etc/zshrc (macOS) derives HISTFILE from ZDOTDIR, which still pointed at this directory
+if [[ "$HISTFILE" == "$AURI_ZDOTDIR"/* ]]; then
+  HISTFILE="$AURI_USER_ZDOTDIR/${HISTFILE:t}"
+fi
+[[ -f "$AURI_USER_ZDOTDIR/.zshrc" ]] && builtin source "$AURI_USER_ZDOTDIR/.zshrc"
+builtin source "$AURI_ZDOTDIR/auri.zsh"
+# the user's original ZDOTDIR was unset when it equals $HOME
+[[ "$ZDOTDIR" == "$AURI_ZDOTDIR" || "$ZDOTDIR" == "$HOME" ]] && builtin unset ZDOTDIR
+builtin unset AURI_ZDOTDIR AURI_USER_ZDOTDIR

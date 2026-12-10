@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Local release for OpenTerm. Builds the app, signs it with your Developer ID, notarizes and
+# staples it, signs the updater archive, writes latest.json (the updater manifest) and
+# publishes everything as a GitHub release. Run by hand, from a clean git tree:
+#
+#   scripts/release.sh                      # release the version already in package.json
+#   scripts/release.sh 0.2.0                # bump to 0.2.0 first (commits the bump)
+#   scripts/release.sh 0.2.0 "What's new"   # with release notes
+#
+# One-time setup (see README → Releasing):
+#   ~/.tauri/openterm.key         updater signing key  (npx tauri signer generate -w ~/.tauri/openterm.key)
+#   ~/.tauri/openterm-notary.env  App Store Connect API key for notarization:
+#                                   APPLE_API_ISSUER=<issuer id>
+#                                   APPLE_API_KEY=<key id>
+#                                   APPLE_API_KEY_PATH=$HOME/.appstoreconnect/private_keys/AuthKey_<key id>.p8
+#   A "Developer ID Application" certificate in your login keychain.
+set -euo pipefail
+
+REPO="kczepiec/openterm"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+KEY_FILE="${TAURI_SIGNING_PRIVATE_KEY_FILE:-$HOME/.tauri/openterm.key}"
+NOTARY_ENV="${OPENTERM_NOTARY_ENV:-$HOME/.tauri/openterm-notary.env}"
+cd "$ROOT"
+
+die() { echo "✗ $*" >&2; exit 1; }
+step() { echo "→ $*"; }
+
+# ---- preflight ----
+[[ -f "$KEY_FILE" ]] || die "Updater signing key not found: $KEY_FILE"
+[[ -f "$NOTARY_ENV" ]] || die "Notarization credentials not found: $NOTARY_ENV (see README → Releasing)"
+gh auth status >/dev/null 2>&1 || die "gh is not logged in (run: gh auth login)"
+[[ -z "$(git status --porcelain)" ]] || die "Working tree is not clean — commit first"
+
+set -a; source "$NOTARY_ENV"; set +a
+[[ -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY:-}" ]] || die "APPLE_API_ISSUER and APPLE_API_KEY must be set in $NOTARY_ENV"
+[[ -z "${APPLE_API_KEY_PATH:-}" || -f "$APPLE_API_KEY_PATH" ]] || die "APPLE_API_KEY_PATH does not exist: $APPLE_API_KEY_PATH"
+
+if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  APPLE_SIGNING_IDENTITY="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
+fi
+[[ -n "$APPLE_SIGNING_IDENTITY" ]] || die "No 'Developer ID Application' certificate in the keychain"
+export APPLE_SIGNING_IDENTITY
+
+# ---- version ----
+if [[ $# -ge 1 && -n "$1" ]]; then
+  NEW="$1"
+  [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Version must look like X.Y.Z, e.g. 0.2.0"
+  node -e '
+    const fs = require("fs"), v = process.argv[1];
+    for (const f of ["package.json", "src-tauri/tauri.conf.json"]) {
+      const j = JSON.parse(fs.readFileSync(f, "utf8")); j.version = v;
+      fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
+    }' "$NEW"
+  sed -i '' -E "1,/^version = /s/^version = \".*\"/version = \"$NEW\"/" src-tauri/Cargo.toml
+  (cd src-tauri && cargo update -p auri --offline >/dev/null 2>&1 || cargo generate-lockfile >/dev/null)
+  npm install --package-lock-only --ignore-scripts >/dev/null
+  git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+  git commit -m "Release v$NEW"
+fi
+VERSION="$(node -p 'require("./package.json").version')"
+TAG="v$VERSION"
+NOTES="${2:-OpenTerm $VERSION}"
+gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 && die "Release $TAG already exists"
+
+case "$(uname -m)" in
+  arm64) ARCH=aarch64 ;;
+  x86_64) ARCH=x86_64 ;;
+  *) die "Unsupported architecture: $(uname -m)" ;;
+esac
+
+# ---- build, sign, notarize ----
+step "Building OpenTerm $VERSION ($ARCH), signed as: $APPLE_SIGNING_IDENTITY"
+export TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY_FILE")"
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+npm run tauri build -- --bundles app,dmg
+
+BUNDLE="src-tauri/target/release/bundle"
+step "Verifying signature and notarization"
+codesign --verify --deep --strict "$BUNDLE/macos/OpenTerm.app"
+xcrun stapler validate "$BUNDLE/macos/OpenTerm.app" >/dev/null || die "The app is not stapled — notarization failed"
+spctl --assess --type execute "$BUNDLE/macos/OpenTerm.app" || die "Gatekeeper rejects the app"
+
+DMG_SRC="$(ls "$BUNDLE/dmg/"OpenTerm_*"_${ARCH}.dmg")"
+step "Notarizing the disk image"
+xcrun notarytool submit "$DMG_SRC" --key "${APPLE_API_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_${APPLE_API_KEY}.p8}" \
+  --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
+xcrun stapler staple "$DMG_SRC"
+
+# ---- assets ----
+OUT="src-tauri/target/release-assets/$TAG"
+rm -rf "$OUT" && mkdir -p "$OUT"
+APP_TGZ="OpenTerm_${VERSION}_${ARCH}.app.tar.gz"
+DMG="OpenTerm_${VERSION}_${ARCH}.dmg"
+cp "$BUNDLE/macos/OpenTerm.app.tar.gz" "$OUT/$APP_TGZ"
+cp "$BUNDLE/macos/OpenTerm.app.tar.gz.sig" "$OUT/$APP_TGZ.sig"
+cp "$DMG_SRC" "$OUT/$DMG"
+
+node -e '
+  const fs = require("fs");
+  const [out, version, notes, arch, tgz, repo, tag] = process.argv.slice(1);
+  const manifest = {
+    version, notes, pub_date: new Date().toISOString(),
+    platforms: { [`darwin-${arch}`]: {
+      signature: fs.readFileSync(`${out}/${tgz}.sig`, "utf8").trim(),
+      url: `https://github.com/${repo}/releases/download/${tag}/${tgz}`,
+    } },
+  };
+  fs.writeFileSync(`${out}/latest.json`, JSON.stringify(manifest, null, 2) + "\n");
+' "$OUT" "$VERSION" "$NOTES" "$ARCH" "$APP_TGZ" "$REPO" "$TAG"
+
+# ---- publish ----
+step "Publishing $TAG to github.com/$REPO"
+git tag -a "$TAG" -m "OpenTerm $VERSION" 2>/dev/null || true
+git push origin HEAD "$TAG"
+gh release create "$TAG" -R "$REPO" --title "OpenTerm $VERSION" --notes "$NOTES" \
+  "$OUT/$DMG" "$OUT/$APP_TGZ" "$OUT/$APP_TGZ.sig" "$OUT/latest.json"
+
+echo "✓ Done: https://github.com/$REPO/releases/tag/$TAG"
+echo "  Manifest: https://github.com/$REPO/releases/latest/download/latest.json"

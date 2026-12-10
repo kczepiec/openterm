@@ -1,0 +1,7 @@
+# Auri shell integration: forwards to the user's real .zprofile.
+if [[ -n "$AURI_USER_ZDOTDIR" && -f "$AURI_USER_ZDOTDIR/.zprofile" ]]; then
+  ZDOTDIR="$AURI_USER_ZDOTDIR"
+  builtin source "$AURI_USER_ZDOTDIR/.zprofile"
+  AURI_USER_ZDOTDIR="$ZDOTDIR"
+  ZDOTDIR="$AURI_ZDOTDIR"
+fi

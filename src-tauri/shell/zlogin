@@ -1,0 +1,5 @@
+# Auri shell integration: forwards to the user's real .zlogin (only reached if .zshrc did not restore ZDOTDIR).
+if [[ -n "$AURI_USER_ZDOTDIR" && -f "$AURI_USER_ZDOTDIR/.zlogin" ]]; then
+  ZDOTDIR="$AURI_USER_ZDOTDIR"
+  builtin source "$AURI_USER_ZDOTDIR/.zlogin"
+fi

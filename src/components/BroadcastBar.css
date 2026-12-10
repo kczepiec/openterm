@@ -1,0 +1,10 @@
+.bcast-bar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--bg-elev); font-size: 12.5px; }
+.bcast-label { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; color: var(--text); }
+.bcast-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); box-shadow: 0 0 0 0 var(--red); animation: bcast-live 1.6s ease-out infinite; }
+@keyframes bcast-live { 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+.bcast-chips { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; min-width: 0; }
+.bcast-chip { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border-strong); color: var(--text-soft); background: none; }
+.bcast-chip:hover { background: var(--bg-hover); }
+.bcast-chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+.bcast-link { color: var(--text-soft); padding: 3px 6px; border-radius: 6px; }
+.bcast-link:hover { background: var(--bg-hover); color: var(--text); }

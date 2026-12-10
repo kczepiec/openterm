@@ -1,0 +1,17 @@
+.hist-filters { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }
+.hist-filters .hist-dir { flex: 0 0 220px; }
+.hist-list { display: flex; flex-direction: column; gap: 4px; }
+.hist-row { border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card); overflow: hidden; }
+.hist-row.open { border-color: var(--border-strong); }
+.hist-main { display: flex; align-items: center; gap: 10px; padding: 8px 10px; cursor: pointer; }
+.hist-main:hover { background: var(--bg-hover); }
+.hist-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--text-faint); }
+.hist-dot.ok { background: var(--green); }
+.hist-dot.fail { background: var(--red); }
+.hist-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.hist-cmd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-code { color: var(--red); }
+.hist-actions { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s ease; }
+.hist-main:hover .hist-actions, .hist-row.open .hist-actions { opacity: 1; }
+.hist-out { margin: 0; border-radius: 0; border-width: 1px 0 0; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; }

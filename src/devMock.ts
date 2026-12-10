@@ -1,0 +1,109 @@
+// Browser-only preview: fakes the Tauri backend so the UI can be opened at http://localhost:1420
+// without the native shell. Loaded only in dev when no Tauri runtime is present.
+const mockAi = { provider: "anthropic" };
+if (!location.search.includes("shot")) (window as unknown as { __AURI_MOCK_UPDATE__: string }).__AURI_MOCK_UPDATE__ = "0.2.0";
+let mockVault: { id: string; name: string; kind: string; username?: string; note?: string; updated: number }[] = [{ id: "1", name: "GITHUB_TOKEN", kind: "token", note: "repo, read:org", updated: 0 }, { id: "2", name: "PROD_DB", kind: "login", username: "admin", updated: 0 }];
+import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+
+export function installDevMock() {
+  // ?shot: skip onboarding so a fresh headless browser lands on the main view (README screenshots)
+  if (location.search.includes("shot")) localStorage.setItem("auri.onboarded", "true");
+  mockWindows("main");
+  mockIPC((cmd, args) => {
+    const a = args as Record<string, unknown>;
+    switch (cmd) {
+      case "pty_spawn": {
+        const ch = a.onData as { id: number } & Record<string, unknown>;
+        const text = "\x1b[32m➜\x1b[0m  \x1b[36m~/Projects/auri\x1b[0m \x1b[35mgit:(main)\x1b[0m podgląd w przeglądarce (bez PTY)\r\n";
+        setTimeout(() => (window as any).__TAURI_INTERNALS__.runCallback(ch.id, { message: new TextEncoder().encode(text).buffer, index: 0 }), 50);
+        return 1;
+      }
+      case "pty_cwd": return "/Users/demo/Projects/auri";
+      case "shell_name": return "Zsh";
+      case "home_dir": return "/Users/demo";
+      case "app_info": return { os: "macOS 27.2", os_version: "27.2", kernel: "27.2.0", arch: "arm64", host: "MacBook-Air", profile: "debug" };
+      case "ssh_hosts": return ["proxmox", "truenas"];
+      case "default_projects": return ["/Users/demo/Projects/auri", "/Users/demo/Projects/nuvio"];
+      case "system_stats": return { cpu: 20 + Math.random() * 25, mem_used: 8.2e9, mem_total: 16e9, disk_used: 172e9, disk_total: 256e9, host: "MacBook-Air", os: "macOS 26" };
+      case "docker_containers": return [
+        { id: "a", name: "api", image: "node:22", state: "running", status: "Up 2 hours", ports: "0.0.0.0:3000->3000/tcp" },
+        { id: "b", name: "db", image: "postgres:17", state: "running", status: "Up 2 hours", ports: "0.0.0.0:5432->5432/tcp" },
+        { id: "c", name: "redis", image: "redis:7", state: "exited", status: "Exited (0) 1 day ago", ports: "" },
+      ];
+      case "listening_ports": return [{ port: 3000, process: "node", pid: "1" }, { port: 5432, process: "postgres", pid: "2" }];
+      case "git_status": return { is_repo: true, branch: "main", ahead: 0, behind: 0, changed: 0 };
+      case "tcp_check": return Math.random() > 0.3;
+      case "brew_status": return { installed: true, version: "5.0.0", supported: true };
+      case "brew_installed": return [
+        { name: "git", kind: "formula", version: "2.52.0", latest: null, on_request: true },
+        { name: "node", kind: "formula", version: "24.1.0", latest: "24.2.0", on_request: true },
+        { name: "openssl@3", kind: "formula", version: "3.6.0", latest: null, on_request: false },
+        { name: "visual-studio-code", kind: "cask", version: "1.107.0", latest: null, on_request: true },
+      ];
+      case "brew_search": case "brew_lookup": return [
+        { name: "ripgrep", kind: "formula", desc: "Search tool like grep and The Silver Searcher", version: "15.1.0", homepage: "https://github.com/BurntSushi/ripgrep" },
+        { name: "git", kind: "formula", desc: "Distributed revision control system", version: "2.52.0", homepage: "https://git-scm.com" },
+        { name: "orbstack", kind: "cask", desc: "OrbStack — Replacement for Docker Desktop", version: "2.0.0", homepage: "https://orbstack.dev/" },
+      ];
+      case "ai_status": return { provider: mockAi.provider, has_key: true, model: mockAi.provider === "openai" ? "gpt-6.2-astra" : "claude-sonnet-5-5" };
+      case "ai_exec": return new Promise((res) => setTimeout(() => res({ stdout: "COMMAND   PID USER   FD   TYPE\nnode    48211 demo   22u  IPv6  TCP *:3000 (LISTEN)", stderr: "", code: 0, duration_ms: 842, timed_out: false, cancelled: false }), 900));
+      case "vault_unlock": return null;
+      case "vault_list": return mockVault;
+      case "vault_save": { const a = args as { item: { id?: string; name: string; kind: string; username?: string; note?: string } }; const it = { ...a.item, id: a.item.id ?? String(Date.now()), updated: Date.now() / 1000 }; mockVault = [...mockVault.filter((x) => x.id !== it.id), it]; return null; }
+      case "vault_delete": mockVault = mockVault.filter((x) => x.id !== (args as { id: string }).id); return null;
+      case "ai_set_provider": mockAi.provider = (args as { provider: string }).provider; return null;
+      case "ai_models": return mockAi.provider === "openai"
+        ? [{ id: "gpt-6.2-astra", label: "gpt-6.2-astra" }, { id: "o4-mini", label: "o4-mini" }]
+        : [{ id: "claude-sonnet-5-5", label: "Sonnet 5.5" }, { id: "claude-haiku-5-5", label: "Haiku 5.5" }, { id: "claude-opus-5-5", label: "Opus 5.5" }];
+      case "ai_suggest": return "ls -la";
+      case "secret_has": return true;
+      case "ai_chat": {
+        const ch = (a as { onEvent: { id: number } }).onEvent;
+        const send = (m: unknown) => (window as any).__TAURI_INTERNALS__.runCallback(ch.id, { message: m, index: idx++ });
+        let idx = 0;
+        return new Promise((done) => setTimeout(() => { send({ type: "delta", text: "Port 3000 jest zajęty. Sprawdź proces:\n\n```sh\nlsof -i :3000\n```\n\nPotem go zakończ:\n\n```sh\nkill -9 12345\n```" }); send({ type: "done" }); done(null); }, 300));
+      }
+      case "proxmox_clusters": return [{ id: "c1", name: "Homelab", host: "192.168.1.10", port: 8006, token_id: "root@pam!auri", verify_tls: false, ssh_conn: null, has_secret: true }];
+      case "proxmox_test": return "Proxmox VE 8.2.4";
+      case "proxmox_overview": return {
+        nodes: [{ node: "pve1", status: "online", cpu: 0.07, maxcpu: 8, mem: 12884901888, maxmem: 34359738368, disk: 53687091200, maxdisk: 214748364800, uptime: 1234567 }],
+        guests: [
+          { vmid: 100, name: "web", type: "qemu", node: "pve1", status: "running", cpu: 0.03, maxcpu: 2, mem: 2147483648, maxmem: 4294967296, disk: 0, maxdisk: 34359738368, uptime: 86400, tags: ["prod"] },
+          { vmid: 101, name: "home-assistant", type: "qemu", node: "pve1", status: "running", cpu: 0.12, maxcpu: 2, mem: 3221225472, maxmem: 4294967296, disk: 0, maxdisk: 34359738368, uptime: 486400, tags: [] },
+          { vmid: 200, name: "dns", type: "lxc", node: "pve1", status: "stopped", cpu: 0, maxcpu: 1, mem: 0, maxmem: 536870912, disk: 0, maxdisk: 8589934592, uptime: 0, tags: [] },
+        ],
+      };
+      case "proxmox_snapshots": return [{ name: "before_update", description: "przed aktualizacją", snaptime: 1760000000, vmstate: 0, parent: null }];
+      case "proxmox_tasks": return [{ upid: "UPID:pve1:1:2:3:vzdump:100:root@pam!auri:", node: "pve1", type: "vzdump", id: "100", user: "root@pam!auri", status: "OK", starttime: 1760000000, endtime: 1760000060, running: false, ok: true }];
+      case "proxmox_task_status": return { running: false, ok: true, exitstatus: "OK" };
+      case "automations_get": return [{ id: "a1", name: "Sprzątanie Dockera", description: "Co noc czyści stare obrazy", steps: [{ name: "Zajętość", command: "docker system df", continue_on_error: true }, { name: "Prune", command: "docker image prune -f", continue_on_error: false }], target: { kind: "local" }, schedule: { kind: "daily", time: "03:00" }, enabled: true }];
+      case "automation_run": return "run1";
+      case "automation_runs": return [{ id: "run0", automation_id: "a1", automation_name: "Sprzątanie Dockera", trigger: "schedule", started: 1765000000, finished: 1765000004, status: "ok", hosts: [{ target: "Lokalnie", steps: [{ name: "Zajętość", command: "docker system df", status: "ok", exit_code: 0, output: "TYPE  SIZE\nImages  1.2GB\n", duration_ms: 850 }] }] }];
+      case "sftp_home": return "/root";
+      case "sftp_list": return [
+        { name: "etc", kind: "d", target: "d", size: 4096, mtime: 1700000000, mode: "755" },
+        { name: "docker-compose.yml", kind: "f", target: "f", size: 1834, mtime: 1765000100, mode: "644" },
+        { name: "notes.txt", kind: "f", target: "f", size: 1234, mtime: 1700000100, mode: "644" },
+      ];
+      case "sftp_read_text": return "services:\n  web:\n    image: nginx\n";
+      case "monitor_config_get": return { hosts: [{ conn_id: "c1", services: ["nginx", "docker"], enabled: true }], interval_secs: 30, thresholds: { disk: 90, mem: 90, load_per_cpu: 2 } };
+      case "monitor_snapshot": case "monitor_refresh": return [{
+        conn_id: "c1", name: "Proxmox", online: true, error: null, last_update: Math.floor(Date.now() / 1000), hostname: "pve1",
+        uptime_secs: 93784, cpus: 8, load1: 0.52, load5: 0.4, load15: 0.3, cpu: 12.5,
+        mem_total: 33554432000, mem_available: 16777216000, swap_total: 0, swap_free: 0,
+        disk_total: 100000000000, disk_used: 95000000000, failed_count: 1, failed_units: ["a.service"],
+        services: [{ name: "nginx", state: "active", ok: true }, { name: "docker", state: "inactive", ok: false }],
+        history: Array.from({ length: 30 }, (_, i) => ({ ts: i, cpu: 10 + 8 * Math.sin(i / 3), mem: 50 + i / 3, disk: 95, load1: 0.5 })),
+      }];
+      case "history_search": return [
+        { id: "h1", session: 1, command: "npm run build", cwd: "/Users/demo/Projects/auri", started_ms: Date.now() - 60000, duration_ms: 4200, exit_code: 0, output_tail: "✓ built in 190ms" },
+        { id: "h2", session: 1, command: "cargo test", cwd: "/Users/demo/Projects/auri/src-tauri", started_ms: Date.now() - 300000, duration_ms: 31000, exit_code: 101, output_tail: "test result: FAILED. 1 failed" },
+      ];
+      case "ssh_conns_get": return JSON.parse(localStorage.getItem("auri.mock.ssh") ?? "[]");
+      case "ssh_conns_set": localStorage.setItem("auri.mock.ssh", JSON.stringify(a.conns)); return null;
+      case "mcp_status": case "mcp_configure":
+        return { enabled: !!a.enabled, running: !!a.enabled, port: 47200, token: "auri_demo", url: "http://127.0.0.1:47200/mcp", error: null };
+      default: return null;
+    }
+  });
+}

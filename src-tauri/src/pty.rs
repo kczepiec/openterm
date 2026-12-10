@@ -317,8 +317,8 @@ mod scripts {
     pub const ZPROFILE: &str = include_str!("../shell/zprofile");
     pub const ZSHRC: &str = include_str!("../shell/zshrc");
     pub const ZLOGIN: &str = include_str!("../shell/zlogin");
-    pub const AURI_ZSH: &str = include_str!("../shell/auri.zsh");
-    pub const AURI_BASH: &str = include_str!("../shell/auri.bash");
+    pub const OPENTERM_ZSH: &str = include_str!("../shell/openterm.zsh");
+    pub const OPENTERM_BASH: &str = include_str!("../shell/openterm.bash");
 }
 
 #[cfg(not(windows))]
@@ -345,8 +345,8 @@ fn install_scripts_to(dir: &std::path::Path) -> std::io::Result<()> {
         (zsh.join(".zprofile"), ZPROFILE),
         (zsh.join(".zshrc"), ZSHRC),
         (zsh.join(".zlogin"), ZLOGIN),
-        (zsh.join("auri.zsh"), AURI_ZSH),
-        (dir.join("auri.bash"), AURI_BASH),
+        (zsh.join("openterm.zsh"), OPENTERM_ZSH),
+        (dir.join("openterm.bash"), OPENTERM_BASH),
     ];
     for (path, content) in files {
         if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
@@ -372,8 +372,8 @@ fn setup_integration(app: &AppHandle, shell: &str, cmd: &mut CommandBuilder, com
             .filter(|s| !s.is_empty())
             .or_else(|| dirs::home_dir().map(|h| h.to_string_lossy().to_string()))
             .unwrap_or_default();
-        cmd.env("AURI_ZDOTDIR", &zd);
-        cmd.env("AURI_USER_ZDOTDIR", user);
+        cmd.env("OPENTERM_ZDOTDIR", &zd);
+        cmd.env("OPENTERM_USER_ZDOTDIR", user);
         cmd.arg("-l");
         match command {
             // the user's command runs in a plain login shell; only the shell exec'd afterwards is integrated
@@ -384,9 +384,9 @@ fn setup_integration(app: &AppHandle, shell: &str, cmd: &mut CommandBuilder, com
             None => cmd.env("ZDOTDIR", &zd),
         }
     } else {
-        // bash ignores --rcfile for login shells, so auri.bash replicates the login startup itself
-        cmd.env("AURI_LOGIN", "1");
-        let rc = dir.join("auri.bash");
+        // bash ignores --rcfile for login shells, so openterm.bash replicates the login startup itself
+        cmd.env("OPENTERM_LOGIN", "1");
+        let rc = dir.join("openterm.bash");
         match command {
             Some(c) => {
                 cmd.arg("-l");
@@ -562,13 +562,14 @@ struct Tracker {
 
 const TAIL_BYTES: usize = 4096;
 
-/// MCP `terminal_run` appends `; printf '\n__AURI_<nonce>_%s__\n' "$?"` to find the end of a command.
+/// MCP `terminal_run` appends `; printf '\n__OPENTERM_<nonce>_%s__\n' "$?"` to find the end of a command.
 /// History should show the user's command, its real exit code and output without that marker.
 fn unwrap_mcp_marker(command: String, text: &mut String, code: Option<i32>) -> (String, Option<i32>) {
-    let Some(pos) = command.find("; printf '\\n__AURI_") else { return (command, code) };
+    const MARK: &str = "__OPENTERM_";
+    let Some(pos) = command.find(&format!("; printf '\\n{MARK}")) else { return (command, code) };
     let mut real = code;
-    if let Some(start) = text.find("__AURI_") {
-        let rest = &text[start + 7..];
+    if let Some(start) = text.find(MARK) {
+        let rest = &text[start + MARK.len()..];
         if let Some(n) = rest.split('_').nth(1).and_then(|c| c.trim_end_matches("__").parse::<i32>().ok()) {
             real = Some(n);
         }
@@ -668,8 +669,8 @@ pub fn strip_ansi(bytes: &[u8]) -> String {
 mod tests {
     #[test]
     fn mcp_marker_is_removed_from_history() {
-        let mut out = "integration-ok\n\n__AURI_ff624aa0_1__\n".to_string();
-        let (cmd, code) = super::unwrap_mcp_marker("echo integration-ok && false; printf '\\n__AURI_ff624aa0_%s__\\n' \"$?\"".into(), &mut out, Some(0));
+        let mut out = "integration-ok\n\n__OPENTERM_ff624aa0_1__\n".to_string();
+        let (cmd, code) = super::unwrap_mcp_marker("echo integration-ok && false; printf '\\n__OPENTERM_ff624aa0_%s__\\n' \"$?\"".into(), &mut out, Some(0));
         assert_eq!(cmd, "echo integration-ok && false");
         assert_eq!(code, Some(1));
         assert_eq!(out.trim(), "integration-ok");
@@ -756,20 +757,20 @@ mod e2e {
         if !std::path::Path::new(shell).exists() {
             return None;
         }
-        let dir = std::env::temp_dir().join(format!("auri-e2e-{}-{}", std::process::id(), shell.replace('/', "_")));
+        let dir = std::env::temp_dir().join(format!("openterm-e2e-{}-{}", std::process::id(), shell.replace('/', "_")));
         install_scripts_to(&dir).unwrap();
         let pair = native_pty_system().openpty(PtySize { rows: 30, cols: 120, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut cmd = CommandBuilder::new(shell);
         let zsh = shell.ends_with("zsh");
         if integrated && zsh {
-            cmd.env("AURI_ZDOTDIR", dir.join("zsh"));
-            cmd.env("AURI_USER_ZDOTDIR", dirs::home_dir().unwrap());
+            cmd.env("OPENTERM_ZDOTDIR", dir.join("zsh"));
+            cmd.env("OPENTERM_USER_ZDOTDIR", dirs::home_dir().unwrap());
             cmd.env("ZDOTDIR", dir.join("zsh"));
             cmd.arg("-l");
         } else if integrated {
-            cmd.env("AURI_LOGIN", "1");
+            cmd.env("OPENTERM_LOGIN", "1");
             cmd.arg("--rcfile");
-            cmd.arg(dir.join("auri.bash"));
+            cmd.arg(dir.join("openterm.bash"));
         } else if zsh {
             cmd.arg("-l");
         } else {

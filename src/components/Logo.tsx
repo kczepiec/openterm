@@ -1,5 +1,5 @@
 /** OpenTerm mark: `>_` prompt in a rounded tile, monochrome — follows the surrounding text colour. */
-export default function AuriLogo({ size = 22 }: { size?: number }) {
+export default function OpenTermLogo({ size = 22 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" aria-label="OpenTerm" style={{ color: "var(--text)" }}>
       <rect x="2" y="2" width="60" height="60" rx="15" fill="currentColor" fillOpacity=".1" />

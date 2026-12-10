@@ -8,11 +8,13 @@ import "./UpdateIsland.css";
 type Phase = "idle" | "available" | "downloading" | "ready" | "error";
 type Found = { version: string; install: (onProgress: (p: number) => void) => Promise<void>; restart: () => Promise<void> };
 
-const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
+const CHECK_EVERY_MS = 60 * 60 * 1000;
+/** Also check when the window comes back to the front, at most this often. */
+const FOCUS_MIN_GAP_MS = 15 * 60 * 1000;
 
 /** Uses the Tauri updater plugin when it is configured; otherwise stays hidden. */
 async function checkForUpdate(): Promise<Found | null> {
-  const mock = (window as unknown as { __AURI_MOCK_UPDATE__?: string }).__AURI_MOCK_UPDATE__;
+  const mock = (window as unknown as { __OPENTERM_MOCK_UPDATE__?: string }).__OPENTERM_MOCK_UPDATE__;
   if (mock) {
     return {
       version: mock,
@@ -50,10 +52,16 @@ export default function UpdateIsland() {
   const btn = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    const run = () => checkForUpdate().then((f) => { if (f) { setFound(f); setPhase((p) => (p === "idle" ? "available" : p)); } });
+    let last = 0;
+    const run = () => {
+      last = Date.now();
+      checkForUpdate().then((f) => { if (f) { setFound(f); setPhase((p) => (p === "idle" ? "available" : p)); } });
+    };
+    const onFocus = () => { if (Date.now() - last > FOCUS_MIN_GAP_MS) run(); };
     const first = setTimeout(run, 4000);
     const every = setInterval(run, CHECK_EVERY_MS);
-    return () => { clearTimeout(first); clearInterval(every); };
+    window.addEventListener("focus", onFocus);
+    return () => { clearTimeout(first); clearInterval(every); window.removeEventListener("focus", onFocus); };
   }, []);
 
   const act = async () => {

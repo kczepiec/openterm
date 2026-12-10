@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
-const SERVICE: &str = "app.auri.terminal";
+const SERVICE: &str = "app.openterm.terminal";
+/// Keychain service used before the rename to OpenTerm (0.2.0 and older); migrated on first read.
+const OLD_SERVICE: &str = "app.auri.terminal";
 const VAULT_KEY: &str = "vault";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,6 +75,25 @@ fn entry(key: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(SERVICE, key).map_err(|e| e.to_string())
 }
 
+fn old_entry(key: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(OLD_SERVICE, key).map_err(|e| e.to_string())
+}
+
+/// Moves the vault written under the pre-rename service to the current one. `Ok(None)` when
+/// there is nothing to move. The old item is deleted only after the new one is written.
+fn migrate_old_vault() -> Result<Option<Data>, String> {
+    let old = old_entry(VAULT_KEY)?;
+    let json = match old.get_password() {
+        Ok(j) => j,
+        Err(keyring::Error::NoEntry) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let d: Data = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    persist(&d)?;
+    let _ = old.delete_credential();
+    Ok(Some(d))
+}
+
 fn read_store() -> State {
     let e = match entry(VAULT_KEY) {
         Ok(e) => e,
@@ -83,7 +104,10 @@ fn read_store() -> State {
             Ok(d) => State::Ready(d),
             Err(err) => State::Locked(crate::t!("Corrupted vault in Keychain: {err}", "Uszkodzony sejf w Pęku kluczy: {err}")),
         },
-        Err(keyring::Error::NoEntry) => State::Ready(Data::default()),
+        Err(keyring::Error::NoEntry) => match migrate_old_vault() {
+            Ok(d) => State::Ready(d.unwrap_or_default()),
+            Err(err) => State::Locked(crate::t!("No access to Keychain: {err}", "Brak dostępu do Pęku kluczy: {err}")),
+        },
         Err(err) => State::Locked(crate::t!("No access to Keychain: {err}", "Brak dostępu do Pęku kluczy: {err}")),
     }
 }
@@ -130,12 +154,17 @@ pub fn get(key: &str) -> Option<String> {
     if !tried.get_or_insert_with(HashSet::new).insert(key.to_string()) {
         return None;
     }
-    let old = entry(key).ok()?.get_password().ok().filter(|s| !s.is_empty())?;
-    d.system.insert(key.to_string(), old.clone());
-    if persist(d).is_ok() {
-        let _ = entry(key).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
+    // Legacy items may sit under the current or the pre-rename service.
+    for ent in [entry(key), old_entry(key)] {
+        let Ok(e) = ent else { continue };
+        let Some(old) = e.get_password().ok().filter(|s| !s.is_empty()) else { continue };
+        d.system.insert(key.to_string(), old.clone());
+        if persist(d).is_ok() {
+            let _ = e.delete_credential();
+        }
+        return Some(old);
     }
-    Some(old)
+    None
 }
 
 pub fn set(key: &str, value: &str) -> Result<(), String> {

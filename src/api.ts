@@ -78,12 +78,12 @@ export const PORT_NAMES: Record<number, string> = {
 /** Small localStorage-backed store helper. */
 export function load<T>(key: string, fallback: T): T {
   try {
-    const v = localStorage.getItem("auri." + key);
+    const v = localStorage.getItem("openterm." + key);
     return v ? (JSON.parse(v) as T) : fallback;
   } catch {
     return fallback;
   }
 }
 export function save(key: string, value: unknown) {
-  localStorage.setItem("auri." + key, JSON.stringify(value));
+  localStorage.setItem("openterm." + key, JSON.stringify(value));
 }

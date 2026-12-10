@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ArrowRight, Bell, Bot, Check, KeyRound, Loader2 } from "lucide-react";
 import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 import { useT } from "../i18n";
-import AuriLogo from "./Logo";
+import OpenTermLogo from "./Logo";
 import "./Onboarding.css";
 
 type NavItem = { id: string; label: string; icon: React.ComponentType<{ size?: number }> };
@@ -44,7 +44,7 @@ export default function Onboarding({ nav, hidden, setHidden, onDone }: {
         <div className="ob-body" key={step}>
           {step === 0 && (
             <div className="ob-hello">
-              <div className="ob-logo"><AuriLogo size={44} /></div>
+              <div className="ob-logo"><OpenTermLogo size={44} /></div>
               <h1>{t("onboarding.helloTitle")}</h1>
               <p>{t("onboarding.helloText")}</p>
             </div>

@@ -32,7 +32,7 @@ for (const [path, mod] of Object.entries(import.meta.glob<{ default: Locale }>("
   }
 }
 
-const STORE_KEY = "auri.lang";
+const STORE_KEY = "openterm.lang";
 const systemLang = (): Lang => (navigator.language?.toLowerCase().startsWith("pl") ? "pl" : "en");
 
 function readSetting(): LangSetting {

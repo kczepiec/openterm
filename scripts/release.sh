@@ -53,7 +53,7 @@ if [[ $# -ge 1 && -n "$1" ]]; then
       fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
     }' "$NEW"
   sed -i '' -E "1,/^version = /s/^version = \".*\"/version = \"$NEW\"/" src-tauri/Cargo.toml
-  (cd src-tauri && cargo update -p auri --offline >/dev/null 2>&1 || cargo generate-lockfile >/dev/null)
+  (cd src-tauri && cargo update -p openterm --offline >/dev/null 2>&1 || cargo generate-lockfile >/dev/null)
   npm install --package-lock-only --ignore-scripts >/dev/null
   git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
   git commit -m "Release v$NEW"

@@ -1,3 +1,4 @@
+import "./migrateStorage";
 import ReactDOM from "react-dom/client";
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";

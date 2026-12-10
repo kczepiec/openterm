@@ -247,9 +247,9 @@ pub async fn read_impl(c: &SshConn, path: &str) -> Result<String, String> {
 /// fails on read-only parents and truncates on aborted transfers).
 pub async fn write_impl(c: &SshConn, path: &str, content: &str) -> Result<(), String> {
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let local = std::env::temp_dir().join(format!("auri-{id}"));
+    let local = std::env::temp_dir().join(format!("openterm-{id}"));
     std::fs::write(&local, content).map_err(|e| e.to_string())?;
-    let tmp = format!("/tmp/.auri-{id}");
+    let tmp = format!("/tmp/.openterm-{id}");
     let up = remote::upload(c, &local.to_string_lossy(), &tmp, T_XFER).await;
     let _ = std::fs::remove_file(&local);
     let r = up?;

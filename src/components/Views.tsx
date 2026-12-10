@@ -6,7 +6,7 @@ import { getTauriVersion } from "@tauri-apps/api/app";
 import { version as reactVersion } from "react";
 import xtermPkg from "@xterm/xterm/package.json";
 import appPkg from "../../package.json";
-import AuriLogo from "./Logo";
+import OpenTermLogo from "./Logo";
 import { Effect, getCurrentWindow } from "@tauri-apps/api/window";
 import { parseQuick, SshConn, sshAddress, sshCommand } from "../ssh";
 import { THEMES } from "../themes";
@@ -312,7 +312,7 @@ function AboutSettings({ shell, onGuide }: { shell: string; onGuide?: () => void
   return (
     <>
       <div className="about-head">
-        <AuriLogo size={56} />
+        <OpenTermLogo size={56} />
         <div className="grow">
           <div className="about-name">OpenTerm</div>
           <div className="setting-hint">{t("settings.aboutTagline", { version: appPkg.version })}</div>

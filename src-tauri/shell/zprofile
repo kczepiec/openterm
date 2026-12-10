@@ -1,7 +1,7 @@
-# Auri shell integration: forwards to the user's real .zprofile.
-if [[ -n "$AURI_USER_ZDOTDIR" && -f "$AURI_USER_ZDOTDIR/.zprofile" ]]; then
-  ZDOTDIR="$AURI_USER_ZDOTDIR"
-  builtin source "$AURI_USER_ZDOTDIR/.zprofile"
-  AURI_USER_ZDOTDIR="$ZDOTDIR"
-  ZDOTDIR="$AURI_ZDOTDIR"
+# OpenTerm shell integration: forwards to the user's real .zprofile.
+if [[ -n "$OPENTERM_USER_ZDOTDIR" && -f "$OPENTERM_USER_ZDOTDIR/.zprofile" ]]; then
+  ZDOTDIR="$OPENTERM_USER_ZDOTDIR"
+  builtin source "$OPENTERM_USER_ZDOTDIR/.zprofile"
+  OPENTERM_USER_ZDOTDIR="$ZDOTDIR"
+  ZDOTDIR="$OPENTERM_ZDOTDIR"
 fi

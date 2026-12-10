@@ -33,7 +33,7 @@ impl Default for McpConfig {
 }
 
 fn new_token() -> String {
-    format!("auri_{}", uuid::Uuid::new_v4().simple())
+    format!("openterm_{}", uuid::Uuid::new_v4().simple())
 }
 
 #[derive(Default)]
@@ -537,7 +537,7 @@ async fn run_in_session(app: &AppHandle, id: u32, command: &str, timeout: u64) -
     let out = ptys.output(id).ok_or(format!("no terminal session {id}"))?;
     let start = out.lock().unwrap().total;
     let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let tag = format!("__AURI_{nonce}_");
+    let tag = format!("__OPENTERM_{nonce}_");
     let line = if cfg!(windows) {
         format!("{command}; Write-Output \"`n{tag}$([int]$LASTEXITCODE)__\"\r")
     } else {

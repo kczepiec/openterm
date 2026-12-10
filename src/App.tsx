@@ -14,7 +14,7 @@ import HistoryView from "./components/HistoryView";
 import BroadcastBar from "./components/BroadcastBar";
 import RightPanel from "./components/RightPanel";
 import CommandPalette, { Command } from "./components/CommandPalette";
-import AuriLogo from "./components/Logo";
+import OpenTermLogo from "./components/Logo";
 import SnippetsView, { RunnableSnippet, Snippet } from "./components/SnippetsView";
 import SnippetRunDialog from "./components/SnippetRunDialog";
 import PackagesView from "./components/PackagesView";
@@ -178,7 +178,7 @@ export default function App() {
       const legacy = load<SshConn[]>("ssh", []);
       if (saved.length === 0 && legacy.length > 0) {
         invoke("ssh_conns_set", { conns: legacy });
-        localStorage.removeItem("auri.ssh");
+        localStorage.removeItem("openterm.ssh");
         setConnsState(legacy);
       } else setConnsState(saved);
     });
@@ -308,7 +308,7 @@ export default function App() {
   const deleteWorkspace = (id: string) => {
     const left = workspaces.filter((w) => w.id !== id);
     setWorkspaces(left);
-    localStorage.removeItem("auri.layout." + id);
+    localStorage.removeItem("openterm.layout." + id);
     if (id === currentWsId) switchWorkspace(left[0].id);
     setTabs((ts) => ts.filter((t) => t.ws !== id));
   };
@@ -493,7 +493,7 @@ export default function App() {
       {/* ---------- top bar ---------- */}
       <div className="topbar" data-tauri-drag-region>
         <div className="brand" data-tauri-drag-region>
-          <AuriLogo size={22} />
+          <OpenTermLogo size={22} />
           <span data-tauri-drag-region>OpenTerm</span>
         </div>
         <div className="tabs">

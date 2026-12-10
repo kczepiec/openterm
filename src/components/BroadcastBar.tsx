@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { broadcast, notifyBroadcast, subscribeBroadcast } from "./TerminalPane";
+import { useT } from "../i18n";
 import "./BroadcastBar.css";
 
 interface Props {
@@ -9,6 +10,7 @@ interface Props {
 
 /** Mounting the bar turns broadcast on (all panes selected); unmounting turns it off. */
 export default function BroadcastBar({ panes, onClose }: Props) {
+  const t = useT();
   const [, tick] = useState(0);
   const keys = panes.map((p) => p.key).join("|");
   const known = useRef(new Set<string>());
@@ -47,14 +49,14 @@ export default function BroadcastBar({ panes, onClose }: Props) {
 
   return (
     <div className="bcast-bar">
-      <span className="bcast-label"><span className="bcast-dot" /> Broadcast</span>
+      <span className="bcast-label"><span className="bcast-dot" /> {t("broadcast.label")}</span>
       <div className="bcast-chips">
         {panes.map((p) => (
           <button key={p.key} className={`bcast-chip ${broadcast.targets.has(p.key) ? "on" : ""}`} onClick={() => toggle(p.key)}>{p.label}</button>
         ))}
       </div>
-      <button className="bcast-link" onClick={all}>Wszystkie</button>
-      <button className="bcast-link" onClick={onClose}>Wyłącz</button>
+      <button className="bcast-link" onClick={all}>{t("broadcast.all")}</button>
+      <button className="bcast-link" onClick={onClose}>{t("broadcast.off")}</button>
     </div>
   );
 }

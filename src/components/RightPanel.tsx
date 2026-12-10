@@ -1,5 +1,6 @@
 import { Apple, Boxes, Check, ExternalLink, GitBranch, Monitor, Network, Play, Square, ArrowUp, ArrowDown } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { useT } from "../i18n";
 import { api, Container, gb, GitStatus, isMac, Port, PORT_NAMES, SystemStats } from "../api";
 
 /** "Up 2 hours (healthy)" -> "Up 2h", "Exited (0) 3 days ago" -> "Exited" */
@@ -57,6 +58,7 @@ interface Props {
 }
 
 export default function RightPanel({ stats, cpuHistory, containers, ports, git, onRefreshContainers }: Props) {
+  const t = useT();
   const running = containers?.filter((c) => c.state === "running").length ?? 0;
   const toggle = async (c: Container) => {
     await api.dockerAction(c.id, c.state === "running" ? "stop" : "start").catch(() => {});
@@ -69,14 +71,14 @@ export default function RightPanel({ stats, cpuHistory, containers, ports, git, 
       <section className="card">
         <header className="card-head">
           {isMac ? <Apple size={17} /> : <Monitor size={17} />}
-          <span>System</span>
+          <span>{t("rightPanel.system")}</span>
           <span className="card-meta" title={stats?.os}>{stats?.host}</span>
         </header>
         <div className="gauges">
           <Gauge label="CPU" value={stats?.cpu ?? 0} color="#a78bfa" />
           <Gauge label="RAM" sub={stats ? `${gb(stats.mem_used)} / ${gb(stats.mem_total)} GB` : undefined}
             value={stats ? (stats.mem_used / stats.mem_total) * 100 : 0} color="#60a5fa" />
-          <Gauge label={isMac ? "SSD" : "Dysk"} sub={stats ? `${gb(stats.disk_used)} / ${gb(stats.disk_total)} GB` : undefined}
+          <Gauge label={isMac ? "SSD" : t("rightPanel.disk")} sub={stats ? `${gb(stats.disk_used)} / ${gb(stats.disk_total)} GB` : undefined}
             value={stats && stats.disk_total ? (stats.disk_used / stats.disk_total) * 100 : 0} color="#34d399" />
         </div>
         <Sparkline data={cpuHistory} />
@@ -85,13 +87,13 @@ export default function RightPanel({ stats, cpuHistory, containers, ports, git, 
       <section className="card">
         <header className="card-head">
           <Boxes size={17} />
-          <span>Kontenery (Docker)</span>
-          {containers && <span className="card-meta ok">{running} running</span>}
+          <span>{t("rightPanel.containers")}</span>
+          {containers && <span className="card-meta ok">{t("rightPanel.running", { count: running })}</span>}
         </header>
         {containers === null ? (
-          <div className="empty">Docker niedostępny</div>
+          <div className="empty">{t("rightPanel.dockerDown")}</div>
         ) : containers.length === 0 ? (
-          <div className="empty">Brak kontenerów</div>
+          <div className="empty">{t("rightPanel.noContainers")}</div>
         ) : (
           <ul className="rows">
             {containers.slice(0, 6).map((c) => (
@@ -100,7 +102,7 @@ export default function RightPanel({ stats, cpuHistory, containers, ports, git, 
                 <span className="row-name" title={c.image}>{c.name}</span>
                 <span className="row-dim">{shortStatus(c.status)}</span>
                 <span className="row-dim mono">{hostPort(c) ? `:${hostPort(c)}` : ""}</span>
-                <button className="icon-btn sm" title={c.state === "running" ? "Zatrzymaj" : "Uruchom"} onClick={() => toggle(c)}>
+                <button className="icon-btn sm" title={c.state === "running" ? t("rightPanel.stop") : t("rightPanel.start")} onClick={() => toggle(c)}>
                   {c.state === "running" ? <Square size={10} fill="currentColor" /> : <Play size={11} fill="currentColor" />}
                 </button>
               </li>
@@ -112,10 +114,10 @@ export default function RightPanel({ stats, cpuHistory, containers, ports, git, 
       <section className="card">
         <header className="card-head">
           <Network size={17} />
-          <span>Porty (nasłuch)</span>
+          <span>{t("rightPanel.ports")}</span>
         </header>
         {ports.length === 0 ? (
-          <div className="empty">Brak nasłuchujących portów</div>
+          <div className="empty">{t("rightPanel.noPorts")}</div>
         ) : (
           <ul className="rows">
             {ports.slice(0, 6).map((p) => (
@@ -123,7 +125,7 @@ export default function RightPanel({ stats, cpuHistory, containers, ports, git, 
                 <span className="dot on" />
                 <span className="row-port mono">{p.port}</span>
                 <span className="row-name dim">{PORT_NAMES[p.port] ?? p.process}</span>
-                <button className="icon-btn sm ghost" title={`Otwórz http://localhost:${p.port}`} onClick={() => openUrl(`http://localhost:${p.port}`)}>
+                <button className="icon-btn sm ghost" title={t("rightPanel.openPort", { port: p.port })} onClick={() => openUrl(`http://localhost:${p.port}`)}>
                   <ExternalLink size={14} />
                 </button>
               </li>
@@ -138,7 +140,7 @@ export default function RightPanel({ stats, cpuHistory, containers, ports, git, 
           <span>Git</span>
         </header>
         {!git?.is_repo ? (
-          <div className="empty">Bieżący katalog nie jest repozytorium</div>
+          <div className="empty">{t("rightPanel.notRepo")}</div>
         ) : (
           <>
             <div className="git-line">
@@ -147,7 +149,7 @@ export default function RightPanel({ stats, cpuHistory, containers, ports, git, 
               <span className="git-ab"><ArrowDown size={14} />{git.behind}</span>
             </div>
             <div className={`git-state mono ${git.changed ? "warn" : ""}`}>
-              {git.changed ? `● ${git.changed} zmienionych plików` : <><Check size={14} /> Working tree clean</>}
+              {git.changed ? t("rightPanel.changed", { count: git.changed }) : <><Check size={14} /> {t("rightPanel.clean")}</>}
             </div>
           </>
         )}

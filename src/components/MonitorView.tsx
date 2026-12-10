@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Plus, Pencil, RotateCw, Terminal, Trash2, X } from "lucide-react";
+import { locale, useT } from "../i18n";
 import "./MonitorView.css";
 
 interface Conn { id: string; name: string; host: string; user?: string; port?: number; identity?: string }
@@ -69,6 +70,7 @@ function Bar({ label, value, detail, warn, history }: { label: string; value: nu
 }
 
 export default function MonitorView({ onCommand }: { onCommand: (command: string, title: string) => void }) {
+  const t = useT();
   const [cfg, setCfg] = useState<Cfg | null>(null);
   const [conns, setConns] = useState<Conn[]>([]);
   const [states, setStates] = useState<Record<string, HostState>>({});
@@ -117,7 +119,7 @@ export default function MonitorView({ onCommand }: { onCommand: (command: string
     }
   };
 
-  if (!cfg) return <div className="view"><div className="empty big">{error || "Ładowanie…"}</div></div>;
+  if (!cfg) return <div className="view"><div className="empty big">{error || t("common.loading")}</div></div>;
 
   const connOf = (id: string) => conns.find((c) => c.id === id);
   const free = conns.filter((c) => !cfg.hosts.some((h) => h.conn_id === c.id));
@@ -131,15 +133,15 @@ export default function MonitorView({ onCommand }: { onCommand: (command: string
     <div className="view mon-view">
       <header className="view-head">
         <div>
-          <h1>Monitoring</h1>
-          <p>Stan serwerów Linux odpytywanych przez SSH</p>
+          <h1>{t("monitor.title")}</h1>
+          <p>{t("monitor.subtitle")}</p>
         </div>
         <div className="view-actions">
           <button className="btn" onClick={refresh} disabled={refreshing || !cfg.hosts.length}>
-            <RotateCw size={14} className={refreshing ? "mon-spin" : ""} /> Odśwież
+            <RotateCw size={14} className={refreshing ? "mon-spin" : ""} /> {t("monitor.refresh")}
           </button>
           <button className="btn primary" onClick={() => { setAdding(true); setAddConn(free[0]?.id ?? ""); }} disabled={!free.length}>
-            <Plus size={14} /> Dodaj host do monitoringu
+            <Plus size={14} /> {t("monitor.addHost")}
           </button>
         </div>
       </header>
@@ -147,41 +149,41 @@ export default function MonitorView({ onCommand }: { onCommand: (command: string
       {error && <div className="mcp-error">{error}</div>}
 
       <div className="mon-settings">
-        <label>Odświeżanie
+        <label>{t("monitor.interval")}
           <select className="select" value={cfg.interval_secs} onChange={(e) => saveCfg({ ...cfg, interval_secs: Number(e.target.value) })}>
             {[10, 30, 60, 120, 300].map((s) => <option key={s} value={s}>{s < 60 ? `${s} s` : `${s / 60} min`}</option>)}
             {![10, 30, 60, 120, 300].includes(cfg.interval_secs) && <option value={cfg.interval_secs}>{cfg.interval_secs} s</option>}
           </select>
         </label>
-        <label>Próg dysku %<input type="number" min={1} max={100} defaultValue={th.disk} key={`d${th.disk}`} onBlur={(e) => setTh("disk", e.target.value)} /></label>
-        <label>Próg RAM %<input type="number" min={1} max={100} defaultValue={th.mem} key={`m${th.mem}`} onBlur={(e) => setTh("mem", e.target.value)} /></label>
-        <label>Obciążenie / rdzeń<input type="number" min={0.1} step={0.1} defaultValue={th.load_per_cpu} key={`l${th.load_per_cpu}`} onBlur={(e) => setTh("load_per_cpu", e.target.value)} /></label>
+        <label>{t("monitor.diskThreshold")}<input type="number" min={1} max={100} defaultValue={th.disk} key={`d${th.disk}`} onBlur={(e) => setTh("disk", e.target.value)} /></label>
+        <label>{t("monitor.memThreshold")}<input type="number" min={1} max={100} defaultValue={th.mem} key={`m${th.mem}`} onBlur={(e) => setTh("mem", e.target.value)} /></label>
+        <label>{t("monitor.loadPerCore")}<input type="number" min={0.1} step={0.1} defaultValue={th.load_per_cpu} key={`l${th.load_per_cpu}`} onBlur={(e) => setTh("load_per_cpu", e.target.value)} /></label>
       </div>
 
       {adding && (
         <div className="card mon-add">
           <div className="form-grid">
-            <label className="span3">Host
+            <label className="span3">{t("monitor.host")}
               <select className="select" value={addConn} onChange={(e) => setAddConn(e.target.value)}>
                 {free.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </label>
-            <label className="span3">Usługi (po przecinku)
+            <label className="span3">{t("monitor.services")}
               <input value={addSvc} placeholder="nginx, docker, sshd" onChange={(e) => setAddSvc(e.target.value)} />
             </label>
             <div className="form-actions">
               <button className="btn primary" disabled={!addConn} onClick={() => {
                 saveCfg({ ...cfg, hosts: [...cfg.hosts, { conn_id: addConn, services: parseServices(addSvc), enabled: true }] });
                 setAdding(false); setAddSvc("");
-              }}>Dodaj</button>
-              <button className="btn" onClick={() => setAdding(false)}>Anuluj</button>
+              }}>{t("monitor.add")}</button>
+              <button className="btn" onClick={() => setAdding(false)}>{t("monitor.cancel")}</button>
             </div>
           </div>
         </div>
       )}
 
       {!cfg.hosts.length ? (
-        <div className="empty big">Brak monitorowanych hostów. Dodaj zapisany serwer SSH (wymagany klucz SSH, system Linux).</div>
+        <div className="empty big">{t("monitor.empty")}</div>
       ) : (
         <div className="mon-grid">
           {cfg.hosts.map((h) => {
@@ -200,18 +202,18 @@ export default function MonitorView({ onCommand }: { onCommand: (command: string
                   {s?.hostname && s.hostname !== name && <span className="dim small mono">{s.hostname}</span>}
                   <div className="grow" />
                   {c && <button className="icon-btn sm" title="SSH" onClick={() => onCommand(sshCommand(c), name)}><Terminal size={14} /></button>}
-                  <button className="icon-btn sm" title="Edytuj usługi" onClick={() => setEditing({ id: h.conn_id, value: h.services.join(", ") })}><Pencil size={14} /></button>
+                  <button className="icon-btn sm" title={t("monitor.editServices")} onClick={() => setEditing({ id: h.conn_id, value: h.services.join(", ") })}><Pencil size={14} /></button>
                   {confirmDel === h.conn_id ? (
                     <>
-                      <button className="btn primary danger sm" onClick={() => { setConfirmDel(""); saveCfg({ ...cfg, hosts: cfg.hosts.filter((x) => x.conn_id !== h.conn_id) }); }}>Usuń</button>
-                      <button className="btn sm" onClick={() => setConfirmDel("")}>Anuluj</button>
+                      <button className="btn primary danger sm" onClick={() => { setConfirmDel(""); saveCfg({ ...cfg, hosts: cfg.hosts.filter((x) => x.conn_id !== h.conn_id) }); }}>{t("monitor.delete")}</button>
+                      <button className="btn sm" onClick={() => setConfirmDel("")}>{t("monitor.cancel")}</button>
                     </>
                   ) : (
-                    <button className="icon-btn sm" title="Usuń z monitoringu" onClick={() => setConfirmDel(h.conn_id)}><Trash2 size={14} /></button>
+                    <button className="icon-btn sm" title={t("monitor.removeHost")} onClick={() => setConfirmDel(h.conn_id)}><Trash2 size={14} /></button>
                   )}
                 </div>
 
-                {!s && <p className="dim small">Oczekiwanie na pierwszy odczyt…</p>}
+                {!s && <p className="dim small">{t("monitor.waiting")}</p>}
                 {s && !s.online && <div className="mcp-error">{s.error}</div>}
                 {s && (s.online || s.cpu != null) && (
                   <div className={s.online ? "" : "mon-stale"}>
@@ -219,19 +221,19 @@ export default function MonitorView({ onCommand }: { onCommand: (command: string
                       <span>Uptime: {uptime(s.uptime_secs)}</span>
                       <span>Load: <span className={`mono ${loadPer != null && loadPer > th.load_per_cpu ? "mon-bad" : ""}`}>
                         {[s.load1, s.load5, s.load15].map((v) => (v == null ? "—" : v.toFixed(2))).join(" ")}
-                      </span>{s.cpus ? ` (${s.cpus} rdzeni)` : ""}</span>
+                      </span>{s.cpus ? t("monitor.cores", { count: s.cpus }) : ""}</span>
                     </div>
                     <Bar label="CPU" value={s.cpu} warn={90} history={s.history.map((x) => x.cpu)} />
                     <Bar label="RAM" value={memPct} detail={`${gb((s.mem_total ?? 0) - (s.mem_available ?? 0))} / ${gb(s.mem_total)}`} warn={th.mem} history={s.history.map((x) => x.mem)} />
-                    <Bar label="Dysk /" value={diskPct} detail={`${gb(s.disk_used)} / ${gb(s.disk_total)}`} warn={th.disk} />
+                    <Bar label={t("monitor.disk")} value={diskPct} detail={`${gb(s.disk_used)} / ${gb(s.disk_total)}`} warn={th.disk} />
                     <div className="mon-failed">
                       {s.failed_count == null ? (
-                        <span className="dim small">systemd: brak danych</span>
+                        <span className="dim small">{t("monitor.noSystemd")}</span>
                       ) : s.failed_count === 0 ? (
-                        <span className="dim small">Brak uszkodzonych jednostek systemd</span>
+                        <span className="dim small">{t("monitor.noFailed")}</span>
                       ) : (
                         <button className="tag danger" onClick={() => setOpenFailed({ ...openFailed, [h.conn_id]: !openFailed[h.conn_id] })}>
-                          Uszkodzone jednostki: {s.failed_count}
+                          {t("monitor.failedUnits", { count: s.failed_count })}
                         </button>
                       )}
                       {openFailed[h.conn_id] && s.failed_units.length > 0 && (
@@ -245,7 +247,7 @@ export default function MonitorView({ onCommand }: { onCommand: (command: string
                     )}
                   </div>
                 )}
-                {s && <div className="dim small mon-foot">Ostatni odczyt: {new Date(s.last_update * 1000).toLocaleTimeString("pl-PL")}</div>}
+                {s && <div className="dim small mon-foot">{t("monitor.lastRead", { time: new Date(s.last_update * 1000).toLocaleTimeString(locale()) })}</div>}
 
                 {editing?.id === h.conn_id && (
                   <div className="mon-edit">
@@ -258,7 +260,7 @@ export default function MonitorView({ onCommand }: { onCommand: (command: string
                           setEditing(null);
                         }
                       }} />
-                    <button className="icon-btn sm" title="Anuluj" onClick={() => setEditing(null)}><X size={14} /></button>
+                    <button className="icon-btn sm" title={t("monitor.cancel")} onClick={() => setEditing(null)}><X size={14} /></button>
                   </div>
                 )}
               </div>

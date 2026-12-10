@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { useT } from "../i18n";
 import { Check, ChevronDown, Layers, Pencil, Plus, Trash2 } from "lucide-react";
-
-const plural = (n: number) => `${n} ${n === 1 ? "karta" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "karty" : "kart"}`;
 
 export interface Workspace { id: string; name: string }
 
@@ -15,6 +14,7 @@ export default function WorkspaceMenu({ workspaces, current, tabCounts, onSwitch
   onRename(id: string, name: string): void;
   onDelete(id: string): void;
 }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<string | null>(null); // workspace id, or "new"
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
@@ -34,7 +34,7 @@ export default function WorkspaceMenu({ workspaces, current, tabCounts, onSwitch
     setEditing(null);
   };
   const input = (initial: string) => (
-    <input className="ws-input" autoFocus defaultValue={initial} placeholder="Nazwa workspace'u"
+    <input className="ws-input" autoFocus defaultValue={initial} placeholder={t("workspace.namePlaceholder")}
       onBlur={(e) => commit(e.target.value)}
       onKeyDown={(e) => { if (e.key === "Enter") commit(e.currentTarget.value); if (e.key === "Escape") setEditing(null); }} />
   );
@@ -53,18 +53,18 @@ export default function WorkspaceMenu({ workspaces, current, tabCounts, onSwitch
               onClick={() => { if (editing !== w.id) { onSwitch(w.id); setOpen(false); } }}>
               <span className="ws-check">{w.id === current && <Check size={14} />}</span>
               {editing === w.id ? input(w.name) : <span className="grow">{w.name}</span>}
-              <span className="dim small">{tabCounts[w.id] ? plural(tabCounts[w.id]) : ""}</span>
-              <button className="icon-btn sm ghost" title="Zmień nazwę" onClick={(e) => { e.stopPropagation(); setEditing(w.id); }}><Pencil size={12} /></button>
+              <span className="dim small">{tabCounts[w.id] ? t("workspace.tabs", { count: tabCounts[w.id] }) : ""}</span>
+              <button className="icon-btn sm ghost" title={t("workspace.rename")} onClick={(e) => { e.stopPropagation(); setEditing(w.id); }}><Pencil size={12} /></button>
               {workspaces.length > 1 && (confirmDel === w.id
-                ? <button className="btn sm primary danger" onClick={(e) => { e.stopPropagation(); setConfirmDel(null); onDelete(w.id); }}>Usuń</button>
-                : <button className="icon-btn sm ghost" title="Usuń workspace (zamyka jego karty)" onClick={(e) => { e.stopPropagation(); setConfirmDel(w.id); }}><Trash2 size={12} /></button>)}
+                ? <button className="btn sm primary danger" onClick={(e) => { e.stopPropagation(); setConfirmDel(null); onDelete(w.id); }}>{t("common.delete")}</button>
+                : <button className="icon-btn sm ghost" title={t("workspace.deleteTitle")} onClick={(e) => { e.stopPropagation(); setConfirmDel(w.id); }}><Trash2 size={12} /></button>)}
             </div>
           ))}
           <div className="ws-sep" />
           {editing === "new"
             ? <div className="ws-item"><span className="ws-check"><Plus size={14} /></span>{input("")}</div>
-            : <div className="ws-item" onClick={() => setEditing("new")}><span className="ws-check"><Plus size={14} /></span><span>Nowy workspace</span></div>}
-          <div className="ws-hint">Każdy workspace ma własne karty i podziały. Układ zapisuje się sam i wraca po ponownym uruchomieniu.</div>
+            : <div className="ws-item" onClick={() => setEditing("new")}><span className="ws-check"><Plus size={14} /></span><span>{t("workspace.new")}</span></div>}
+          <div className="ws-hint">{t("workspace.hint")}</div>
         </div>
       )}
     </div>

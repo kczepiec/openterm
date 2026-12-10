@@ -2,6 +2,7 @@ mod ai;
 mod automations;
 mod brew;
 mod history;
+mod i18n;
 mod monitor;
 mod proxmox;
 mod sftp;
@@ -32,6 +33,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            i18n::app_set_lang,
             pty::pty_spawn,
             pty::pty_write,
             pty::pty_resize,

@@ -179,7 +179,7 @@ fn append_output(out: &mut String, chunk: &str) {
             cut -= 1;
         }
         out.push_str(&chunk[..cut]);
-        out.push_str("\n[... wynik przycięty ...]\n");
+        out.push_str(if crate::i18n::is_pl() { "\n[... wynik przycięty ...]\n" } else { "\n[... output truncated ...]\n" });
     }
 }
 
@@ -225,7 +225,7 @@ async fn run_local(
     cancel: &mut watch::Receiver<bool>,
     sink: &mut (dyn FnMut(&str) + Send),
 ) -> Result<i32, String> {
-    let mut child = shell_command(cmd, cwd).spawn().map_err(|e| format!("nie można uruchomić: {e}"))?;
+    let mut child = shell_command(cmd, cwd).spawn().map_err(|e| crate::t!("cannot start: {e}", "nie można uruchomić: {e}"))?;
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(mut r: R, tx: mpsc::UnboundedSender<String>) {
         tokio::spawn(async move {
@@ -254,12 +254,12 @@ async fn run_local(
             },
             _ = &mut deadline => {
                 let _ = child.kill().await;
-                return Err(format!("przekroczono limit czasu ({} s)", timeout.as_secs()));
+                return Err(crate::t!("timed out ({} s)", "przekroczono limit czasu ({} s)", timeout.as_secs()));
             }
             _ = cancel.changed() => {
                 if *cancel.borrow() {
                     let _ = child.kill().await;
-                    return Err("anulowano".into());
+                    return Err(crate::i18n::tr("cancelled", "anulowano").into());
                 }
             }
         }
@@ -309,7 +309,7 @@ async fn run_host(
                         sink(&text);
                         o.code
                     }),
-                    _ = async { while !*cancel.borrow() { if cancel.changed().await.is_err() { std::future::pending::<()>().await; } } } => Err("anulowano".to_string()),
+                    _ = async { while !*cancel.borrow() { if cancel.changed().await.is_err() { std::future::pending::<()>().await; } } } => Err(crate::i18n::tr("cancelled", "anulowano").to_string()),
                 }
             }
             HostTarget::Missing(e) => Err(e.clone()),
@@ -372,12 +372,12 @@ async fn execute(
 
 fn start_run(app: &AppHandle, auto: &Automation, trigger: &str, params: &HashMap<String, String>) -> Result<String, String> {
     if auto.steps.is_empty() {
-        return Err("automatyzacja nie ma kroków".into());
+        return Err(crate::i18n::tr("automation has no steps", "automatyzacja nie ma kroków").into());
     }
     {
         let l = live().lock().map_err(|e| e.to_string())?;
         if l.values().any(|x| x.automation_id == auto.id) {
-            return Err("ta automatyzacja już działa".into());
+            return Err(crate::i18n::tr("this automation is already running", "ta automatyzacja już działa").into());
         }
     }
     let steps: Vec<Step> = auto
@@ -389,7 +389,7 @@ fn start_run(app: &AppHandle, auto: &Automation, trigger: &str, params: &HashMap
         Target::Local { cwd } => vec![HostPlan { label: "Lokalnie".into(), target: HostTarget::Local(cwd.clone()) }],
         Target::Ssh { conns } => {
             if conns.is_empty() {
-                return Err("nie wybrano żadnego serwera".into());
+                return Err(crate::i18n::tr("no server selected", "nie wybrano żadnego serwera").into());
             }
             conns
                 .iter()
@@ -397,7 +397,7 @@ fn start_run(app: &AppHandle, auto: &Automation, trigger: &str, params: &HashMap
                     Some(c) => HostPlan { label: c.name.clone(), target: HostTarget::Ssh(Box::new(c)) },
                     None => HostPlan {
                         label: id.clone(),
-                        target: HostTarget::Missing(format!("nie ma zapisanego połączenia „{id}”")),
+                        target: HostTarget::Missing(crate::t!("no saved connection \"{id}\"", "nie ma zapisanego połączenia „{id}”")),
                     },
                 })
                 .collect()
@@ -481,21 +481,21 @@ pub fn automations_get(app: AppHandle) -> Vec<Automation> {
 
 #[tauri::command]
 pub fn automations_set(app: AppHandle, list: Vec<Automation>) -> Result<(), String> {
-    let d = config_dir(&app).ok_or("brak katalogu konfiguracji")?;
+    let d = config_dir(&app).ok_or(crate::i18n::tr("no config directory", "brak katalogu konfiguracji"))?;
     let b = serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?;
     std::fs::write(d.join("automations.json"), b).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn automation_run(app: AppHandle, id: String, params: Option<HashMap<String, String>>) -> Result<String, String> {
-    let auto = load_automations(&app).into_iter().find(|a| a.id == id).ok_or("nie znaleziono automatyzacji")?;
+    let auto = load_automations(&app).into_iter().find(|a| a.id == id).ok_or(crate::i18n::tr("automation not found", "nie znaleziono automatyzacji"))?;
     start_run(&app, &auto, "manual", &params.unwrap_or_default())
 }
 
 #[tauri::command]
 pub fn automation_cancel(run_id: String) -> Result<(), String> {
     let l = live().lock().map_err(|e| e.to_string())?;
-    l.get(&run_id).ok_or("to uruchomienie już się zakończyło")?.cancel.send(true).map_err(|e| e.to_string())
+    l.get(&run_id).ok_or(crate::i18n::tr("this run has already finished", "to uruchomienie już się zakończyło"))?.cancel.send(true).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -614,7 +614,7 @@ pub async fn mcp_call(app: &AppHandle, name: &str, args: &Value) -> Option<Resul
 }
 
 async fn mcp_run(app: &AppHandle, args: &Value) -> Result<String, String> {
-    let key = args.get("automation").and_then(|v| v.as_str()).ok_or("brak pola automation")?;
+    let key = args.get("automation").and_then(|v| v.as_str()).ok_or(crate::i18n::tr("missing field: automation", "brak pola automation"))?;
     let params: HashMap<String, String> = args
         .get("params")
         .and_then(|v| v.as_object())
@@ -623,16 +623,16 @@ async fn mcp_run(app: &AppHandle, args: &Value) -> Result<String, String> {
     let auto = load_automations(app)
         .into_iter()
         .find(|a| a.id == key || a.name.eq_ignore_ascii_case(key))
-        .ok_or_else(|| format!("nie znaleziono automatyzacji „{key}”"))?;
+        .ok_or_else(|| crate::t!("automation \"{key}\" not found", "nie znaleziono automatyzacji „{key}”"))?;
     let run_id = start_run(app, &auto, "mcp", &params)?;
     let deadline = Instant::now() + Duration::from_secs(600);
     while live().lock().map(|l| l.contains_key(&run_id)).unwrap_or(false) {
         if Instant::now() > deadline {
-            return Err(format!("limit 10 minut przekroczony; uruchomienie {run_id} nadal trwa (automation_runs)"));
+            return Err(crate::t!("10 minute limit exceeded; run {run_id} is still going (automation_runs)", "limit 10 minut przekroczony; uruchomienie {run_id} nadal trwa (automation_runs)"));
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    let run = load_history(app).into_iter().find(|r| r.id == run_id).ok_or("nie znaleziono wyniku uruchomienia")?;
+    let run = load_history(app).into_iter().find(|r| r.id == run_id).ok_or(crate::i18n::tr("run result not found", "nie znaleziono wyniku uruchomienia"))?;
     serde_json::to_string_pretty(&run).map_err(|e| e.to_string())
 }
 

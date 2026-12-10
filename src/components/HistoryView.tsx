@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ChevronDown, ChevronRight, ClipboardCopy, CornerDownLeft, Play, Search, Trash2 } from "lucide-react";
 import { api, tildify } from "../api";
+import { tr, useT } from "../i18n";
 import type { CommandRecord } from "./TerminalPane";
 import "./HistoryView.css";
 
@@ -12,15 +13,16 @@ interface Props {
 
 const ago = (ms: number) => {
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (s < 45) return "przed chwilą";
-  if (s < 3600) return `${Math.round(s / 60)} min temu`;
-  if (s < 86400) return `${Math.round(s / 3600)} godz. temu`;
-  return `${Math.round(s / 86400)} dn. temu`;
+  if (s < 45) return tr("history.justNow");
+  if (s < 3600) return tr("history.minAgo", { count: Math.round(s / 60) });
+  if (s < 86400) return tr("history.hrAgo", { count: Math.round(s / 3600) });
+  return tr("history.dayAgo", { count: Math.round(s / 86400) });
 };
 
 const dur = (ms: number) => (ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60000)} min ${Math.round((ms % 60000) / 1000)} s`);
 
 export default function HistoryView({ onSend }: Props) {
+  const t = useT();
   const [items, setItems] = useState<CommandRecord[]>([]);
   const [query, setQuery] = useState("");
   const [dir, setDir] = useState("");
@@ -47,8 +49,8 @@ export default function HistoryView({ onSend }: Props) {
   }, []);
 
   useEffect(() => {
-    const t = setTimeout(load, 150);
-    return () => clearTimeout(t);
+    const tm = setTimeout(load, 150);
+    return () => clearTimeout(tm);
   }, [query, dir, failedOnly, load]);
 
   useEffect(() => {
@@ -77,12 +79,12 @@ export default function HistoryView({ onSend }: Props) {
     <div className="view">
       <header className="view-head">
         <div>
-          <h1>Historia</h1>
-          <p>Komendy uruchomione w terminalach OpenTerm</p>
+          <h1>{t("history.title")}</h1>
+          <p>{t("history.subtitle")}</p>
         </div>
         <div className="view-actions">
           <button className={`btn ${confirmClear ? "primary danger" : ""}`} onClick={clear} disabled={!items.length && !confirmClear}>
-            <Trash2 size={14} /> {confirmClear ? "Na pewno? Kliknij ponownie" : "Wyczyść historię"}
+            <Trash2 size={14} /> {confirmClear ? t("history.confirmClear") : t("history.clear")}
           </button>
         </div>
       </header>
@@ -90,17 +92,17 @@ export default function HistoryView({ onSend }: Props) {
       <div className="hist-filters">
         <div className="search-field">
           <Search size={15} className="dim" />
-          <input autoFocus placeholder="Szukaj w komendach…" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input autoFocus placeholder={t("history.search")} value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
         <div className="search-field hist-dir">
-          <input placeholder="Katalog zawiera…" value={dir} onChange={(e) => setDir(e.target.value)} />
+          <input placeholder={t("history.dir")} value={dir} onChange={(e) => setDir(e.target.value)} />
         </div>
-        <button className={`btn ${failedOnly ? "primary" : ""}`} onClick={() => setFailedOnly(!failedOnly)}>Tylko błędy</button>
+        <button className={`btn ${failedOnly ? "primary" : ""}`} onClick={() => setFailedOnly(!failedOnly)}>{t("history.failedOnly")}</button>
       </div>
 
       {error && <div className="mcp-error">{error}</div>}
       {!error && items.length === 0 && (
-        <div className="empty big">{query || dir || failedOnly ? "Brak pasujących komend." : "Historia jest pusta. Komendy pojawią się tu po uruchomieniu w terminalu."}</div>
+        <div className="empty big">{query || dir || failedOnly ? t("history.noMatch") : t("history.empty")}</div>
       )}
 
       <div className="hist-list">
@@ -111,7 +113,7 @@ export default function HistoryView({ onSend }: Props) {
             <div key={r.id} className={`hist-row ${expanded ? "open" : ""}`}>
               <div className="hist-main" onClick={() => setOpen(expanded ? null : r.id)}>
                 {expanded ? <ChevronDown size={14} className="dim" /> : <ChevronRight size={14} className="dim" />}
-                <span className={`hist-dot ${bad ? "fail" : "ok"}`} title={r.exit_code === null ? "brak kodu wyjścia" : `kod wyjścia ${r.exit_code}`} />
+                <span className={`hist-dot ${bad ? "fail" : "ok"}`} title={r.exit_code === null ? t("history.noExit") : t("history.exitCode", { code: r.exit_code })} />
                 <div className="hist-text">
                   <span className="hist-cmd mono">{r.command}</span>
                   <span className="hist-meta dim small">
@@ -120,12 +122,12 @@ export default function HistoryView({ onSend }: Props) {
                   </span>
                 </div>
                 <div className="hist-actions" onClick={(e) => e.stopPropagation()}>
-                  <button className="icon-btn sm ghost" title="Uruchom ponownie" onClick={() => onSend(r.command, true)}><Play size={13} /></button>
-                  <button className="icon-btn sm ghost" title="Wstaw" onClick={() => onSend(r.command, false)}><CornerDownLeft size={13} /></button>
-                  <button className="icon-btn sm ghost" title="Kopiuj" onClick={() => navigator.clipboard.writeText(r.command)}><ClipboardCopy size={13} /></button>
+                  <button className="icon-btn sm ghost" title={t("history.rerun")} onClick={() => onSend(r.command, true)}><Play size={13} /></button>
+                  <button className="icon-btn sm ghost" title={t("history.insert")} onClick={() => onSend(r.command, false)}><CornerDownLeft size={13} /></button>
+                  <button className="icon-btn sm ghost" title={t("history.copy")} onClick={() => navigator.clipboard.writeText(r.command)}><ClipboardCopy size={13} /></button>
                 </div>
               </div>
-              {expanded && <pre className="run-preview hist-out">{r.output_tail || "(brak wyniku)"}</pre>}
+              {expanded && <pre className="run-preview hist-out">{r.output_tail || t("history.noOutput")}</pre>}
             </div>
           );
         })}

@@ -21,6 +21,7 @@ import PackagesView from "./components/PackagesView";
 import FilesView from "./components/FilesView";
 import MonitorView from "./components/MonitorView";
 import { notify } from "./notify";
+import { tr, useLang, useT } from "./i18n";
 import ProxmoxView from "./components/ProxmoxView";
 import AutomationsView from "./components/AutomationsView";
 import AiPanel from "./components/AiPanel";
@@ -29,7 +30,7 @@ import UpdateIsland from "./components/UpdateIsland";
 import Tour from "./components/Tour";
 import Onboarding from "./components/Onboarding";
 import WorkspaceMenu, { Workspace } from "./components/WorkspaceMenu";
-import { LIBRARY, placeholders } from "./snippetLibrary";
+import { catLabel, LIBRARY, placeholders } from "./snippetLibrary";
 import {
   applyWindowEffects, ContainersView, DEFAULT_SETTINGS, LogsView, PortsView, SessionsView, Settings, SettingsView, SshView,
 } from "./components/Views";
@@ -42,22 +43,22 @@ interface Tab {
 
 type View = "terminal" | "sessions" | "history" | "ssh" | "files" | "monitor" | "proxmox" | "containers" | "ports" | "packages" | "snippets" | "automations" | "logs" | "vault" | "settings";
 
-const NAV: { id: View; label: string; icon: typeof TerminalSquare }[] = [
-  { id: "terminal", label: "Terminal", icon: TerminalSquare },
-  { id: "sessions", label: "Sesje", icon: ListTree },
-  { id: "history", label: "Historia", icon: History },
-  { id: "ssh", label: "SSH", icon: Server },
-  { id: "files", label: "Pliki", icon: FolderOpen },
-  { id: "monitor", label: "Monitoring", icon: Activity },
-  { id: "proxmox", label: "Proxmox", icon: HardDrive },
-  { id: "containers", label: "Kontenery", icon: Boxes },
-  { id: "ports", label: "Porty", icon: Network },
-  { id: "packages", label: "Pakiety", icon: Package },
-  { id: "snippets", label: "Snippety", icon: Zap },
-  { id: "automations", label: "Automatyzacje", icon: Workflow },
-  { id: "logs", label: "Logi", icon: ScrollText },
-  { id: "vault", label: "Vault", icon: KeyRound },
-  { id: "settings", label: "Ustawienia", icon: SettingsIcon },
+const NAV_DEF: { id: View; icon: typeof TerminalSquare }[] = [
+  { id: "terminal", icon: TerminalSquare },
+  { id: "sessions", icon: ListTree },
+  { id: "history", icon: History },
+  { id: "ssh", icon: Server },
+  { id: "files", icon: FolderOpen },
+  { id: "monitor", icon: Activity },
+  { id: "proxmox", icon: HardDrive },
+  { id: "containers", icon: Boxes },
+  { id: "ports", icon: Network },
+  { id: "packages", icon: Package },
+  { id: "snippets", icon: Zap },
+  { id: "automations", icon: Workflow },
+  { id: "logs", icon: ScrollText },
+  { id: "vault", icon: KeyRound },
+  { id: "settings", icon: SettingsIcon },
 ];
 
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -86,7 +87,10 @@ function restoreLayout(ws: string): Tab[] {
 }
 
 export default function App() {
-  const [workspaces, setWorkspacesState] = useState<Workspace[]>(() => load("workspaces", [{ id: "default", name: "Lokalny" }]));
+  const t = useT();
+  const lang = useLang();
+  const NAV = useMemo(() => NAV_DEF.map((n) => ({ ...n, label: tr("app.nav_" + n.id) })), [lang]);
+  const [workspaces, setWorkspacesState] = useState<Workspace[]>(() => load("workspaces", [{ id: "default", name: tr("app.localWs") }]));
   const [currentWs, setCurrentWs] = useState(() => (workspaces.some((w) => w.id === currentWsId) ? currentWsId : (currentWsId = workspaces[0].id)));
   const [tabs, setTabs] = useState<Tab[]>(() => restoreLayout(currentWsId));
   const [activeId, setActiveId] = useState(() => tabs[0].id);
@@ -184,7 +188,7 @@ export default function App() {
       listen<{ name: string; level: string; message: string }>("monitor-alert", (e) =>
         notify(`${e.payload.level === "ok" ? "✓" : "⚠"} ${e.payload.name}`, e.payload.message)),
       listen<{ status: string; automation_name: string }>("automation-finished", (e) => {
-        if (!document.hasFocus()) notify(`Automatyzacja: ${e.payload.automation_name}`, e.payload.status === "ok" ? "Zakończona pomyślnie" : `Status: ${e.payload.status}`);
+        if (!document.hasFocus()) notify(tr("app.notifAutomation", { name: e.payload.automation_name }), e.payload.status === "ok" ? tr("app.notifAutomationOk") : tr("app.notifStatus", { status: e.payload.status }));
       }),
       listen<{ request: string; cwd?: string; command?: string; title?: string }>("mcp-open-tab", (e) =>
         openTab({ cwd: e.payload.cwd ?? undefined, command: e.payload.command ?? undefined, title: e.payload.title ?? undefined, mcpRequest: e.payload.request })),
@@ -445,41 +449,43 @@ export default function App() {
 
   // ---------- palette commands ----------
   const commands = useMemo<Command[]>(() => [
-    { id: "new-tab", group: "Terminal", label: "Nowa karta", hint: `${modKey}T`, run: () => openTab({ cwd: activeRef.current.cwd }) },
-    { id: "close-tab", group: "Terminal", label: "Zamknij kartę", hint: `${modKey}W`, run: () => closeTab(activeRef.current.id) },
-    { id: "rename-tab", group: "Terminal", label: "Zmień nazwę karty", run: () => setRenaming(activeRef.current.id) },
-    { id: "split", group: "Terminal", label: "Podziel pionowo", hint: `${modKey}D`, run: () => split("row") },
-    { id: "split-h", group: "Terminal", label: "Podziel poziomo", hint: isMac ? "⇧⌘D" : undefined, run: () => split("column") },
-    { id: "find", group: "Terminal", label: "Szukaj w terminalu", hint: `${modKey}F`, run: () => { setView("terminal"); setSearchOpen(true); } },
-    { id: "clear", group: "Terminal", label: "Wyczyść ekran", run: () => focusedPane()?.term.clear() },
-    { id: "panel", group: "Widok", label: "Pokaż/ukryj panel boczny", hint: `${modKey}B`, run: () => patchSettings({ showRightPanel: !settings.showRightPanel }) },
-    { id: "font+", group: "Widok", label: "Powiększ czcionkę", hint: `${modKey}+`, run: () => fontZoom(1) },
-    { id: "font-", group: "Widok", label: "Pomniejsz czcionkę", hint: `${modKey}-`, run: () => fontZoom(-1) },
-    ...[0.6, 0.8, 1].map((o) => ({ id: "op" + o, group: "Widok", label: `Krycie okna ${o * 100}%`, run: () => patchSettings({ opacity: o }) })),
-    ...visibleNav.map((n, i) => ({ id: "nav-" + n.id, group: "Przejdź", label: n.label, hint: `${modKey}${i + 1}`, run: () => setView(n.id) })),
-    { id: "ssh-new", group: "SSH", label: "Nowe połączenie SSH…", run: () => { setSshNew((n) => n + 1); setView("ssh"); } },
+    { id: "new-tab", group: t("app.group_terminal"), label: t("app.cmd_newTab"), hint: `${modKey}T`, run: () => openTab({ cwd: activeRef.current.cwd }) },
+    { id: "close-tab", group: t("app.group_terminal"), label: t("app.cmd_closeTab"), hint: `${modKey}W`, run: () => closeTab(activeRef.current.id) },
+    { id: "rename-tab", group: t("app.group_terminal"), label: t("app.cmd_renameTab"), run: () => setRenaming(activeRef.current.id) },
+    { id: "split", group: t("app.group_terminal"), label: t("app.cmd_splitV"), hint: `${modKey}D`, run: () => split("row") },
+    { id: "split-h", group: t("app.group_terminal"), label: t("app.cmd_splitH"), hint: isMac ? "⇧⌘D" : undefined, run: () => split("column") },
+    { id: "find", group: t("app.group_terminal"), label: t("app.cmd_find"), hint: `${modKey}F`, run: () => { setView("terminal"); setSearchOpen(true); } },
+    { id: "clear", group: t("app.group_terminal"), label: t("app.cmd_clear"), run: () => focusedPane()?.term.clear() },
+    { id: "panel", group: t("app.group_view"), label: t("app.cmd_togglePanel"), hint: `${modKey}B`, run: () => patchSettings({ showRightPanel: !settings.showRightPanel }) },
+    { id: "font+", group: t("app.group_view"), label: t("app.cmd_fontUp"), hint: `${modKey}+`, run: () => fontZoom(1) },
+    { id: "font-", group: t("app.group_view"), label: t("app.cmd_fontDown"), hint: `${modKey}-`, run: () => fontZoom(-1) },
+    ...[0.6, 0.8, 1].map((o) => ({ id: "op" + o, group: t("app.group_view"), label: t("app.cmd_opacity", { pct: o * 100 }), run: () => patchSettings({ opacity: o }) })),
+    ...visibleNav.map((n, i) => ({ id: "nav-" + n.id, group: t("app.group_go"), label: n.label, hint: `${modKey}${i + 1}`, run: () => setView(n.id) })),
+    { id: "ssh-new", group: "SSH", label: t("app.cmd_sshNew"), run: () => { setSshNew((n) => n + 1); setView("ssh"); } },
     ...conns.map((c) => ({ id: "ssh-" + c.id, group: "SSH", label: `${c.name}  ·  ${sshAddress(c)}`, run: () => connectSsh(c) })),
     ...hosts.filter((h) => !conns.some((c) => c.host === h)).map((h) => ({ id: "sshc-" + h, group: "SSH", label: h, run: () => connectSsh({ id: h, name: h, host: h }) })),
-    ...(projects ?? []).map((p) => ({ id: "proj-" + p, group: "Projekt", label: `Otwórz ${basename(p)}`, run: () => openTab({ cwd: p }) })),
-    ...[...snippets.map((s) => ({ ...s, category: s.category || "Moje" })), ...LIBRARY]
+    ...(projects ?? []).map((p) => ({ id: "proj-" + p, group: t("app.group_project"), label: t("app.cmd_open", { name: basename(p) }), run: () => openTab({ cwd: p }) })),
+    ...[...snippets.map((s) => ({ ...s, category: s.category ? s.category : catLabel("Moje") })), ...LIBRARY]
       .sort((a, b) => Number(favSnippets.includes(b.id)) - Number(favSnippets.includes(a.id)))
-      .map((s) => ({ id: "snip-" + s.id, group: "Snippet", label: `${favSnippets.includes(s.id) ? "★ " : ""}${s.name}  ·  ${s.command}`, hint: s.category, run: () => runSnippet(s) })),
-    ...(containers ?? []).filter((c) => c.state === "running").map((c) => ({ id: "logs-" + c.id, group: "Logi", label: `docker logs ${c.name}`, run: () => openLogs(c) })),
+      .map((s) => ({ id: "snip-" + s.id, group: t("app.group_snippet"), label: `${favSnippets.includes(s.id) ? "★ " : ""}${s.name}  ·  ${s.command}`, hint: s.category, run: () => runSnippet(s) })),
+    ...(containers ?? []).filter((c) => c.state === "running").map((c) => ({ id: "logs-" + c.id, group: t("app.group_logs"), label: `docker logs ${c.name}`, run: () => openLogs(c) })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    ...workspaces.map((w) => ({ id: "ws-" + w.id, group: "Workspace", label: `Przełącz na: ${w.name}`, run: () => switchWorkspace(w.id) })),
-    { id: "guide", group: "Pomoc", label: "Wycieczka po OpenTerm", hint: `${modKey}/`, run: startTour },
-    { id: "ai-open", group: "AI", label: "Asystent AI", hint: `${modKey}I`, run: () => { setView("terminal"); setAiOpen(true); } },
-    { id: "ai-explain", group: "AI", label: "Wyjaśnij ostatni błąd w terminalu", run: () => explainWithAi("Wyjaśnij, co poszło nie tak w ostatniej komendzie i jak to naprawić.") },
-    { id: "broadcast", group: "Terminal", label: broadcastOn ? "Wyłącz broadcast" : "Broadcast: wpisuj do wielu paneli naraz", run: () => { setView("terminal"); setBroadcastOn(!broadcastOn); } },
-  ], [hosts, projects, snippets, favSnippets, containers, settings, conns, workspaces, broadcastOn]);
+    ...workspaces.map((w) => ({ id: "ws-" + w.id, group: t("app.group_workspace"), label: t("app.cmd_switchTo", { name: w.name }), run: () => switchWorkspace(w.id) })),
+    { id: "guide", group: t("app.group_help"), label: t("app.cmd_tour"), hint: `${modKey}/`, run: startTour },
+    { id: "ai-open", group: "AI", label: t("app.cmd_ai"), hint: `${modKey}I`, run: () => { setView("terminal"); setAiOpen(true); } },
+    { id: "ai-explain", group: "AI", label: t("app.cmd_aiExplain"), run: () => explainWithAi(t("app.aiExplainPrompt")) },
+    { id: "broadcast", group: t("app.group_terminal"), label: broadcastOn ? t("app.cmd_broadcastOff") : t("app.cmd_broadcastOn"), run: () => { setView("terminal"); setBroadcastOn(!broadcastOn); } },
+  ], [hosts, projects, snippets, favSnippets, containers, settings, conns, workspaces, broadcastOn, lang]);
 
   const dynamicCommands = (q: string): Command[] => {
     const c = /@|^ssh\s/.test(q) ? parseQuick(q) : null;
-    return c ? [{ id: "quick-ssh", group: "SSH", label: `Połącz: ${sshAddress(c)}`, run: () => connectSsh(c) }] : [];
+    return c ? [{ id: "quick-ssh", group: "SSH", label: t("app.cmd_connect", { addr: sshAddress(c) }), run: () => connectSsh(c) }] : [];
   };
 
 
   const tabTitle = (t: Tab) => t.title ?? (t.cwd ? tildify(t.cwd, home) : "~");
+  const closePaneTitle = t("app.closePane");
+  const tl = t; // `t` is shadowed by tab variables inside the tabs.map below
   const quick = conns.some((c) => c.favorite) ? conns.filter((c) => c.favorite) : conns;
 
   return (
@@ -508,23 +514,23 @@ export default function App() {
               <button className="tab-close" onMouseDown={(e) => e.stopPropagation()} onClick={() => closeTab(t.id)}><X size={13} /></button>
             </div>
           ))}
-          <button className="icon-btn" title={`Nowa karta (${modKey}T)`} onClick={() => openTab({ cwd: active.cwd })}><Plus size={17} /></button>
+          <button className="icon-btn" title={t("app.newTabTitle", { key: modKey })} onClick={() => openTab({ cwd: active.cwd })}><Plus size={17} /></button>
         </div>
         <div className="spacer" data-tauri-drag-region />
         <div className="top-actions">
-          <button className="icon-btn" title={`Szukaj w terminalu (${modKey}F)`} onClick={() => { setView("terminal"); setSearchOpen(true); }}><Search size={17} /></button>
-          <button className={`icon-btn ${aiOpen ? "on" : ""}`} data-tour="ai" title={`Asystent AI (${modKey}I)`} onClick={() => { setView("terminal"); setAiOpen(!aiOpen); }}><Sparkles size={17} /></button>
+          <button className="icon-btn" title={t("app.searchTitle", { key: modKey })} onClick={() => { setView("terminal"); setSearchOpen(true); }}><Search size={17} /></button>
+          <button className={`icon-btn ${aiOpen ? "on" : ""}`} data-tour="ai" title={t("app.aiTitle", { key: modKey })} onClick={() => { setView("terminal"); setAiOpen(!aiOpen); }}><Sparkles size={17} /></button>
           <button className="kbd-btn" onClick={() => setPalette(true)}>{modKey}K</button>
-          <button className={`icon-btn ${settings.showRightPanel ? "on" : ""}`} title={`Panel boczny (${modKey}B)`}
+          <button className={`icon-btn ${settings.showRightPanel ? "on" : ""}`} title={t("app.panelTitle", { key: modKey })}
             onClick={() => patchSettings({ showRightPanel: !settings.showRightPanel })}><PanelRight size={17} /></button>
-          <button className="icon-btn" data-tour="settings" title="Ustawienia" onClick={() => setView("settings")}><Cog size={17} /></button>
+          <button className="icon-btn" data-tour="settings" title={t("common.settings")} onClick={() => setView("settings")}><Cog size={17} /></button>
         </div>
       </div>
 
       <div className="body">
         {/* ---------- sidebar ---------- */}
         <nav className="sidebar">
-          <div className="side-label">Workspace</div>
+          <div className="side-label">{t("app.workspace")}</div>
           <WorkspaceMenu workspaces={workspaces} current={currentWs}
             tabCounts={Object.fromEntries(workspaces.map((w) => [w.id, tabs.filter((t) => t.ws === w.id).length]))}
             onSwitch={switchWorkspace} onCreate={createWorkspace} onDelete={deleteWorkspace}
@@ -543,11 +549,11 @@ export default function App() {
 
           <div className="side-section">
             <div className="side-label row-between">
-              <span>Szybkie połączenia</span>
-              <button className="icon-btn sm ghost" title="Nowe połączenie SSH" onClick={() => { setSshNew((n) => n + 1); setView("ssh"); }}><Plus size={14} /></button>
+              <span>{t("app.quickConns")}</span>
+              <button className="icon-btn sm ghost" title={t("app.newSsh")} onClick={() => { setSshNew((n) => n + 1); setView("ssh"); }}><Plus size={14} /></button>
             </div>
             {quick.length === 0 && (
-              <div className="side-empty">Dodaj połączenie przyciskiem + lub wpisz user@host w {modKey}K</div>
+              <div className="side-empty">{t("app.quickEmpty", { key: modKey })}</div>
             )}
             <ul className="side-list">
               {quick.slice(0, 8).map((c) => (
@@ -561,14 +567,14 @@ export default function App() {
 
           <div className="side-section">
             <div className="side-label row-between">
-              <span>Projekty</span>
-              <button className="icon-btn sm ghost" title="Dodaj projekt" onClick={addProject}><Plus size={14} /></button>
+              <span>{t("app.projects")}</span>
+              <button className="icon-btn sm ghost" title={t("app.addProject")} onClick={addProject}><Plus size={14} /></button>
             </div>
             <ul className="side-list">
               {(projects ?? []).map((p) => (
                 <li key={p} onClick={() => openTab({ cwd: p })} title={p}>
                   <Folder size={15} /><span>{basename(p)}</span>
-                  <button className="side-remove" title="Usuń z listy"
+                  <button className="side-remove" title={t("app.removeFromList")}
                     onClick={(e) => { e.stopPropagation(); setProjects((projects ?? []).filter((x) => x !== p)); }}><X size={12} /></button>
                 </li>
               ))}
@@ -591,15 +597,15 @@ export default function App() {
               {searchOpen && (
                 <div className="term-search">
                   <Search size={14} className="dim" />
-                  <input autoFocus value={searchQ} placeholder="Szukaj…"
+                  <input autoFocus value={searchQ} placeholder={t("app.searchPlaceholder")}
                     onChange={(e) => { setSearchQ(e.target.value); runSearch(e.target.value); }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") runSearch(searchQ, e.shiftKey);
                       if (e.key === "Escape") closeSearch();
                     }} />
-                  <button className="icon-btn sm ghost" title="Poprzedni (⇧Enter)" onClick={() => runSearch(searchQ, true)}><ChevronUp size={14} /></button>
-                  <button className="icon-btn sm ghost" title="Następny (Enter)" onClick={() => runSearch(searchQ)}><ChevronDown size={14} /></button>
-                  <button className="icon-btn sm ghost" title="Zamknij (Esc)" onClick={closeSearch}><X size={14} /></button>
+                  <button className="icon-btn sm ghost" title={t("app.prev")} onClick={() => runSearch(searchQ, true)}><ChevronUp size={14} /></button>
+                  <button className="icon-btn sm ghost" title={t("app.nextMatch")} onClick={() => runSearch(searchQ)}><ChevronDown size={14} /></button>
+                  <button className="icon-btn sm ghost" title={t("app.closeEsc")} onClick={closeSearch}><X size={14} /></button>
                 </div>
               )}
               {tabs.map((t) => {
@@ -619,7 +625,7 @@ export default function App() {
                         <div className={`pane ${isSplit && t.focused === i ? "focused" : ""} ${isSplit && t.focused !== i ? "dimmed" : ""}`}
                           style={isSplit ? { flex: `${i === 0 ? t.ratio : 1 - t.ratio} 1 0` } : undefined}>
                           {isSplit && (
-                            <button className="pane-close" title="Zamknij panel" onClick={() => closePane(t.id, p.key)}><X size={12} /></button>
+                            <button className="pane-close" title={closePaneTitle} onClick={() => closePane(t.id, p.key)}><X size={12} /></button>
                           )}
                           <TerminalPane
                             paneKey={p.key}
@@ -634,8 +640,8 @@ export default function App() {
                             cursorStyle={settings.cursorStyle}
                             onFocus={() => updateTab(t.id, { focused: i })}
                             onExit={() => closePane(t.id, p.key)}
-                            onExplain={(command, output) => explainWithAi(`Komenda \`${command}\` dała taki wynik. Wyjaśnij, co się stało i jak to naprawić:\n\n${output.slice(-6000)}`)}
-                            onLongCommand={(r: CommandRecord) => notify(r.exit_code === 0 ? "✓ Komenda zakończona" : `✗ Komenda zakończona (kod ${r.exit_code})`, `${r.command} · ${Math.round(r.duration_ms / 1000)} s`)}
+                            onExplain={(command, output) => explainWithAi(`${tl("app.aiExplainCmd", { command })}\n\n${output.slice(-6000)}`)}
+                            onLongCommand={(r: CommandRecord) => notify(r.exit_code === 0 ? tl("app.cmdDone") : tl("app.cmdFailed", { code: r.exit_code ?? "?" }), `${r.command} · ${Math.round(r.duration_ms / 1000)} s`)}
                           />
                         </div>
                       </Fragment>
@@ -665,12 +671,12 @@ export default function App() {
 
           {/* ---------- bottom bar ---------- */}
           <footer className="bottombar">
-            <button className="chip" onClick={() => setPalette(true)}><kbd>{modKey}K</kbd>Komendy</button>
+            <button className="chip" onClick={() => setPalette(true)}><kbd>{modKey}K</kbd>{t("app.chipCommands")}</button>
             <ChevronRight size={14} className="dim" />
-            <button className="chip" onClick={() => openTab({ cwd: active.cwd })}><kbd>{modKey}T</kbd>Nowa karta</button>
-            <button className="chip" onClick={() => setView("logs")}><ScrollText size={15} />Podgląd logów</button>
-            <button className={`chip ${broadcastOn ? "on" : ""}`} title="Wpisuj jednocześnie do wielu paneli" onClick={() => { setView("terminal"); setBroadcastOn(!broadcastOn); }}><RadioTower size={15} />Broadcast</button>
-            <button className="chip" onClick={() => split("row")}><Columns2 size={15} />{active.panes.length > 1 ? "Scal widok" : "Podziel widok"}</button>
+            <button className="chip" onClick={() => openTab({ cwd: active.cwd })}><kbd>{modKey}T</kbd>{t("app.chipNewTab")}</button>
+            <button className="chip" onClick={() => setView("logs")}><ScrollText size={15} />{t("app.chipLogs")}</button>
+            <button className={`chip ${broadcastOn ? "on" : ""}`} title={t("app.chipBroadcastTitle")} onClick={() => { setView("terminal"); setBroadcastOn(!broadcastOn); }}><RadioTower size={15} />Broadcast</button>
+            <button className="chip" onClick={() => split("row")}><Columns2 size={15} />{active.panes.length > 1 ? t("app.chipMerge") : t("app.chipSplit")}</button>
             <div className="spacer" />
             <div className="chip static"><span className="dot on" />{shell || "Shell"}{!isMac && <Monitor size={14} />}</div>
           </footer>

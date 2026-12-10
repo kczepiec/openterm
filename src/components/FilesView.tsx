@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   ArrowUp, Check, Download, File as FileIcon, Folder, FolderPlus, Link2, Pencil, RotateCw, Save, Terminal, Trash2, Upload, X,
 } from "lucide-react";
+import { locale, tr, useLang, useT } from "../i18n";
 import "./FilesView.css";
 
 interface Conn { id: string; name: string; host: string; user?: string; port?: number; identity?: string }
@@ -23,7 +24,7 @@ function human(n: number) {
 }
 
 function when(t: number) {
-  return t ? new Date(t * 1000).toLocaleString("pl-PL", { dateStyle: "short", timeStyle: "short" }) : "—";
+  return t ? new Date(t * 1000).toLocaleString(locale(), { dateStyle: "short", timeStyle: "short" }) : "—";
 }
 
 function joinPath(dir: string, name: string) {
@@ -44,6 +45,8 @@ function sshCommand(c: Conn, remote: string) {
 }
 
 export default function FilesView({ onCommand }: { onCommand: (command: string, title: string) => void }) {
+  const t = useT();
+  const lang = useLang();
   const [conns, setConns] = useState<Conn[]>([]);
   const [connId, setConnId] = useState("");
   const [path, setPath] = useState("");
@@ -123,7 +126,7 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
     setError("");
     const errors: string[] = [];
     for (let i = 0; i < files.length; i++) {
-      setBusy(`Wysyłanie ${i + 1}/${files.length}: ${files[i].split("/").pop()}…`);
+      setBusy(tr("files.uploading", { i: i + 1, n: files.length, name: files[i].split("/").pop() ?? "" }));
       try {
         await invoke("sftp_upload", { conn: c, local: files[i], remoteDir: p });
       } catch (e) {
@@ -141,10 +144,10 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
     let dead = false;
     getCurrentWebview()
       .onDragDropEvent((ev) => {
-        const t = ev.payload.type;
-        if (t === "enter" || t === "over") setDragOver(true);
-        else if (t === "leave") setDragOver(false);
-        else if (t === "drop") {
+        const evType = ev.payload.type;
+        if (evType === "enter" || evType === "over") setDragOver(true);
+        else if (evType === "leave") setDragOver(false);
+        else if (evType === "drop") {
           setDragOver(false);
           uploadFiles(ev.payload.paths);
         }
@@ -158,11 +161,11 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
     const dir = sort.asc ? 1 : -1;
     return [...entries].sort((a, b) => {
       if (isDir(a) !== isDir(b)) return isDir(a) ? -1 : 1;
-      const c = sort.key === "name" ? a.name.localeCompare(b.name, "pl", { numeric: true, sensitivity: "base" })
+      const c = sort.key === "name" ? a.name.localeCompare(b.name, locale(), { numeric: true, sensitivity: "base" })
         : sort.key === "size" ? a.size - b.size : a.mtime - b.mtime;
       return c * dir;
     });
-  }, [entries, sort]);
+  }, [entries, sort, lang]);
 
   const setSortKey = (key: SortKey) => setSort((s) => (s.key === key ? { key, asc: !s.asc } : { key, asc: true }));
   const arrow = (key: SortKey) => (sort.key === key ? (sort.asc ? " ▲" : " ▼") : "");
@@ -174,7 +177,7 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
       // unknown target: try as a directory first
       try { await invoke<Entry[]>("sftp_list", { conn: connId, path: full }); return go(full); } catch { /* it is a file */ }
     }
-    setBusy(`Otwieranie ${e.name}…`);
+    setBusy(t("files.opening", { name: e.name }));
     setError("");
     try {
       const text = await invoke<string>("sftp_read_text", { conn: connId, path: full });
@@ -189,7 +192,7 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
   const download = async (e: Entry) => {
     const dest = await save({ defaultPath: e.name });
     if (!dest) return;
-    act(`Pobieranie ${e.name}…`, () => invoke("sftp_download", { conn: connId, remotePath: joinPath(path, e.name), local: dest }), false);
+    act(t("files.downloading", { name: e.name }), () => invoke("sftp_download", { conn: connId, remotePath: joinPath(path, e.name), local: dest }), false);
   };
 
   const pickUpload = async () => {
@@ -202,19 +205,19 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
     const { name, value } = renaming;
     setRenaming(null);
     if (!value.trim() || value === name) return;
-    act("Zmiana nazwy…", () => invoke("sftp_rename", { conn: connId, from: joinPath(path, name), to: joinPath(path, value.trim()) }));
+    act(t("files.renaming"), () => invoke("sftp_rename", { conn: connId, from: joinPath(path, name), to: joinPath(path, value.trim()) }));
   };
 
   const submitMkdir = () => {
     const name = (newDir ?? "").trim();
     setNewDir(null);
     if (!name) return;
-    act("Tworzenie folderu…", () => invoke("sftp_mkdir", { conn: connId, path: joinPath(path, name) }));
+    act(t("files.creating"), () => invoke("sftp_mkdir", { conn: connId, path: joinPath(path, name) }));
   };
 
   const doDelete = (e: Entry) => {
     setConfirmDel("");
-    act(`Usuwanie ${e.name}…`, () => invoke("sftp_delete", { conn: connId, path: joinPath(path, e.name), isDir: e.kind === "d" }));
+    act(t("files.deleting", { name: e.name }), () => invoke("sftp_delete", { conn: connId, path: joinPath(path, e.name), isDir: e.kind === "d" }));
   };
 
   const saveEditor = async () => {
@@ -239,23 +242,23 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
       <div className="view files-view">
         <header className="view-head">
           <div>
-            <h1>{editor.path.split("/").pop()} {dirty && <span className="files-dirty" title="Niezapisane zmiany">●</span>}</h1>
+            <h1>{editor.path.split("/").pop()} {dirty && <span className="files-dirty" title={t("files.unsaved")}>●</span>}</h1>
             <p className="mono">{conn?.name}:{editor.path}</p>
           </div>
           <div className="view-actions">
             {editor.confirmClose ? (
               <>
-                <span className="dim small">Odrzucić niezapisane zmiany?</span>
-                <button className="btn primary danger sm" onClick={() => setEditor(null)}>Odrzuć</button>
-                <button className="btn sm" onClick={() => setEditor({ ...editor, confirmClose: false })}>Wróć</button>
+                <span className="dim small">{t("files.discard_q")}</span>
+                <button className="btn primary danger sm" onClick={() => setEditor(null)}>{t("files.discard")}</button>
+                <button className="btn sm" onClick={() => setEditor({ ...editor, confirmClose: false })}>{t("files.back")}</button>
               </>
             ) : (
               <>
                 <button className="btn primary" disabled={!dirty || editor.saving} onClick={saveEditor}>
-                  <Save size={14} /> {editor.saving ? "Zapisywanie…" : "Zapisz (⌘S)"}
+                  <Save size={14} /> {editor.saving ? t("files.saving") : t("files.save")}
                 </button>
                 <button className="btn" onClick={() => (dirty ? setEditor({ ...editor, confirmClose: true }) : setEditor(null))}>
-                  <X size={14} /> Zamknij
+                  <X size={14} /> {t("common.close")}
                 </button>
               </>
             )}
@@ -272,10 +275,10 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
             if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); saveEditor(); }
             if (e.key === "Tab") {
               e.preventDefault();
-              const t = e.currentTarget, s = t.selectionStart;
-              const v = t.value.slice(0, s) + "\t" + t.value.slice(t.selectionEnd);
+              const ta = e.currentTarget, s = ta.selectionStart;
+              const v = ta.value.slice(0, s) + "\t" + ta.value.slice(ta.selectionEnd);
               setEditor({ ...editor, text: v });
-              requestAnimationFrame(() => { t.selectionStart = t.selectionEnd = s + 1; });
+              requestAnimationFrame(() => { ta.selectionStart = ta.selectionEnd = s + 1; });
             }
           }}
         />
@@ -287,12 +290,12 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
     <div className={`view files-view${dragOver ? " files-drop" : ""}`}>
       <header className="view-head">
         <div>
-          <h1>Pliki</h1>
-          <p>Zdalny menedżer plików przez SSH</p>
+          <h1>{t("files.title")}</h1>
+          <p>{t("files.subtitle")}</p>
         </div>
         <div className="view-actions">
           <select className="select" value={connId} onChange={(e) => connect(e.target.value)}>
-            <option value="">Wybierz serwer…</option>
+            <option value="">{t("files.pick_server")}</option>
             {conns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
           </select>
         </div>
@@ -300,13 +303,13 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
 
       {!conn ? (
         <div className="empty big">
-          {conns.length ? "Wybierz serwer, aby przeglądać pliki." : "Brak zapisanych połączeń SSH — dodaj je w widoku SSH."}
+          {conns.length ? t("files.pick_hint") : t("files.no_conns")}
         </div>
       ) : (
         <>
           <div className="files-toolbar">
-            <button className="icon-btn" title="Katalog wyżej" disabled={!path || path === "/"} onClick={() => go(parentOf(path))}><ArrowUp size={15} /></button>
-            <button className="icon-btn" title="Odśwież" disabled={!path} onClick={reload}><RotateCw size={15} className={loading ? "spin" : ""} /></button>
+            <button className="icon-btn" title={t("files.up")} disabled={!path || path === "/"} onClick={() => go(parentOf(path))}><ArrowUp size={15} /></button>
+            <button className="icon-btn" title={t("common.refresh")} disabled={!path} onClick={reload}><RotateCw size={15} className={loading ? "spin" : ""} /></button>
             {pathEdit !== null ? (
               <input
                 className="files-pathinput mono"
@@ -320,7 +323,7 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
                 onBlur={() => setPathEdit(null)}
               />
             ) : (
-              <div className="files-crumbs" onDoubleClick={() => setPathEdit(path)} title="Kliknij dwukrotnie, aby wpisać ścieżkę">
+              <div className="files-crumbs" onDoubleClick={() => setPathEdit(path)} title={t("files.edit_path_tip")}>
                 <button className="files-crumb" onClick={() => go("/")}>/</button>
                 {crumbs.map((c, i) => (
                   <span key={i} className="files-crumb-wrap">
@@ -328,18 +331,18 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
                     {i < crumbs.length - 1 && <span className="files-sep">/</span>}
                   </span>
                 ))}
-                <button className="icon-btn sm ghost files-edit" title="Edytuj ścieżkę" onClick={() => setPathEdit(path)}><Pencil size={12} /></button>
+                <button className="icon-btn sm ghost files-edit" title={t("files.edit_path")} onClick={() => setPathEdit(path)}><Pencil size={12} /></button>
               </div>
             )}
             <div className="grow" />
-            <button className="btn sm" disabled={!path} onClick={pickUpload}><Upload size={14} /> Wyślij plik</button>
-            <button className="btn sm" disabled={!path} onClick={() => setNewDir("")}><FolderPlus size={14} /> Nowy folder</button>
+            <button className="btn sm" disabled={!path} onClick={pickUpload}><Upload size={14} /> {t("files.upload")}</button>
+            <button className="btn sm" disabled={!path} onClick={() => setNewDir("")}><FolderPlus size={14} /> {t("files.new_folder")}</button>
             <button
               className="btn sm"
               disabled={!path}
               onClick={() => onCommand(sshCommand(conn, `cd ${sq(path)} && exec $SHELL -l`), `${conn.name}:${path}`)}
             >
-              <Terminal size={14} /> Terminal tutaj
+              <Terminal size={14} /> {t("files.terminal_here")}
             </button>
           </div>
 
@@ -349,24 +352,24 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
           <div className="files-table card">
             <div className="files-row files-head">
               <span />
-              <button onClick={() => setSortKey("name")}>Nazwa{arrow("name")}</button>
-              <button className="files-num" onClick={() => setSortKey("size")}>Rozmiar{arrow("size")}</button>
-              <button onClick={() => setSortKey("mtime")}>Zmodyfikowano{arrow("mtime")}</button>
-              <span>Uprawnienia</span>
+              <button onClick={() => setSortKey("name")}>{t("files.col_name")}{arrow("name")}</button>
+              <button className="files-num" onClick={() => setSortKey("size")}>{t("files.col_size")}{arrow("size")}</button>
+              <button onClick={() => setSortKey("mtime")}>{t("files.col_modified")}{arrow("mtime")}</button>
+              <span>{t("files.col_perms")}</span>
               <span />
             </div>
             {newDir !== null && (
               <div className="files-row">
                 <span className="files-icon"><Folder size={15} /></span>
                 <input
-                  className="files-inline" autoFocus placeholder="Nazwa folderu" value={newDir}
+                  className="files-inline" autoFocus placeholder={t("files.folder_name")} value={newDir}
                   onChange={(e) => setNewDir(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter") submitMkdir(); if (e.key === "Escape") setNewDir(null); }}
                 />
                 <span /><span /><span />
                 <span className="files-actions">
-                  <button className="icon-btn sm" title="Utwórz" onClick={submitMkdir}><Check size={14} /></button>
-                  <button className="icon-btn sm" title="Anuluj" onClick={() => setNewDir(null)}><X size={14} /></button>
+                  <button className="icon-btn sm" title={t("files.create")} onClick={submitMkdir}><Check size={14} /></button>
+                  <button className="icon-btn sm" title={t("common.cancel")} onClick={() => setNewDir(null)}><X size={14} /></button>
                 </span>
               </div>
             )}
@@ -390,25 +393,25 @@ export default function FilesView({ onCommand }: { onCommand: (command: string, 
                 <span className="files-actions">
                   {confirmDel === e.name ? (
                     <>
-                      <button className="btn primary danger sm" onClick={() => doDelete(e)}>Usuń{e.kind === "d" ? " z zawartością" : ""}</button>
-                      <button className="btn sm" onClick={() => setConfirmDel("")}>Anuluj</button>
+                      <button className="btn primary danger sm" onClick={() => doDelete(e)}>{e.kind === "d" ? t("files.delete_all") : t("common.delete")}</button>
+                      <button className="btn sm" onClick={() => setConfirmDel("")}>{t("common.cancel")}</button>
                     </>
                   ) : (
                     <>
-                      {!isDir(e) && <button className="icon-btn sm" title="Pobierz" onClick={() => download(e)}><Download size={14} /></button>}
-                      <button className="icon-btn sm" title="Zmień nazwę" onClick={() => setRenaming({ name: e.name, value: e.name })}><Pencil size={14} /></button>
-                      <button className="icon-btn sm" title="Usuń" onClick={() => setConfirmDel(e.name)}><Trash2 size={14} /></button>
+                      {!isDir(e) && <button className="icon-btn sm" title={t("files.download")} onClick={() => download(e)}><Download size={14} /></button>}
+                      <button className="icon-btn sm" title={t("files.rename")} onClick={() => setRenaming({ name: e.name, value: e.name })}><Pencil size={14} /></button>
+                      <button className="icon-btn sm" title={t("common.delete")} onClick={() => setConfirmDel(e.name)}><Trash2 size={14} /></button>
                     </>
                   )}
                 </span>
               </div>
             ))}
-            {!loading && !sorted.length && !error && <div className="empty">Pusty katalog.</div>}
+            {!loading && !sorted.length && !error && <div className="empty">{t("files.empty_dir")}</div>}
           </div>
-          <p className="dim small files-hint">Przeciągnij pliki z Findera, aby wysłać je do bieżącego katalogu.</p>
+          <p className="dim small files-hint">{t("files.drop_hint")}</p>
         </>
       )}
-      {dragOver && conn && <div className="files-dropzone">Upuść, aby wysłać do {path}</div>}
+      {dragOver && conn && <div className="files-dropzone">{t("files.drop", { path })}</div>}
     </div>
   );
 }

@@ -41,8 +41,7 @@ Shell, SSH, Proxmox, Docker and an AI assistant that runs commands only when you
 
 The app is signed with a Developer ID and notarized by Apple. New versions show up in the bottom-left corner of the sidebar and install with one click.
 
-> [!NOTE]
-> The interface is in Polish for now. English and other languages are coming in the next version.
+OpenTerm speaks **English** and **Polish**: it follows your system language, and you can switch in *Settings → Appearance → Language*.
 
 ## Development
 
@@ -69,6 +68,7 @@ cd src-tauri && cargo test
 
 ```
 src/              React 19 + TypeScript UI
+src/locales/      translations (one file per area, `en` + `pl`)
 src-tauri/src/    Rust backend: PTY, SSH/SFTP, Proxmox, AI, Vault, MCP
 src-tauri/shell/  zsh and bash integration scripts
 scripts/          local release tooling

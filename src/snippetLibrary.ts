@@ -1,3 +1,5 @@
+import { getLang } from "./i18n";
+
 /**
  * Built-in snippet library.
  * `{{name}}` marks a value asked for before running (letters, digits, spaces, `_` and `-` only,
@@ -6,13 +8,18 @@
  */
 export interface LibSnippet {
   id: string;
+  /** Category id (Polish key, stable) - use `catLabel(catId)` to display it. */
+  catId: string;
+  /** Localized (getter, resolved at read time for the current language). */
   category: string;
+  /** Localized (getter, resolved at read time for the current language). */
   name: string;
   command: string;
   danger?: boolean;
   os?: "mac" | "linux";
 }
 
+/** Row names are the Polish text; English equivalents live in EN_NAMES / EN_CATEGORIES / EN_PLACEHOLDERS below. */
 type Row = [name: string, command: string, ...flags: ("!" | "mac" | "linux")[]];
 
 const LIB: Record<string, { os?: "mac" | "linux"; rows: Row[] }> = {
@@ -344,11 +351,12 @@ const LIB: Record<string, { os?: "mac" | "linux"; rows: Row[] }> = {
   },
 };
 
-export const LIBRARY: LibSnippet[] = Object.entries(LIB).flatMap(([category, { os, rows }]) =>
+export const LIBRARY: LibSnippet[] = Object.entries(LIB).flatMap(([catId, { os, rows }]) =>
   rows.map(([name, command, ...flags], i) => ({
-    id: `lib:${category}:${i}`,
-    category,
-    name,
+    id: `lib:${catId}:${i}`,
+    catId,
+    get category() { return catLabel(catId); },
+    get name() { return getLang() === "en" ? EN_NAMES[name] ?? name : name; },
     command,
     danger: flags.includes("!") || undefined,
     os: (flags.find((f) => f === "mac" || f === "linux") as LibSnippet["os"]) ?? os,
@@ -369,3 +377,127 @@ export function placeholders(command: string): string[] {
 export function fillPlaceholders(command: string, values: Record<string, string>): string {
   return command.replace(/\{\{([\p{L}\d _-]+)\}\}/gu, (_m, n: string) => values[n] ?? "");
 }
+
+const EN_CATEGORIES: Record<string, string> = {
+  Sieć: "Network", Procesy: "Processes", "Pliki i dyski": "Files and disks", "Bazy danych": "Databases",
+  Narzędzia: "Tools", Moje: "Mine",
+};
+
+/** Category label in the current language (unknown/custom categories are shown as typed). */
+export const catLabel = (id: string) => (getLang() === "en" ? EN_CATEGORIES[id] ?? id : id);
+
+const EN_PLACEHOLDERS: Record<string, string> = {
+  autor: "author", "wiadomość": "message", "gałąź": "branch", opis: "description", plik: "file", od: "from", do: "to",
+  tekst: "text", kontener: "container", obraz: "image", "ścieżka": "path", "usługa": "service", nazwa: "name",
+  "ścieżka aplikacji": "app path", rozszerzenie: "extension", archiwum: "archive", katalog: "directory",
+  "źródło": "source", cel: "destination", domena: "domain", komenda: "command", "plik logu": "log file",
+  "port lokalny": "local port", "port zdalny": "remote port", pakiet: "package", skrypt: "script", fraza: "query",
+  baza: "database", wzorzec: "pattern", "kontekst": "context", miasto: "city",
+};
+
+/** Field label for a `{{placeholder}}` in the current language (custom names are shown as typed). */
+export const placeholderLabel = (name: string) => (getLang() === "en" ? EN_PLACEHOLDERS[name] ?? name : name);
+
+const EN_NAMES: Record<string, string> = {
+  // Git
+  "Status skrócony": "Short status", "Log jako graf": "Log as graph", "Commity autora": "Commits by author",
+  "Diff przygotowanych zmian": "Diff of staged changes", "Dodaj wszystko i commit": "Add all and commit",
+  "Popraw ostatni commit (bez zmiany opisu)": "Amend last commit (keep message)", "Nowa gałąź": "New branch",
+  "Przełącz gałąź": "Switch branch", "Gałęzie wg daty": "Branches by date", "Pull z rebase": "Pull with rebase",
+  "Push nowej gałęzi": "Push new branch", "Fetch wszystkiego + prune": "Fetch all + prune", "Stash z opisem": "Stash with message",
+  "Lista stash": "List stashes", "Przywróć ostatni stash": "Pop last stash",
+  "Cofnij ostatni commit (zachowaj zmiany)": "Undo last commit (keep changes)", "Odrzuć zmiany w pliku": "Discard changes in file",
+  "Usuń scalone gałęzie lokalne": "Delete merged local branches", "Kto zmienił linie pliku": "Blame file lines",
+  "Szukaj tekstu w historii": "Search text in history", "Pliki z ostatniego commita": "Files from last commit",
+  "Ostatnie tagi": "Recent tags", "Cherry-pick commita": "Cherry-pick commit", "Podgląd czyszczenia nieśledzonych": "Preview untracked cleanup",
+  "Usuń nieśledzone pliki": "Delete untracked files", "Zdalne repozytoria": "Remote repositories", "Rozmiar repozytorium": "Repository size",
+  "Statystyki autorów": "Author stats", "Zmiany od wczoraj": "Changes since yesterday", "Twardy reset do origin": "Hard reset to origin",
+  // Docker
+  "Kontenery (tabela)": "Containers (table)", "Wszystkie kontenery": "All containers", "Logi na żywo": "Live logs",
+  "Wejdź do kontenera (sh)": "Enter container (sh)", "Wejdź do kontenera (bash)": "Enter container (bash)",
+  "Restart kontenera": "Restart container", "Zużycie zasobów": "Resource usage", "Obrazy": "Images", "Pobierz obraz": "Pull image",
+  "Uruchom tymczasowy kontener": "Run temporary container", "Adres IP kontenera": "Container IP address",
+  "Stan healthcheck": "Healthcheck status", "Procesy w kontenerze": "Processes in container", "Kopiuj plik z kontenera": "Copy file from container",
+  "Zbuduj obraz": "Build image", "Historia warstw obrazu": "Image layer history", "Sieci": "Networks", "Wolumeny": "Volumes",
+  "Zajętość dysku": "Disk usage", "Sprzątanie nieużywanych zasobów": "Prune unused resources", "Usuń nieużywane obrazy": "Delete unused images",
+  "Zatrzymaj wszystkie kontenery": "Stop all containers", "Kontekst Dockera": "Docker contexts",
+  // Docker Compose
+  "Uruchom w tle": "Start in background", "Uruchom z przebudową": "Start with rebuild", "Zatrzymaj": "Stop", "Status usług": "Service status",
+  "Logi usługi": "Service logs", "Aktualizuj obrazy i uruchom": "Update images and start", "Restart usługi": "Restart service",
+  "Shell w usłudze": "Shell in service", "Sprawdź konfigurację": "Check configuration", "Zatrzymaj i usuń wolumeny": "Stop and remove volumes",
+  // Proxmox
+  "Wersja Proxmox VE": "Proxmox VE version", "Lista maszyn VM": "List VMs", "Lista kontenerów LXC": "List LXC containers",
+  "Zasoby klastra": "Cluster resources", "Status klastra": "Cluster status", "Status magazynów": "Storage status", "Start VM": "Start VM",
+  "Wyłącz VM (łagodnie)": "Shut down VM (graceful)", "Restart VM": "Reboot VM", "Zatrzymaj VM (twardo)": "Stop VM (forced)",
+  "Konfiguracja VM": "VM configuration", "Odblokuj VM": "Unlock VM", "Snapshot VM": "VM snapshot", "Lista snapshotów VM": "List VM snapshots",
+  "Przywróć snapshot VM": "Roll back VM snapshot", "Start LXC": "Start LXC", "Wyłącz LXC": "Shut down LXC", "Wejdź do LXC": "Enter LXC",
+  "Konfiguracja LXC": "LXC configuration", "Backup VM/CT": "Back up VM/CT", "Dostępne szablony LXC": "Available LXC templates",
+  "Ostatnie zadania węzła": "Recent node tasks", "Usługi Proxmox": "Proxmox services", "Status ZFS": "ZFS status",
+  "Pule ZFS i zajętość": "ZFS pools and usage", "Aktualizacja Proxmox": "Update Proxmox",
+  // Linux / systemd
+  "Status usługi": "Service status", "Logi usługi na żywo": "Live service logs", "Usługi z błędem": "Failed services",
+  "Błędy od uruchomienia": "Errors since boot", "Wersja systemu i jądra": "OS and kernel version", "Pamięć": "Memory",
+  "Dyski i partycje": "Disks and partitions", "Top CPU": "Top CPU", "Top RAM": "Top RAM", "Otwarte porty": "Open ports",
+  "Zalogowani użytkownicy": "Logged-in users", "Ostatnie logowania": "Recent logins", "Dostępne aktualizacje": "Available updates",
+  "Aktualizacja systemu (apt)": "System update (apt)", "Zadania cron": "Cron jobs", "Firewall (ufw)": "Firewall (ufw)",
+  "Temperatury": "Temperatures", "Obciążenie I/O": "I/O load", "Restart serwera": "Reboot server",
+  // macOS
+  "Wersja systemu": "OS version", "Informacje o sprzęcie": "Hardware info", "Bateria": "Battery", "Czas działania": "Uptime",
+  "Statystyki pamięci": "Memory stats", "Wyczyść cache DNS": "Flush DNS cache", "Pokaż ukryte pliki w Finderze": "Show hidden files in Finder",
+  "Ukryj ukryte pliki w Finderze": "Hide hidden files in Finder", "Nie usypiaj komputera": "Keep Mac awake",
+  "Otwórz katalog w Finderze": "Open folder in Finder", "Kopiuj bieżącą ścieżkę": "Copy current path",
+  "Zużycie energii CPU": "CPU power usage", "Usuń kwarantannę aplikacji": "Remove app quarantine",
+  "Przebuduj indeks Spotlight": "Rebuild Spotlight index", "Aktywna sieć Wi‑Fi": "Current Wi-Fi network", "Prędkość internetu": "Internet speed",
+  // Files and disks
+  "Zajętość katalogów": "Directory sizes", "Wolne miejsce": "Free space", "Pliki większe niż 100 MB": "Files larger than 100 MB",
+  "Szukaj pliku po nazwie": "Find file by name", "Szukaj tekstu w plikach": "Search text in files", "Drzewo katalogów": "Directory tree",
+  "Zmienione w ostatniej godzinie": "Changed in the last hour", "Liczba linii kodu": "Lines of code",
+  "Spakuj katalog (tar.gz)": "Archive directory (tar.gz)", "Rozpakuj tar.gz": "Extract tar.gz", "Spakuj do zip": "Zip directory",
+  "Suma SHA-256": "SHA-256 checksum", "Synchronizuj katalogi (rsync)": "Sync directories (rsync)", "Lista z uprawnieniami": "List with permissions",
+  "Śledź koniec pliku": "Follow file tail", "Usuń pliki .DS_Store": "Delete .DS_Store files",
+  // Network
+  "Publiczny adres IP": "Public IP address", "Lokalny adres IP": "Local IP address", "Lokalne adresy IP": "Local IP addresses",
+  "Kto słucha na porcie": "Who listens on port", "Zabij proces na porcie": "Kill process on port", "Ping": "Ping", "Traceroute": "Traceroute",
+  "DNS – adresy": "DNS - addresses", "DNS – rekordy": "DNS - records", "Nagłówki HTTP": "HTTP headers", "Czasy odpowiedzi HTTP": "HTTP response times",
+  "Test portu TCP": "TCP port test", "Certyfikat SSL (daty)": "SSL certificate (dates)", "Urządzenia w sieci lokalnej (ARP)": "Local network devices (ARP)",
+  "Aktywne połączenia": "Active connections", "Serwer HTTP z bieżącego katalogu": "HTTP server from current directory", "Pobierz plik": "Download file",
+  // Processes
+  "Szukaj procesu": "Find process", "Zabij proces po nazwie": "Kill process by name", "Zabij proces po PID": "Kill process by PID",
+  "Procesy z rodzicami": "Processes with parents", "Monitor procesów": "Process monitor", "Monitor procesów (htop)": "Process monitor (htop)",
+  "Otwarte pliki procesu": "Open files of process", "Uruchom w tle (nohup)": "Run in background (nohup)", "Zadania w tle": "Background jobs",
+  "Zmierz czas komendy": "Time a command",
+  // SSH
+  "Wygeneruj klucz ed25519": "Generate ed25519 key", "Skopiuj klucz na serwer": "Copy key to server", "Pokaż klucz publiczny": "Show public key",
+  "Klucz publiczny do schowka": "Public key to clipboard", "Dodaj klucz do agenta (Keychain)": "Add key to agent (Keychain)",
+  "Klucze w agencie": "Keys in agent", "Tunel portu lokalnego": "Local port tunnel", "Proxy SOCKS": "SOCKS proxy",
+  "Wyślij plik (scp)": "Upload file (scp)", "Pobierz plik (scp)": "Download file (scp)", "Usuń host z known_hosts": "Remove host from known_hosts",
+  "Test połączenia (verbose)": "Connection test (verbose)", "Konfiguracja SSH": "SSH config",
+  // Node / npm
+  "Zainstaluj zależności": "Install dependencies", "Czysta instalacja (CI)": "Clean install (CI)", "Tryb deweloperski": "Dev mode", "Build": "Build",
+  "Testy": "Tests", "Skrypty projektu": "Project scripts", "Przestarzałe pakiety": "Outdated packages", "Audyt bezpieczeństwa": "Security audit",
+  "Zależności najwyższego poziomu": "Top-level dependencies", "Pakiety globalne": "Global packages", "Wersje Node i npm": "Node and npm versions",
+  "Przeinstaluj node_modules": "Reinstall node_modules", "Dodaj pakiet": "Add package", "Dodaj pakiet deweloperski": "Add dev package",
+  // Python
+  "Utwórz venv": "Create venv", "Aktywuj venv": "Activate venv", "Zainstaluj requirements": "Install requirements", "Zapisz requirements": "Save requirements",
+  "Testy (pytest)": "Tests (pytest)", "uv: synchronizuj": "uv: sync", "uv: uruchom skrypt": "uv: run script",
+  "Formatuj JSON ze schowka": "Format JSON from clipboard",
+  // Rust / Tauri
+  "cargo build": "cargo build", "cargo run": "cargo run", "cargo test": "cargo test", "Clippy (ostrzeżenia jako błędy)": "Clippy (warnings as errors)",
+  "Formatowanie": "Formatting", "Aktualizuj zależności": "Update dependencies", "Tauri dev": "Tauri dev", "Tauri build": "Tauri build",
+  // Homebrew
+  "Aktualizuj wszystko": "Update everything", "Sprzątanie": "Cleanup", "Zainstaluj pakiet": "Install package", "Szukaj pakietu": "Search package",
+  "Usługi": "Services", "Diagnostyka": "Diagnostics",
+  // Databases
+  "PostgreSQL – połącz": "PostgreSQL - connect", "PostgreSQL – dump": "PostgreSQL - dump", "PostgreSQL w kontenerze": "PostgreSQL in container",
+  "PostgreSQL – rozmiary baz": "PostgreSQL - database sizes", "Redis – ping": "Redis - ping", "Redis – pamięć": "Redis - memory",
+  "Redis – klucze wg wzorca": "Redis - keys by pattern", "MySQL – połącz": "MySQL - connect", "MongoDB – połącz": "MongoDB - connect",
+  "SQLite – otwórz": "SQLite - open",
+  // Kubernetes
+  "Pody we wszystkich namespace": "Pods in all namespaces", "Węzły": "Nodes", "Logi poda": "Pod logs", "Opis poda": "Describe pod",
+  "Shell w podzie": "Shell in pod", "Konteksty": "Contexts", "Zmień kontekst": "Switch context", "Zużycie zasobów podów": "Pod resource usage",
+  "Restart deploymentu": "Restart deployment", "Przekieruj port usługi": "Forward service port", "Zdarzenia (najnowsze)": "Recent events",
+  // Tools
+  "Losowe hasło": "Random password", "UUID": "UUID", "Base64 – zakoduj": "Base64 - encode", "Base64 – odkoduj": "Base64 - decode",
+  "Unix timestamp teraz": "Current Unix timestamp", "Timestamp na datę": "Timestamp to date", "Pogoda": "Weather", "Kalendarz": "Calendar",
+  "Ostatnie komendy": "Recent commands", "Wyczyść ekran": "Clear screen",
+};

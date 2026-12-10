@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
+import { useT } from "../i18n";
 
 export interface Command {
   id: string;
@@ -10,6 +11,7 @@ export interface Command {
 }
 
 export default function CommandPalette({ commands, dynamic, onClose }: { commands: Command[]; dynamic?: (q: string) => Command[]; onClose: () => void }) {
+  const t = useT();
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
   const input = useRef<HTMLInputElement>(null);
@@ -42,7 +44,7 @@ export default function CommandPalette({ commands, dynamic, onClose }: { command
           <input
             ref={input}
             value={q}
-            placeholder="Wpisz komendę, host SSH, projekt…"
+            placeholder={t("palette.placeholder")}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Escape") onClose();
@@ -53,7 +55,7 @@ export default function CommandPalette({ commands, dynamic, onClose }: { command
           />
         </div>
         <ul className="palette-list" ref={list}>
-          {filtered.length === 0 && <li className="palette-empty">Brak wyników</li>}
+          {filtered.length === 0 && <li className="palette-empty">{t("palette.empty")}</li>}
           {filtered.map((c, i) => (
             <li key={c.id} className={i === sel ? "active" : ""} onMouseEnter={() => setSel(i)} onClick={() => exec(c)}>
               <span className="palette-group">{c.group}</span>

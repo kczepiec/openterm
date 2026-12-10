@@ -221,23 +221,23 @@ fn parse_metrics(out: &str) -> Metrics {
 fn evaluate(m: &Metrics, th: &Thresholds) -> BTreeMap<String, Problem> {
     let mut p = BTreeMap::new();
     if let Some(d) = m.disk_pct().filter(|d| *d > th.disk) {
-        p.insert("disk".into(), Problem { level: "warn", msg: format!("Dysk zapełniony w {d:.0}% (próg {:.0}%)", th.disk), ok_msg: "Zajętość dysku wróciła do normy".into() });
+        p.insert("disk".into(), Problem { level: "warn", msg: crate::t!("Disk {d:.0}% full (threshold {:.0}%)", "Dysk zapełniony w {d:.0}% (próg {:.0}%)", th.disk), ok_msg: crate::i18n::tr("Disk usage back to normal", "Zajętość dysku wróciła do normy").into() });
     }
     if let Some(r) = m.mem_pct().filter(|r| *r > th.mem) {
-        p.insert("mem".into(), Problem { level: "warn", msg: format!("Pamięć RAM zajęta w {r:.0}% (próg {:.0}%)", th.mem), ok_msg: "Zajętość RAM wróciła do normy".into() });
+        p.insert("mem".into(), Problem { level: "warn", msg: crate::t!("RAM {r:.0}% used (threshold {:.0}%)", "Pamięć RAM zajęta w {r:.0}% (próg {:.0}%)", th.mem), ok_msg: crate::i18n::tr("RAM usage back to normal", "Zajętość RAM wróciła do normy").into() });
     }
     if let (Some(l), Some(c)) = (m.load1, m.cpus.filter(|c| *c > 0)) {
         let per = l / c as f64;
         if per > th.load_per_cpu {
-            p.insert("load".into(), Problem { level: "warn", msg: format!("Wysokie obciążenie: {per:.1} na rdzeń (próg {:.1})", th.load_per_cpu), ok_msg: "Obciążenie wróciło do normy".into() });
+            p.insert("load".into(), Problem { level: "warn", msg: crate::t!("High load: {per:.1} per core (threshold {:.1})", "Wysokie obciążenie: {per:.1} na rdzeń (próg {:.1})", th.load_per_cpu), ok_msg: crate::i18n::tr("Load back to normal", "Obciążenie wróciło do normy").into() });
         }
     }
     if m.failed_count.unwrap_or(0) > 0 {
         let names = m.failed_units.join(", ");
-        p.insert("failed".into(), Problem { level: "warn", msg: format!("Uszkodzone jednostki systemd: {names}"), ok_msg: "Brak uszkodzonych jednostek systemd".into() });
+        p.insert("failed".into(), Problem { level: "warn", msg: crate::t!("Failed systemd units: {names}", "Uszkodzone jednostki systemd: {names}"), ok_msg: crate::i18n::tr("No failed systemd units", "Brak uszkodzonych jednostek systemd").into() });
     }
     for s in m.services.iter().filter(|s| !s.ok) {
-        p.insert(format!("svc:{}", s.name), Problem { level: "error", msg: format!("Usługa {} nie działa ({})", s.name, s.state), ok_msg: format!("Usługa {} działa ponownie", s.name) });
+        p.insert(format!("svc:{}", s.name), Problem { level: "error", msg: crate::t!("Service {} is down ({})", "Usługa {} nie działa ({})", s.name, s.state), ok_msg: crate::t!("Service {} is running again", "Usługa {} działa ponownie", s.name) });
     }
     p
 }
@@ -266,16 +266,16 @@ async fn poll_host(c: &SshConn, services: &[String]) -> Result<Metrics, String> 
     if r.code != 0 {
         let e = r.stderr.trim();
         return Err(if r.code == 255 && e.contains("Permission denied") {
-            "host wymaga hasła — dodaj klucz SSH".into()
+            crate::i18n::tr("host requires a password — add an SSH key", "host wymaga hasła — dodaj klucz SSH").into()
         } else if e.is_empty() {
-            format!("ssh zakończony kodem {}", r.code)
+            crate::t!("ssh exited with code {}", "ssh zakończony kodem {}", r.code)
         } else {
             e.lines().last().unwrap_or(e).to_string()
         });
     }
     let m = parse_metrics(&r.stdout);
     if m.hostname.is_none() && m.cpus.is_none() && m.uptime_secs.is_none() {
-        return Err("brak danych (to nie jest host Linux?)".into());
+        return Err(crate::i18n::tr("no data (is this not a Linux host?)", "brak danych (to nie jest host Linux?)").into());
     }
     Ok(m)
 }
@@ -321,7 +321,7 @@ pub async fn poll_all(app: &AppHandle) {
                 }
                 Err(e) => {
                     let mut active = old_active.clone();
-                    let unreachable = Problem { level: "error", msg: format!("Host niedostępny: {e}"), ok_msg: "Host znów dostępny".into() };
+                    let unreachable = Problem { level: "error", msg: crate::t!("Host unreachable: {e}", "Host niedostępny: {e}"), ok_msg: crate::i18n::tr("Host reachable again", "Host znów dostępny").into() };
                     active.insert("unreachable".into(), unreachable);
                     let only_unreach = |m: &BTreeMap<String, Problem>| m.get("unreachable").cloned().map(|p| BTreeMap::from([("unreachable".to_string(), p)])).unwrap_or_default();
                     alerts.extend(diff_alerts(&only_unreach(&old_active), &only_unreach(&active), &c.id, &c.name));
@@ -374,7 +374,7 @@ pub fn monitor_config_set(app: AppHandle, config: MonitorConfig) -> Result<(), S
     for h in &mut config.hosts {
         h.services.retain(|s| valid_service(s));
     }
-    let p = config_path(&app).ok_or("brak katalogu konfiguracji")?;
+    let p = config_path(&app).ok_or(crate::i18n::tr("no config directory", "brak katalogu konfiguracji"))?;
     std::fs::write(p, serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let a = app.clone();
     tauri::async_runtime::spawn(async move { poll_all(&a).await });

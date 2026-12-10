@@ -5,6 +5,7 @@ import {
   Search, Server, SquareTerminal, Trash2, X, Monitor, Box, Clock, Activity,
 } from "lucide-react";
 import { SshConn, sshCommand } from "../ssh";
+import { locale, useT } from "../i18n";
 import "./ProxmoxView.css";
 
 interface Cluster {
@@ -24,18 +25,16 @@ interface Confirm { title: string; text: string; label: string; danger?: boolean
 
 const EMPTY: Cluster = { id: "", name: "", host: "", port: 8006, token_id: "", verify_tls: false, ssh_conn: null };
 
-const TASK_NAMES: Record<string, string> = {
-  qmstart: "Start VM", qmstop: "Zatrzymanie VM", qmshutdown: "Wyłączenie VM", qmreboot: "Restart VM", qmsuspend: "Wstrzymanie VM",
-  qmresume: "Wznowienie VM", qmsnapshot: "Snapshot VM", qmrollback: "Przywrócenie snapshotu VM", qmdelsnapshot: "Usunięcie snapshotu VM",
-  vzstart: "Start LXC", vzstop: "Zatrzymanie LXC", vzshutdown: "Wyłączenie LXC", vzreboot: "Restart LXC", vzsuspend: "Wstrzymanie LXC",
-  vzresume: "Wznowienie LXC", vzsnapshot: "Snapshot LXC", vzrollback: "Przywrócenie snapshotu LXC", vzdelsnapshot: "Usunięcie snapshotu LXC",
-  vzdump: "Backup", qmigrate: "Migracja VM", vzmigrate: "Migracja LXC",
-};
+const TASK_TYPES = new Set([
+  "qmstart", "qmstop", "qmshutdown", "qmreboot", "qmsuspend", "qmresume", "qmsnapshot", "qmrollback", "qmdelsnapshot",
+  "vzstart", "vzstop", "vzshutdown", "vzreboot", "vzsuspend", "vzresume", "vzsnapshot", "vzrollback", "vzdelsnapshot",
+  "vzdump", "qmigrate", "vzmigrate",
+]);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const gib = (b: number) => (b / 1073741824).toFixed(b >= 10737418240 ? 0 : 1);
 const pct = (a: number, b: number) => (b > 0 ? Math.min(100, (a / b) * 100) : 0);
-const when = (s: number) => new Date(s * 1000).toLocaleString("pl-PL", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const when = (s: number) => new Date(s * 1000).toLocaleString(locale(), { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
 function uptime(s: number): string {
   if (!s) return "—";
@@ -73,6 +72,7 @@ function Meter({ label, value, text, color }: { label: string; value: number; te
 const C_CPU = "#a78bfa", C_RAM = "#60a5fa", C_DISK = "#34d399";
 
 export default function ProxmoxView({ onCommand }: { onCommand: (command: string, title: string) => void }) {
+  const t = useT();
   const [clusters, setClusters] = useState<Cluster[] | null>(null);
   const [activeId, setActiveId] = useState("");
   const [ov, setOv] = useState<Overview | null>(null);
@@ -172,7 +172,7 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
     const conn = conns.find((c) => c.id === cluster?.ssh_conn);
     if (!conn) return;
     const remote = g.type === "qemu" ? `qm terminal ${g.vmid}` : `pct enter ${g.vmid}`;
-    onCommand(`${sshCommand(conn).replace(/^ssh /, "ssh -t ")} ${remote}`, `${g.name || g.vmid} · konsola`);
+    onCommand(`${sshCommand(conn).replace(/^ssh /, "ssh -t ")} ${remote}`, t("proxmox.console_title", { name: g.name || g.vmid }));
   };
 
   // ---- form ----
@@ -182,7 +182,7 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
     setBusy(true); setFormMsg(null);
     try {
       const v = await invoke<string>("proxmox_test", { cluster: draft(), secret: secret || null });
-      setFormMsg({ ok: true, text: `Połączono — ${v}` });
+      setFormMsg({ ok: true, text: t("proxmox.connected", { version: v }) });
     } catch (e) { setFormMsg({ ok: false, text: String(e) }); }
     setBusy(false);
   };
@@ -199,7 +199,7 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
 
   const deleteCluster = (c: Cluster) =>
     askConfirm({
-      title: "Usunąć klaster?", text: `„${c.name}” zniknie z OpenTerm razem z zapisanym tokenem. Sam Proxmox nie zostanie zmieniony.`, label: "Usuń", danger: true,
+      title: t("proxmox.del_title"), text: t("proxmox.del_text", { name: c.name }), label: t("common.delete"), danger: true,
       onOk: async () => {
         try { await invoke("proxmox_cluster_delete", { id: c.id }); const l = await loadClusters(); if (!l.length) setForm({ ...EMPTY }); }
         catch (e) { setError(String(e)); }
@@ -222,53 +222,53 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
   const field = (patch: Partial<Cluster>) => setForm((f) => (f ? { ...f, ...patch } : f));
 
   // ---- render ----
-  if (clusters === null) return <div className="view"><p className="empty big">Ładowanie…</p></div>;
+  if (clusters === null) return <div className="view"><p className="empty big">{t("common.loading")}</p></div>;
 
   if (form) {
     const editing = !!form.id;
     return (
       <div className="view">
         <header className="view-head">
-          <div><h1>Proxmox</h1><p>{editing ? "Edycja klastra" : "Połącz serwer Proxmox VE przez token API"}</p></div>
+          <div><h1>Proxmox</h1><p>{editing ? t("proxmox.edit_cluster") : t("proxmox.connect_sub")}</p></div>
           <div className="view-actions">
-            {clusters.length > 0 && <button className="btn" onClick={() => { setForm(null); setSecret(""); setFormMsg(null); }}>Anuluj</button>}
+            {clusters.length > 0 && <button className="btn" onClick={() => { setForm(null); setSecret(""); setFormMsg(null); }}>{t("common.cancel")}</button>}
           </div>
         </header>
         {!editing && (
           <div className="card pxm-help">
-            <div className="card-head"><KeyRound size={16} /><span>Jak utworzyć token API</span></div>
+            <div className="card-head"><KeyRound size={16} /><span>{t("proxmox.help_title")}</span></div>
             <ol>
-              <li>W panelu Proxmox: <b>Datacenter → Permissions → API Tokens → Add</b>.</li>
-              <li>Wybierz użytkownika (np. <span className="mono">root@pam</span>) i nazwę tokenu (np. <span className="mono">openterm</span>). Skopiuj sekret — Proxmox pokaże go tylko raz.</li>
-              <li><b>Privilege Separation:</b> odznaczone = token ma uprawnienia użytkownika. Zaznaczone = token ma własne uprawnienia; nadaj mu w <b>Datacenter → Permissions</b> rolę np. <span className="mono">PVEVMAdmin</span> na ścieżce <span className="mono">/</span>.</li>
-              <li>ID tokenu to <span className="mono">użytkownik@realm!nazwa</span>, np. <span className="mono">root@pam!openterm</span>. Sekret trafia do systemowego pęku kluczy i nigdy nie wraca do interfejsu.</li>
+              <li>{t("proxmox.help1")}<b>Datacenter → Permissions → API Tokens → Add</b>.</li>
+              <li>{t("proxmox.help2_a")}<span className="mono">root@pam</span>{t("proxmox.help2_b")}<span className="mono">openterm</span>{t("proxmox.help2_c")}</li>
+              <li><b>Privilege Separation:</b>{t("proxmox.help3_a")}<b>Datacenter → Permissions</b>{t("proxmox.help3_b")}<span className="mono">PVEVMAdmin</span>{t("proxmox.help3_c")}<span className="mono">/</span>.</li>
+              <li>{t("proxmox.help4_a")}<span className="mono">{t("proxmox.help4_fmt")}</span>{t("proxmox.help4_b")}<span className="mono">root@pam!openterm</span>{t("proxmox.help4_c")}</li>
             </ol>
           </div>
         )}
         <div className="form-grid pxm-form">
-          <label className="span3">Nazwa<input value={form.name} placeholder="Homelab" onChange={(e) => field({ name: e.target.value })} /></label>
+          <label className="span3">{t("common.name")}<input value={form.name} placeholder="Homelab" onChange={(e) => field({ name: e.target.value })} /></label>
           <label className="span3">Host<input value={form.host} placeholder="192.168.1.10" onChange={(e) => field({ host: e.target.value })} /></label>
           <label className="span2">Port<input type="number" value={form.port} onChange={(e) => field({ port: Number(e.target.value) })} /></label>
-          <label className="span4">ID tokenu<input value={form.token_id} placeholder="root@pam!openterm" onChange={(e) => field({ token_id: e.target.value })} /></label>
+          <label className="span4">{t("proxmox.token_id")}<input value={form.token_id} placeholder="root@pam!openterm" onChange={(e) => field({ token_id: e.target.value })} /></label>
           <label className="span3">
-            Sekret tokenu
-            <input type="password" autoComplete="off" value={secret} placeholder={form.has_secret ? "zapisany — zostaw puste, aby zachować" : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"} onChange={(e) => setSecret(e.target.value)} />
+            {t("proxmox.token_secret")}
+            <input type="password" autoComplete="off" value={secret} placeholder={form.has_secret ? t("proxmox.secret_saved") : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"} onChange={(e) => setSecret(e.target.value)} />
           </label>
           <label className="span3">
-            Połączenie SSH (do konsol)
+            {t("proxmox.ssh_conn")}
             <select value={form.ssh_conn ?? ""} onChange={(e) => field({ ssh_conn: e.target.value || null })}>
-              <option value="">— brak —</option>
+              <option value="">{t("proxmox.none")}</option>
               {conns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </label>
           <label className="span6 pxm-check">
-            <span><input type="checkbox" checked={form.verify_tls} onChange={(e) => field({ verify_tls: e.target.checked })} /> Weryfikuj certyfikat TLS</span>
-            <small className="dim">Zostaw odznaczone dla domyślnego certyfikatu self-signed w domowym Proxmoxie.</small>
+            <span><input type="checkbox" checked={form.verify_tls} onChange={(e) => field({ verify_tls: e.target.checked })} /> {t("proxmox.verify_tls")}</span>
+            <small className="dim">{t("proxmox.tls_hint")}</small>
           </label>
           {formMsg && <div className={`span6 ${formMsg.ok ? "pxm-ok" : "mcp-error"}`}>{formMsg.text}</div>}
           <div className="form-actions">
-            <button className="btn" disabled={busy || !form.host || !form.token_id} onClick={testForm}>Testuj połączenie</button>
-            <button className="btn primary" disabled={busy || !form.host || !form.token_id} onClick={saveForm}>Zapisz</button>
+            <button className="btn" disabled={busy || !form.host || !form.token_id} onClick={testForm}>{t("proxmox.test_conn")}</button>
+            <button className="btn primary" disabled={busy || !form.host || !form.token_id} onClick={saveForm}>{t("common.save")}</button>
           </div>
         </div>
       </div>
@@ -280,23 +280,23 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
   return (
     <div className="view">
       <header className="view-head">
-        <div><h1>Proxmox</h1><p>{cluster ? `${cluster.host}:${cluster.port}` : "Brak klastra"}</p></div>
+        <div><h1>Proxmox</h1><p>{cluster ? `${cluster.host}:${cluster.port}` : t("proxmox.no_cluster")}</p></div>
         <div className="view-actions">
           {clusters.length > 1 && (
             <select className="select" value={activeId} onChange={(e) => setActiveId(e.target.value)}>
               {clusters.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           )}
-          <button className="icon-btn" title="Odśwież" onClick={() => { refresh(); refreshTasks(); }}><RefreshCw size={15} /></button>
-          {cluster && <button className="icon-btn" title="Edytuj klaster" onClick={() => { setForm({ ...cluster }); setSecret(""); setFormMsg(null); }}><Pencil size={15} /></button>}
-          {cluster && <button className="icon-btn" title="Usuń klaster" onClick={() => deleteCluster(cluster)}><Trash2 size={15} /></button>}
-          <button className="btn" onClick={() => { setForm({ ...EMPTY }); setSecret(""); setFormMsg(null); }}><Plus size={14} /> Dodaj klaster</button>
+          <button className="icon-btn" title={t("common.refresh")} onClick={() => { refresh(); refreshTasks(); }}><RefreshCw size={15} /></button>
+          {cluster && <button className="icon-btn" title={t("proxmox.edit_cluster_tip")} onClick={() => { setForm({ ...cluster }); setSecret(""); setFormMsg(null); }}><Pencil size={15} /></button>}
+          {cluster && <button className="icon-btn" title={t("proxmox.delete_cluster_tip")} onClick={() => deleteCluster(cluster)}><Trash2 size={15} /></button>}
+          <button className="btn" onClick={() => { setForm({ ...EMPTY }); setSecret(""); setFormMsg(null); }}><Plus size={14} /> {t("proxmox.add_cluster")}</button>
         </div>
       </header>
 
       {error && <div className="mcp-error pxm-banner">{error}</div>}
       {notice && <div className="pxm-ok pxm-banner">{notice}</div>}
-      {!ov && !error && <p className="empty big">Pobieranie danych…</p>}
+      {!ov && !error && <p className="empty big">{t("proxmox.fetching")}</p>}
 
       {ov && (() => {
         const run = ov.guests.filter((g) => g.status === "running");
@@ -311,14 +311,14 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
                   <div className="pxm-hero-icon"><Server size={20} /></div>
                   <div>
                     <div className="pxm-hero-name">{n.node} <span className={`pxm-pill ${online ? "on" : "off"}`}><i />{online ? "online" : n.status || "offline"}</span></div>
-                    <div className="pxm-hero-sub"><Clock size={12} /> {online ? `uptime ${uptime(n.uptime)}` : "węzeł niedostępny"} · {n.maxcpu} rdzeni · {gib(n.maxmem)} GiB RAM</div>
+                    <div className="pxm-hero-sub"><Clock size={12} /> {online ? `uptime ${uptime(n.uptime)}` : t("proxmox.node_down")} · {t("proxmox.cores", { n: n.maxcpu })} · {gib(n.maxmem)} GiB RAM</div>
                   </div>
                 </div>
                 {online && (
                   <div className="pxm-rings">
-                    <Ring label="CPU" value={n.cpu * 100} detail={`${n.maxcpu} rdz.`} color={C_CPU} />
+                    <Ring label="CPU" value={n.cpu * 100} detail={t("proxmox.cores_short", { n: n.maxcpu })} color={C_CPU} />
                     <Ring label="RAM" value={pct(n.mem, n.maxmem)} detail={`${gib(n.mem)} / ${gib(n.maxmem)} GiB`} color={C_RAM} />
-                    <Ring label="Dysk" value={pct(n.disk, n.maxdisk)} detail={`${gib(n.disk)} / ${gib(n.maxdisk)} GiB`} color={C_DISK} />
+                    <Ring label={t("proxmox.disk")} value={pct(n.disk, n.maxdisk)} detail={`${gib(n.disk)} / ${gib(n.maxdisk)} GiB`} color={C_DISK} />
                   </div>
                 )}
               </section>
@@ -326,15 +326,15 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
           })}
 
           <div className="pxm-stats">
-            <div className="pxm-stat-tile"><Activity size={16} /><div><b>{run.length}<span>/{ov.guests.length}</span></b><small>działa</small></div></div>
-            <div className="pxm-stat-tile vm"><Monitor size={16} /><div><b>{vms.filter((g) => g.status === "running").length}<span>/{vms.length}</span></b><small>maszyny VM</small></div></div>
-            <div className="pxm-stat-tile ct"><Box size={16} /><div><b>{cts.filter((g) => g.status === "running").length}<span>/{cts.length}</span></b><small>kontenery LXC</small></div></div>
+            <div className="pxm-stat-tile"><Activity size={16} /><div><b>{run.length}<span>/{ov.guests.length}</span></b><small>{t("proxmox.stat_running")}</small></div></div>
+            <div className="pxm-stat-tile vm"><Monitor size={16} /><div><b>{vms.filter((g) => g.status === "running").length}<span>/{vms.length}</span></b><small>{t("proxmox.stat_vms")}</small></div></div>
+            <div className="pxm-stat-tile ct"><Box size={16} /><div><b>{cts.filter((g) => g.status === "running").length}<span>/{cts.length}</span></b><small>{t("proxmox.stat_cts")}</small></div></div>
           </div>
 
           <div className="pxm-toolbar">
-            <div className="search-field"><Search size={15} /><input placeholder="Szukaj po nazwie, ID lub tagu" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+            <div className="search-field"><Search size={15} /><input placeholder={t("proxmox.search_ph")} value={q} onChange={(e) => setQ(e.target.value)} /></div>
             <div className="seg pxm-seg">
-              {([["", "Wszystkie"], ["running", "Działają"], ["stopped", "Zatrzymane"]] as const).map(([v, l]) => (
+              {([["", t("proxmox.f_all")], ["running", t("proxmox.f_running")], ["stopped", t("proxmox.f_stopped")]] as const).map(([v, l]) => (
                 <button key={v} className={statusFilter === v ? "on" : ""} onClick={() => setStatusFilter(v)}>{l}</button>
               ))}
             </div>
@@ -343,7 +343,7 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
           {groups.map(({ node, guests }) => (
             <section key={node.node} className="pxm-group">
               {ov.nodes.length > 1 && <div className="section-title">{node.node} <span className="dim">· {guests.length}</span></div>}
-              {guests.length === 0 && <p className="empty">Brak maszyn na tym węźle.</p>}
+              {guests.length === 0 && <p className="empty">{t("proxmox.no_guests")}</p>}
               <div className="pxm-grid">
               {guests.map((g) => {
                 const key = `${g.node}/${g.vmid}`;
@@ -356,21 +356,21 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
                       <div className="pxm-card-icon"><Icon size={16} /><span className={`pxm-dot ${running ? "on" : stopped ? "off" : "mid"}`} title={g.status} /></div>
                       <div className="pxm-card-title">
                         <div className="pxm-name" title={g.name}>{g.name || `(${g.type} ${g.vmid})`}</div>
-                        <div className="pxm-card-sub"><span className="mono">{g.vmid}</span> · {g.type === "qemu" ? "VM" : "LXC"} · {running ? uptime(g.uptime) : stopped ? "zatrzymana" : g.status}</div>
+                        <div className="pxm-card-sub"><span className="mono">{g.vmid}</span> · {g.type === "qemu" ? "VM" : "LXC"} · {running ? uptime(g.uptime) : stopped ? t("proxmox.stopped_lc") : g.status}</div>
                       </div>
                       <span className="pxm-menu-wrap">
-                        <button className="icon-btn pxm-act" title="Więcej" onClick={() => setMenu(menu === key ? "" : key)}><MoreHorizontal size={15} /></button>
+                        <button className="icon-btn pxm-act" title={t("proxmox.more")} onClick={() => setMenu(menu === key ? "" : key)}><MoreHorizontal size={15} /></button>
                         {menu === key && (
                           <div className="pxm-menu">
                             {!stopped && (
                               <button className="danger" onClick={() => askConfirm({
-                                title: "Zatrzymać siłowo?", text: `„${g.name || g.vmid}” zostanie natychmiast zatrzymana, bez zamykania systemu. Możesz stracić niezapisane dane.`,
-                                label: "Zatrzymaj siłowo", danger: true, onOk: () => guestAction(g, "stop", "zatrzymanie zlecone"),
-                              })}><X size={13} /> Zatrzymaj siłowo</button>
+                                title: t("proxmox.force_title"), text: t("proxmox.force_text", { name: g.name || g.vmid }),
+                                label: t("proxmox.force_label"), danger: true, onOk: () => guestAction(g, "stop", t("proxmox.ok_stop")),
+                              })}><X size={13} /> {t("proxmox.force_label")}</button>
                             )}
-                            <button onClick={() => { setMenu(""); setSnapGuest(g); }}><Camera size={13} /> Snapshoty</button>
-                            <button onClick={() => { setMenu(""); act(() => invoke<string>("proxmox_backup", { id: activeId, node: g.node, vmid: g.vmid }), `${g.name || g.vmid}: backup rozpoczęty`); }}><DatabaseBackup size={13} /> Backup teraz</button>
-                            <button disabled={!conn} title={conn ? "" : "Powiąż połączenie SSH w ustawieniach klastra"} onClick={() => openConsole(g)}><SquareTerminal size={13} /> Konsola</button>
+                            <button onClick={() => { setMenu(""); setSnapGuest(g); }}><Camera size={13} /> {t("proxmox.snapshots")}</button>
+                            <button onClick={() => { setMenu(""); act(() => invoke<string>("proxmox_backup", { id: activeId, node: g.node, vmid: g.vmid }), `${g.name || g.vmid}: ${t("proxmox.ok_backup")}`); }}><DatabaseBackup size={13} /> {t("proxmox.backup_now")}</button>
+                            <button disabled={!conn} title={conn ? "" : t("proxmox.console_tip")} onClick={() => openConsole(g)}><SquareTerminal size={13} /> {t("proxmox.console")}</button>
                           </div>
                         )}
                       </span>
@@ -382,17 +382,17 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
                         <Meter label="RAM" value={pct(g.mem, g.maxmem)} text={`${gib(g.mem)} / ${gib(g.maxmem)} GiB`} color={C_RAM} />
                       </div>
                     ) : (
-                      <div className="pxm-card-idle">Przydzielone {gib(g.maxmem)} GiB RAM · {g.maxcpu || "?"} vCPU</div>
+                      <div className="pxm-card-idle">{t("proxmox.allocated", { ram: gib(g.maxmem), cpu: g.maxcpu || "?" })}</div>
                     )}
 
                     <footer className="pxm-card-foot">
-                      <div className="pxm-tags">{g.tags.map((t) => <span className="pxm-tag" key={t}>{t}</span>)}</div>
+                      <div className="pxm-tags">{g.tags.map((tag) => <span className="pxm-tag" key={tag}>{tag}</span>)}</div>
                       <div className="pxm-actions">
-                        {stopped && <button className="pxm-start" onClick={() => guestAction(g, "start", "start zlecony")}><Play size={12} /> Start</button>}
-                        {g.status === "paused" && <button className="pxm-start" onClick={() => guestAction(g, "resume", "wznawianie")}><Play size={12} /> Wznów</button>}
-                        {running && conn && <button className="icon-btn pxm-act" title="Konsola" onClick={() => openConsole(g)}><SquareTerminal size={14} /></button>}
-                        {running && <button className="icon-btn pxm-act" title="Restart" onClick={() => guestAction(g, "reboot", "restart zlecony")}><RotateCcw size={14} /></button>}
-                        {running && <button className="icon-btn pxm-act" title="Wyłącz (shutdown)" onClick={() => guestAction(g, "shutdown", "wyłączanie zlecone")}><Power size={14} /></button>}
+                        {stopped && <button className="pxm-start" onClick={() => guestAction(g, "start", t("proxmox.ok_start"))}><Play size={12} /> {t("proxmox.start")}</button>}
+                        {g.status === "paused" && <button className="pxm-start" onClick={() => guestAction(g, "resume", t("proxmox.ok_resume"))}><Play size={12} /> {t("proxmox.resume")}</button>}
+                        {running && conn && <button className="icon-btn pxm-act" title={t("proxmox.console")} onClick={() => openConsole(g)}><SquareTerminal size={14} /></button>}
+                        {running && <button className="icon-btn pxm-act" title={t("proxmox.restart")} onClick={() => guestAction(g, "reboot", t("proxmox.ok_reboot"))}><RotateCcw size={14} /></button>}
+                        {running && <button className="icon-btn pxm-act" title={t("proxmox.shutdown")} onClick={() => guestAction(g, "shutdown", t("proxmox.ok_shutdown"))}><Power size={14} /></button>}
                       </div>
                     </footer>
                   </article>
@@ -401,17 +401,17 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
               </div>
             </section>
           ))}
-          {groups.length === 0 && <p className="empty">Nic nie pasuje do filtrów.</p>}
+          {groups.length === 0 && <p className="empty">{t("proxmox.nothing")}</p>}
 
-          <div className="section-title">Ostatnie zadania {hasRunning && <span className="badge">trwa</span>}</div>
+          <div className="section-title">{t("proxmox.recent")} {hasRunning && <span className="badge">{t("proxmox.running_badge")}</span>}</div>
           <div className="pxm-tasks">
-            {tasks.length === 0 && <p className="empty">Brak zadań.</p>}
-            {tasks.map((t) => (
-              <div className="pxm-task" key={t.upid} title={t.upid}>
-                <span className={`pxm-dot ${t.running ? "mid pulse" : t.ok ? "on" : "bad"}`} />
-                <span className="pxm-tname">{TASK_NAMES[t.type] ?? t.type}{t.id ? <span className="dim"> · {t.id}</span> : null}</span>
-                <span className={`pxm-tstatus ${t.running ? "run" : t.ok ? "ok" : "bad"}`}>{t.running ? "w toku…" : t.ok ? "OK" : t.status ?? "?"}</span>
-                <span className="dim small mono">{when(t.starttime)}</span>
+            {tasks.length === 0 && <p className="empty">{t("proxmox.no_tasks")}</p>}
+            {tasks.map((task) => (
+              <div className="pxm-task" key={task.upid} title={task.upid}>
+                <span className={`pxm-dot ${task.running ? "mid pulse" : task.ok ? "on" : "bad"}`} />
+                <span className="pxm-tname">{TASK_TYPES.has(task.type) ? t(`proxmox.task_${task.type}`) : task.type}{task.id ? <span className="dim"> · {task.id}</span> : null}</span>
+                <span className={`pxm-tstatus ${task.running ? "run" : task.ok ? "ok" : "bad"}`}>{task.running ? t("proxmox.in_progress") : task.ok ? "OK" : task.status ?? "?"}</span>
+                <span className="dim small mono">{when(task.starttime)}</span>
               </div>
             ))}
           </div>
@@ -432,7 +432,7 @@ export default function ProxmoxView({ onCommand }: { onCommand: (command: string
             <h3>{confirm.title}</h3>
             <p className="dim">{confirm.text}</p>
             <div className="pxm-dialog-actions">
-              <button className="btn" onClick={() => setConfirm(null)}>Anuluj</button>
+              <button className="btn" onClick={() => setConfirm(null)}>{t("common.cancel")}</button>
               <button className={`btn primary ${confirm.danger ? "danger" : ""}`} onClick={() => { const c = confirm; setConfirm(null); c.onOk(); }}>{confirm.label}</button>
             </div>
           </div>
@@ -446,6 +446,7 @@ function SnapshotDialog({ clusterId, guest, alive, onClose, onChanged, askConfir
   clusterId: string; guest: Guest; alive: React.RefObject<boolean>;
   onClose: () => void; onChanged: () => void; askConfirm: (c: Confirm) => void;
 }) {
+  const t = useT();
   const [snaps, setSnaps] = useState<Snapshot[] | null>(null);
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
@@ -472,7 +473,7 @@ function SnapshotDialog({ clusterId, guest, alive, onClose, onChanged, askConfir
       for (let i = 0; i < 300 && alive.current; i++) {
         const s = await invoke<TaskStatus>("proxmox_task_status", { id: clusterId, node: guest.node, upid });
         if (!s.running) {
-          if (!s.ok) setError(`Zadanie zakończone błędem: ${s.exitstatus ?? "nieznany"}`);
+          if (!s.ok) setError(t("proxmox.task_failed", { error: s.exitstatus ?? t("proxmox.unknown") }));
           break;
         }
         await sleep(1000);
@@ -485,8 +486,8 @@ function SnapshotDialog({ clusterId, guest, alive, onClose, onChanged, askConfir
 
   const create = () => {
     const n = name.trim();
-    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(n)) { setError("Nazwa: litery, cyfry, _ i -, musi zaczynać się od litery."); return; }
-    run("Tworzenie snapshotu…", () => invoke<string>("proxmox_snapshot_create", { ...base, name: n, description: desc.trim() || null, vmstate: vmstate && guest.type === "qemu" }))
+    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(n)) { setError(t("proxmox.snap_name_err")); return; }
+    run(t("proxmox.creating"), () => invoke<string>("proxmox_snapshot_create", { ...base, name: n, description: desc.trim() || null, vmstate: vmstate && guest.type === "qemu" }))
       .then(() => { setName(""); setDesc(""); });
   };
 
@@ -494,36 +495,36 @@ function SnapshotDialog({ clusterId, guest, alive, onClose, onChanged, askConfir
     <div className="pxm-overlay" onClick={onClose}>
       <div className="pxm-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="pxm-dialog-head">
-          <h3>Snapshoty · {guest.name || guest.vmid} <span className="dim mono">#{guest.vmid}</span></h3>
+          <h3>{t("proxmox.snap_title", { name: guest.name || guest.vmid })} <span className="dim mono">#{guest.vmid}</span></h3>
           <button className="icon-btn sm" onClick={onClose}><X size={15} /></button>
         </div>
         {error && <div className="mcp-error">{error}</div>}
         {working && <div className="dim small pxm-working"><RefreshCw size={12} className="pxm-spin" /> {working}</div>}
         <div className="pxm-snaps">
-          {snaps === null && <p className="empty">Ładowanie…</p>}
-          {snaps?.length === 0 && <p className="empty">Brak snapshotów.</p>}
+          {snaps === null && <p className="empty">{t("common.loading")}</p>}
+          {snaps?.length === 0 && <p className="empty">{t("proxmox.no_snaps")}</p>}
           {snaps?.map((s) => (
             <div className="snip-row pxm-snap" key={s.name}>
               <div className="snip-text">
-                <div className="snip-name">{s.name}{s.vmstate ? <span className="tag">z RAM</span> : null}</div>
+                <div className="snip-name">{s.name}{s.vmstate ? <span className="tag">{t("proxmox.with_ram")}</span> : null}</div>
                 <div className="snip-cmd dim">{s.snaptime ? when(s.snaptime) : ""}{s.description ? ` · ${s.description}` : ""}</div>
               </div>
               <button className="btn sm" disabled={!!working} onClick={() => askConfirm({
-                title: "Przywrócić snapshot?", text: `Stan „${guest.name || guest.vmid}” wróci do snapshotu „${s.name}”. Zmiany wprowadzone po jego utworzeniu przepadną.`,
-                label: "Przywróć", danger: true, onOk: () => run("Przywracanie…", () => invoke<string>("proxmox_snapshot_rollback", { ...base, name: s.name })),
-              })}><RotateCcw size={12} /> Przywróć</button>
-              <button className="icon-btn sm" title="Usuń" disabled={!!working} onClick={() => askConfirm({
-                title: "Usunąć snapshot?", text: `Snapshot „${s.name}” zostanie trwale usunięty.`, label: "Usuń", danger: true,
-                onOk: () => run("Usuwanie…", () => invoke<string>("proxmox_snapshot_delete", { ...base, name: s.name })),
+                title: t("proxmox.restore_title"), text: t("proxmox.restore_text", { name: guest.name || guest.vmid, snap: s.name }),
+                label: t("proxmox.restore"), danger: true, onOk: () => run(t("proxmox.restoring"), () => invoke<string>("proxmox_snapshot_rollback", { ...base, name: s.name })),
+              })}><RotateCcw size={12} /> {t("proxmox.restore")}</button>
+              <button className="icon-btn sm" title={t("common.delete")} disabled={!!working} onClick={() => askConfirm({
+                title: t("proxmox.del_snap_title"), text: t("proxmox.del_snap_text", { snap: s.name }), label: t("common.delete"), danger: true,
+                onOk: () => run(t("proxmox.deleting"), () => invoke<string>("proxmox_snapshot_delete", { ...base, name: s.name })),
               })}><Trash2 size={14} /></button>
             </div>
           ))}
         </div>
         <div className="pxm-snap-new">
-          <input placeholder="nazwa (np. przed_aktualizacja)" value={name} onChange={(e) => setName(e.target.value)} />
-          <input placeholder="opis (opcjonalnie)" value={desc} onChange={(e) => setDesc(e.target.value)} />
-          {guest.type === "qemu" && <label className="pxm-vmstate"><input type="checkbox" checked={vmstate} onChange={(e) => setVmstate(e.target.checked)} /> z RAM</label>}
-          <button className="btn primary" disabled={!!working || !name.trim()} onClick={create}><Check size={14} /> Utwórz</button>
+          <input placeholder={t("proxmox.snap_name_ph")} value={name} onChange={(e) => setName(e.target.value)} />
+          <input placeholder={t("proxmox.snap_desc_ph")} value={desc} onChange={(e) => setDesc(e.target.value)} />
+          {guest.type === "qemu" && <label className="pxm-vmstate"><input type="checkbox" checked={vmstate} onChange={(e) => setVmstate(e.target.checked)} /> {t("proxmox.with_ram")}</label>}
+          <button className="btn primary" disabled={!!working || !name.trim()} onClick={create}><Check size={14} /> {t("proxmox.create")}</button>
         </div>
       </div>
     </div>

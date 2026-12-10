@@ -18,6 +18,7 @@ export function installDevMock() {
         setTimeout(() => (window as any).__TAURI_INTERNALS__.runCallback(ch.id, { message: new TextEncoder().encode(text).buffer, index: 0 }), 50);
         return 1;
       }
+      case "app_set_lang": return null;
       case "pty_cwd": return "/Users/demo/Projects/auri";
       case "shell_name": return "Zsh";
       case "home_dir": return "/Users/demo";

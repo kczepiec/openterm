@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUp, Bug, Lock, Check, Clipboard, CornerDownLeft, HelpCircle, Play, Sparkles, Square, Terminal as TermIcon, X } from "lucide-react";
+import { useT } from "../i18n";
 import "./AiPanel.css";
 
 type RunMeta = { cmd: string; code: number | null; ms: number; skipped?: boolean };
@@ -23,7 +24,7 @@ type Ctx = { cwd?: string; output?: string };
 const PROVIDERS: Record<Provider, { label: string; key: string; placeholder: string; url: string; host: string; modelHint?: string }> = {
   anthropic: {
     label: "Anthropic", key: "anthropic_api_key", placeholder: "sk-ant-…", url: "https://console.anthropic.com/", host: "console.anthropic.com",
-    modelHint: "Sonnet — najlepszy balans, Haiku — najszybszy, Opus — najmocniejszy.",
+    modelHint: "ai.modelHintAnthropic",
   },
   openai: { label: "OpenAI", key: "openai_api_key", placeholder: "sk-…", url: "https://platform.openai.com/api-keys", host: "platform.openai.com" },
 };
@@ -105,13 +106,14 @@ function TextBlock({ text }: { text: string }) {
 // ---------- command actions (shared with the command bar) ----------
 
 function CmdActions({ cmd, onSend, showCopy = true }: { cmd: string; onSend: (t: string, enter: boolean) => void; showCopy?: boolean }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const danger = DANGER.test(cmd);
   useEffect(() => {
     if (!confirm) return;
-    const t = setTimeout(() => setConfirm(false), 4000);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setConfirm(false), 4000);
+    return () => clearTimeout(timer);
   }, [confirm]);
   useEffect(() => setConfirm(false), [cmd]);
 
@@ -130,14 +132,14 @@ function CmdActions({ cmd, onSend, showCopy = true }: { cmd: string; onSend: (t:
     <div className="ai-cmd-actions">
       {showCopy && (
         <button className="btn sm" onClick={copy}>
-          {copied ? <Check size={12} /> : <Clipboard size={12} />} {copied ? "Skopiowano" : "Kopiuj"}
+          {copied ? <Check size={12} /> : <Clipboard size={12} />} {copied ? t("common.copied") : t("common.copy")}
         </button>
       )}
       <button className="btn sm" onClick={() => onSend(cmd, false)}>
-        <CornerDownLeft size={12} /> Wstaw
+        <CornerDownLeft size={12} /> {t("ai.insert")}
       </button>
-      <button className={`btn sm primary${confirm ? " danger" : ""}`} onClick={run} title={danger ? "Potencjalnie niebezpieczna komenda" : undefined}>
-        <Play size={12} /> {confirm ? "Na pewno?" : "Uruchom"}
+      <button className={`btn sm primary${confirm ? " danger" : ""}`} onClick={run} title={danger ? t("ai.dangerTitle") : undefined}>
+        <Play size={12} /> {confirm ? t("ai.sure") : t("common.run")}
       </button>
     </div>
   );
@@ -145,6 +147,7 @@ function CmdActions({ cmd, onSend, showCopy = true }: { cmd: string; onSend: (t:
 
 /** Code window from an AI reply. Shell code runs right here in the chat; its output shows below and goes back to the AI. */
 function CodeCard({ code, lang, onSend }: { code: string; lang: string; onSend: (t: string, enter: boolean) => void }) {
+  const t = useT();
   const ctx = useContext(RunCtx);
   const latest = useContext(LatestCtx);
   const [skipped, setSkipped] = useState(false);
@@ -158,8 +161,8 @@ function CodeCard({ code, lang, onSend }: { code: string; lang: string; onSend: 
   const runId = useRef("");
   useEffect(() => {
     if (!confirm) return;
-    const t = setTimeout(() => setConfirm(false), 4000);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setConfirm(false), 4000);
+    return () => clearTimeout(timer);
   }, [confirm]);
 
   const copy = () => navigator.clipboard.writeText(cmd).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }, () => {});
@@ -174,7 +177,7 @@ function CodeCard({ code, lang, onSend }: { code: string; lang: string; onSend: 
     catch (e) { setResult({ stdout: "", stderr: errText(e), code: null, duration_ms: 0, timed_out: false, cancelled: false }); }
     finally { setRunning(false); }
   };
-  const label = runnable ? (lang && lang !== "console" && lang !== "shell" ? lang : "terminal") : lang || "kod";
+  const label = runnable ? (lang && lang !== "console" && lang !== "shell" ? lang : "terminal") : lang || t("ai.codeLabel");
   const out = result ? (result.stdout + (result.stderr ? (result.stdout ? "\n" : "") + result.stderr : "")).replace(/\s+$/, "") : "";
   const ok = result && !result.timed_out && !result.cancelled && result.code === 0;
 
@@ -183,33 +186,33 @@ function CodeCard({ code, lang, onSend }: { code: string; lang: string; onSend: 
       <div className="ai-code-bar">
         {runnable ? <TermIcon size={12} /> : null}
         <span className="ai-code-lang">{label}</span>
-        {danger && <span className="ai-code-warn">może być destrukcyjna</span>}
+        {danger && <span className="ai-code-warn">{t("ai.destructive")}</span>}
         <span className="grow" />
-        <button className="ai-code-btn" onClick={copy} title="Kopiuj">{copied ? <Check size={13} /> : <Clipboard size={13} />}</button>
-        {runnable && <button className="ai-code-btn" onClick={() => onSend(cmd, false)} title="Wstaw do terminala (dla komend interaktywnych: sudo, ssh, vim…)"><CornerDownLeft size={13} /></button>}
+        <button className="ai-code-btn" onClick={copy} title={t("common.copy")}>{copied ? <Check size={13} /> : <Clipboard size={13} />}</button>
+        {runnable && <button className="ai-code-btn" onClick={() => onSend(cmd, false)} title={t("ai.insertTitle")}><CornerDownLeft size={13} /></button>}
         {runnable && latest && !result && !running && !skipped && (
-          <button className="ai-code-skip" disabled={ctx?.busy} onClick={() => { setSkipped(true); ctx?.skip(cmd); }} title="Nie uruchamiaj; asystent zaproponuje coś innego">Pomiń</button>
+          <button className="ai-code-skip" disabled={ctx?.busy} onClick={() => { setSkipped(true); ctx?.skip(cmd); }} title={t("ai.skipTitle")}>{t("common.skip")}</button>
         )}
         {runnable && !skipped && (running ? (
-          <button className="ai-code-run stop" onClick={() => ctx?.cancel(runId.current)} title="Przerwij"><Square size={10} /> Stop</button>
+          <button className="ai-code-run stop" onClick={() => ctx?.cancel(runId.current)} title={t("ai.interrupt")}><Square size={10} /> {t("common.stop")}</button>
         ) : (
           <button className={`ai-code-run${confirm ? " confirm" : ""}`} disabled={ctx?.busy} onClick={run}
-            title={danger ? "Potencjalnie niebezpieczna komenda" : "Uruchom tutaj; wynik trafi do asystenta"}>
-            <Play size={11} /> {confirm ? "Na pewno?" : result ? "Ponów" : "Uruchom"}
+            title={danger ? t("ai.dangerTitle") : t("ai.runTitle")}>
+            <Play size={11} /> {confirm ? t("ai.sure") : result ? t("common.retry") : t("common.run")}
           </button>
         ))}
       </div>
       <pre><code>{runnable ? cmd.split("\n").map((l, i) => <span className="ai-code-line" key={i}>{l}{"\n"}</span>) : code}</code></pre>
       {(running || result) && (
         <div className="ai-code-out">
-          {running && <div className="ai-code-status run"><span className="ai-spinner" /> Wykonywanie…</div>}
+          {running && <div className="ai-code-status run"><span className="ai-spinner" /> {t("ai.running")}</div>}
           {result && (
             <div className={`ai-code-status ${ok ? "ok" : "bad"}`}>
-              {result.cancelled ? "Przerwano" : result.timed_out ? "Przekroczono limit czasu" : `exit ${result.code ?? "?"}`} · {fmtMs(result.duration_ms)}{result.vault_used?.length ? <span className="ai-code-vault"> · <Lock size={10} /> {result.vault_used.map((n) => "$" + n).join(", ")}</span> : null}
+              {result.cancelled ? t("ai.cancelled") : result.timed_out ? t("ai.timedOut") : `exit ${result.code ?? "?"}`} · {fmtMs(result.duration_ms)}{result.vault_used?.length ? <span className="ai-code-vault"> · <Lock size={10} /> {result.vault_used.map((n) => "$" + n).join(", ")}</span> : null}
             </div>
           )}
           {result && out && <pre className="ai-code-result">{out}</pre>}
-          {result && !out && !result.cancelled && <div className="ai-code-empty">Brak wyjścia</div>}
+          {result && !out && !result.cancelled && <div className="ai-code-empty">{t("ai.noOutput")}</div>}
         </div>
       )}
     </div>
@@ -238,6 +241,7 @@ type PanelProps = {
 };
 
 export default function AiPanel({ open, onClose, getContext, onSend, onOpenSettings, seed }: PanelProps) {
+  const t = useT();
   const [status, setStatus] = useState<Status | null>(null);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
@@ -328,15 +332,15 @@ export default function AiPanel({ open, onClose, getContext, onSend, onOpenSetti
   const runCmd = useCallback(async (cmd: string, id: string) => {
     const res = await invoke<ExecOutput>("ai_exec", { requestId: id, command: cmd, cwd: getContext().cwd ?? null });
     if (!res.cancelled) {
-      const body = (res.stdout + (res.stderr ? `\n[stderr]\n${res.stderr}` : "")).trim().slice(-12000) || "(brak wyjścia)";
-      const status = res.timed_out ? "przekroczono limit czasu (120 s)" : `kod wyjścia ${res.code ?? "?"}`;
-      void send(`Uruchomiłem komendę:\n\`\`\`sh\n${cmd}\n\`\`\`\nWynik (${status}, ${fmtMs(res.duration_ms)}):\n\`\`\`\n${body}\n\`\`\`\nPrzeanalizuj wynik krótko. Jeśli coś poszło nie tak, zaproponuj poprawkę.`, false, { cmd, code: res.timed_out ? null : res.code, ms: res.duration_ms });
+      const body = (res.stdout + (res.stderr ? `\n[stderr]\n${res.stderr}` : "")).trim().slice(-12000) || t("ai.noOutputPrompt");
+      const status = res.timed_out ? t("ai.statusTimeout") : t("ai.statusExit", { code: res.code ?? "?" });
+      void send(t("ai.runPrompt", { cmd, status, duration: fmtMs(res.duration_ms), body }), false, { cmd, code: res.timed_out ? null : res.code, ms: res.duration_ms });
     }
     return res;
-  }, [getContext, send]);
+  }, [getContext, send, t]);
   const skipCmd = useCallback((cmd: string) => {
-    void send(`Pominąłem komendę \`${cmd.split("\n")[0]}\` — nie uruchamiaj jej. Zaproponuj inną drogę albo zapytaj, czego wolę.`, false, { cmd, code: null, ms: 0, skipped: true });
-  }, [send]);
+    void send(t("ai.skipPrompt", { cmd: cmd.split("\n")[0] }), false, { cmd, code: null, ms: 0, skipped: true });
+  }, [send, t]);
   const cancelRun = useCallback((id: string) => { invoke("ai_cancel", { requestId: id }).catch(() => {}); }, []);
 
   const stop = () => {
@@ -348,32 +352,32 @@ export default function AiPanel({ open, onClose, getContext, onSend, onOpenSetti
     setError("");
   };
   const submit = () => {
-    const t = input;
+    const text = input;
     setInput("");
-    void send(t);
+    void send(text);
   };
 
   return (
     <aside className={`ai-panel${open ? " open" : ""}`} aria-hidden={!open}>
       <header className="ai-head">
         <Sparkles size={15} />
-        <strong>Asystent AI</strong>
+        <strong>{t("ai.title")}</strong>
         <span className="grow" />
         {msgs.length > 0 && (
           <button className="btn sm" onClick={reset}>
-            Nowa rozmowa
+            {t("ai.newChat")}
           </button>
         )}
-        <button className="icon-btn sm ghost" onClick={onClose} title="Zamknij">
+        <button className="icon-btn sm ghost" onClick={onClose} title={t("common.close")}>
           <X size={14} />
         </button>
       </header>
 
       {status && !status.has_key ? (
         <div className="ai-nokey">
-          <p>Asystent wymaga klucza API {PROVIDERS[status.provider].label}. Klucz jest przechowywany w Pęku kluczy systemu i nigdy nie opuszcza aplikacji poza zapytaniami do API.</p>
+          <p>{t("ai.noKey", { provider: PROVIDERS[status.provider].label })}</p>
           <button className="btn primary" onClick={onOpenSettings}>
-            Ustaw klucz API
+            {t("ai.setKey")}
           </button>
         </div>
       ) : (
@@ -383,15 +387,15 @@ export default function AiPanel({ open, onClose, getContext, onSend, onOpenSetti
             {msgs.length === 0 && (
               <div className="ai-empty">
                 <div className="ai-empty-icon"><Sparkles size={20} /></div>
-                <div className="ai-empty-title">W czym pomóc?</div>
-                <div className="ai-empty-sub">Zapytaj o komendę, błąd albo o to, co robi polecenie. Widzę ostatni wynik terminala.</div>
+                <div className="ai-empty-title">{t("ai.emptyTitle")}</div>
+                <div className="ai-empty-sub">{t("ai.emptySub")}</div>
                 <div className="ai-suggest">
                   {([
-                    [Bug, "Wyjaśnij ostatni błąd", "Wyjaśnij ostatni błąd w terminalu i zaproponuj poprawkę.", true],
-                    [HelpCircle, "Co robi ostatnia komenda?", "Co robi ostatnia komenda i jej wynik?", true],
-                    [TermIcon, "Znajdź duże pliki w tym katalogu", "Jak znaleźć 10 największych plików w bieżącym katalogu?", false],
+                    [Bug, "ai.sugErrorLabel", "ai.sugErrorPrompt", true],
+                    [HelpCircle, "ai.sugLastLabel", "ai.sugLastPrompt", true],
+                    [TermIcon, "ai.sugBigLabel", "ai.sugBigPrompt", false],
                   ] as const).map(([Icon, label, prompt, out]) => (
-                    <button key={label} disabled={streaming} onClick={() => void send(prompt, out)}><Icon size={14} /> {label}</button>
+                    <button key={label} disabled={streaming} onClick={() => void send(t(prompt), out)}><Icon size={14} /> {t(label)}</button>
                   ))}
                 </div>
               </div>
@@ -399,7 +403,7 @@ export default function AiPanel({ open, onClose, getContext, onSend, onOpenSetti
             {msgs.map((m, i) => (
               <div key={i} className={`ai-msg ${m.run ? "run" : m.role}`}>
                 {m.run ? (
-                  <span className="ai-run-note"><TermIcon size={12} /><code>{m.run.cmd.split("\n")[0]}</code><span className={`ai-run-meta ${m.run.code === 0 ? "ok" : "bad"}`}>{m.run.skipped ? "pominięto" : m.run.code === null ? "przerwano" : `exit ${m.run.code}`}</span>{!m.run.skipped && <span className="ai-run-meta">{fmtMs(m.run.ms)}</span>}</span>
+                  <span className="ai-run-note"><TermIcon size={12} /><code>{m.run.cmd.split("\n")[0]}</code><span className={`ai-run-meta ${m.run.code === 0 ? "ok" : "bad"}`}>{m.run.skipped ? t("ai.noteSkipped") : m.run.code === null ? t("ai.noteCancelled") : `exit ${m.run.code}`}</span>{!m.run.skipped && <span className="ai-run-meta">{fmtMs(m.run.ms)}</span>}</span>
                 ) : m.role === "user" ? m.content : <LatestCtx.Provider value={i === msgs.length - 1 && !streaming}><Markdown text={m.content} onSend={onSend} /></LatestCtx.Provider>}
                 {streaming && i === msgs.length - 1 && m.role === "assistant" && <span className="ai-caret" />}
               </div>
@@ -414,7 +418,7 @@ export default function AiPanel({ open, onClose, getContext, onSend, onOpenSetti
                 ref={inputRef}
                 rows={2}
                 value={input}
-                placeholder="Napisz wiadomość…"
+                placeholder={t("ai.messagePlaceholder")}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -424,13 +428,13 @@ export default function AiPanel({ open, onClose, getContext, onSend, onOpenSetti
                 }}
               />
               <div className="ai-composer-bar">
-                <label className="ai-ctx" title="Dołącz ostatni wynik terminala do pytania">
-                  <Switch checked={withOutput} onChange={setWithOutput} label="Kontekst terminala" /> Kontekst terminala
+                <label className="ai-ctx" title={t("ai.ctxTitle")}>
+                  <Switch checked={withOutput} onChange={setWithOutput} label={t("ai.ctx")} /> {t("ai.ctx")}
                 </label>
                 {streaming ? (
-                  <button className="ai-send stop" onClick={stop} title="Zatrzymaj"><Square size={12} /></button>
+                  <button className="ai-send stop" onClick={stop} title={t("common.stop")}><Square size={12} /></button>
                 ) : (
-                  <button className="ai-send" onClick={submit} disabled={!input.trim()} title="Wyślij (Enter)"><ArrowUp size={15} /></button>
+                  <button className="ai-send" onClick={submit} disabled={!input.trim()} title={t("ai.send")}><ArrowUp size={15} /></button>
                 )}
               </div>
             </div>
@@ -444,6 +448,7 @@ export default function AiPanel({ open, onClose, getContext, onSend, onOpenSetti
 // ---------- settings ----------
 
 export function AiSettings() {
+  const t = useT();
   const [status, setStatus] = useState<Status | null>(null);
   const [key, setKey] = useState("");
   const [msg, setMsg] = useState("");
@@ -464,30 +469,30 @@ export function AiSettings() {
 
   return (
     <section className="set-group">
-      <h2>Asystent AI</h2>
+      <h2>{t("ai.title")}</h2>
       <div className="set-card">
-        <SettingRow title="Dostawca" hint="Każdy dostawca ma własny klucz i własną listę modeli.">
+        <SettingRow title={t("ai.provider")} hint={t("ai.providerHint")}>
           <div className="seg compact">
             {(Object.keys(PROVIDERS) as Provider[]).map((p) => (
               <button key={p} className={status.provider === p ? "on" : ""} onClick={() => setProvider(p)}>{PROVIDERS[p].label}</button>
             ))}
           </div>
         </SettingRow>
-        <SettingRow title={`Klucz API ${prov.label}`}
-          hint={<>{status.has_key ? <span className="ai-key-ok">● Zapisany w Pęku kluczy</span> : "Brak klucza."} Klucz utworzysz na{" "}
+        <SettingRow title={t("ai.apiKey", { provider: prov.label })}
+          hint={<>{status.has_key ? <span className="ai-key-ok">{t("ai.keySaved")}</span> : t("ai.noKeyShort")} {t("ai.keyCreate")}{" "}
             <a href={prov.url} onClick={(e) => { e.preventDefault(); openUrl(prov.url).catch(() => {}); }}>{prov.host}</a>.</>}>
-          {status.has_key && <button className="btn sm" onClick={remove}>Usuń</button>}
+          {status.has_key && <button className="btn sm" onClick={remove}>{t("common.delete")}</button>}
         </SettingRow>
         <div className="set-row">
           <input className="field grow mono" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)}
-            placeholder={status.has_key ? "Wklej nowy klucz, aby zastąpić obecny" : prov.placeholder} onKeyDown={(e) => e.key === "Enter" && key.trim() && save()} />
-          <button className="btn primary sm" disabled={!key.trim()} onClick={save}>Zapisz</button>
+            placeholder={status.has_key ? t("ai.pasteNewKey") : prov.placeholder} onKeyDown={(e) => e.key === "Enter" && key.trim() && save()} />
+          <button className="btn primary sm" disabled={!key.trim()} onClick={save}>{t("common.save")}</button>
         </div>
         {status.has_key && (
-          <SettingRow title="Model" hint={modelsError || prov.modelHint || (models.length ? "Lista modeli dostępnych dla Twojego klucza." : "Pobieranie listy modeli…")}>
+          <SettingRow title={t("ai.model")} hint={modelsError || (prov.modelHint ? t(prov.modelHint) : models.length ? t("ai.modelsForKey") : t("ai.modelsLoading"))}>
             {models.length > 0 && (
               <select className="select" value={status.model} onChange={(e) => setModel(e.target.value)}>
-                {!status.model && <option value="">Wybierz model…</option>}
+                {!status.model && <option value="">{t("ai.pickModel")}</option>}
                 {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
               </select>
             )}
@@ -510,6 +515,7 @@ export function AiCommandBar({
   onSend(text: string, enter: boolean): void;
   onClose(): void;
 }) {
+  const t = useT();
   const [prompt, setPrompt] = useState("");
   const [cmd, setCmd] = useState("");
   const [busy, setBusy] = useState(false);
@@ -538,7 +544,7 @@ export function AiCommandBar({
           autoFocus
           className="grow"
           value={prompt}
-          placeholder="Opisz, co chcesz zrobić…"
+          placeholder={t("ai.describe")}
           onChange={(e) => setPrompt(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") void submit();
@@ -546,9 +552,9 @@ export function AiCommandBar({
           }}
         />
         <button className="btn sm primary" disabled={busy || !prompt.trim()} onClick={() => void submit()}>
-          {busy ? "…" : "Podpowiedz"}
+          {busy ? "…" : t("ai.suggest")}
         </button>
-        <button className="icon-btn sm ghost" onClick={onClose} title="Zamknij">
+        <button className="icon-btn sm ghost" onClick={onClose} title={t("common.close")}>
           <X size={14} />
         </button>
       </div>

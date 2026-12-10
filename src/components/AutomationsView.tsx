@@ -5,6 +5,8 @@ import {
   ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Clock, Loader2, Pencil, Play, Plus, Square,
   Terminal, Trash2, Workflow, X, FileText,
 } from "lucide-react";
+import { locale, useT } from "../i18n";
+import type { TFn } from "../i18n";
 import "./AutomationsView.css";
 
 interface Step { name?: string; command: string; continue_on_error: boolean; timeout_secs?: number }
@@ -22,24 +24,24 @@ interface Run {
 }
 interface SshConn { id: string; name: string; host: string; user?: string; port?: number }
 
-const TEMPLATES: { label: string; make: () => Omit<Automation, "id"> }[] = [
+const TEMPLATES: { label: string; make: (t: TFn) => Omit<Automation, "id"> }[] = [
   {
-    label: "Deploy docker compose",
-    make: () => ({
-      name: "Deploy docker compose", description: "Aktualizacja i restart stosu docker compose", enabled: false,
+    label: "automations.tplDeploy",
+    make: (t) => ({
+      name: t("automations.tplDeploy"), description: t("automations.tplDeployDesc"), enabled: false,
       target: { kind: "ssh", conns: [] },
       steps: [
-        { name: "Pobierz kod", command: "git pull", continue_on_error: false },
-        { name: "Pobierz obrazy", command: "docker compose pull", continue_on_error: false },
-        { name: "Uruchom", command: "docker compose up -d", continue_on_error: false },
-        { name: "Sprzątanie obrazów", command: "docker image prune -f", continue_on_error: true },
+        { name: t("automations.tplDeployPull"), command: "git pull", continue_on_error: false },
+        { name: t("automations.tplDeployImages"), command: "docker compose pull", continue_on_error: false },
+        { name: t("automations.tplDeployUp"), command: "docker compose up -d", continue_on_error: false },
+        { name: t("automations.tplDeployPrune"), command: "docker image prune -f", continue_on_error: true },
       ],
     }),
   },
   {
-    label: "Aktualizacja systemu Debian/Ubuntu",
-    make: () => ({
-      name: "Aktualizacja systemu", description: "apt update i upgrade", enabled: false,
+    label: "automations.tplApt",
+    make: (t) => ({
+      name: t("automations.tplAptName"), description: t("automations.tplAptDesc"), enabled: false,
       target: { kind: "ssh", conns: [] },
       steps: [
         { name: "apt update", command: "sudo apt update", continue_on_error: false },
@@ -48,30 +50,33 @@ const TEMPLATES: { label: string; make: () => Omit<Automation, "id"> }[] = [
     }),
   },
   {
-    label: "Backup katalogu",
-    make: () => ({
-      name: "Backup katalogu", description: "Archiwum tar.gz w ~/backups", enabled: false,
-      target: { kind: "local" }, params: ["katalog"],
-      steps: [
-        { name: "Utwórz katalog", command: "mkdir -p ~/backups", continue_on_error: false },
-        { name: "Spakuj", command: "tar czf ~/backups/{{katalog}}-$(date +%F).tar.gz {{katalog}}", continue_on_error: false },
-      ],
+    label: "automations.tplBackup",
+    make: (t) => {
+      const dir = t("automations.tplBackupParam");
+      return {
+        name: t("automations.tplBackup"), description: t("automations.tplBackupDesc"), enabled: false,
+        target: { kind: "local" }, params: [dir],
+        steps: [
+          { name: t("automations.tplBackupMkdir"), command: "mkdir -p ~/backups", continue_on_error: false },
+          { name: t("automations.tplBackupPack"), command: `tar czf ~/backups/{{${dir}}}-$(date +%F).tar.gz {{${dir}}}`, continue_on_error: false },
+        ],
+      };
+    },
+  },
+  {
+    label: "automations.tplGit",
+    make: (t) => ({
+      name: t("automations.tplGit"), enabled: false, target: { kind: "local" },
+      steps: [{ name: t("automations.tplGitStep"), command: 'for d in ~/Projects/*/; do git -C "$d" pull --ff-only; done', continue_on_error: true }],
     }),
   },
   {
-    label: "Git pull we wszystkich projektach",
-    make: () => ({
-      name: "Git pull we wszystkich projektach", enabled: false, target: { kind: "local" },
-      steps: [{ name: "Pull", command: 'for d in ~/Projects/*/; do git -C "$d" pull --ff-only; done', continue_on_error: true }],
-    }),
-  },
-  {
-    label: "Sprzątanie Dockera",
-    make: () => ({
-      name: "Sprzątanie Dockera", enabled: false, target: { kind: "local" },
+    label: "automations.tplDocker",
+    make: (t) => ({
+      name: t("automations.tplDocker"), enabled: false, target: { kind: "local" },
       steps: [
-        { name: "Zajętość", command: "docker system df", continue_on_error: true },
-        { name: "Usuń nieużywane obrazy", command: "docker image prune -f", continue_on_error: false },
+        { name: t("automations.tplDockerUsage"), command: "docker system df", continue_on_error: true },
+        { name: t("automations.tplDockerPrune"), command: "docker image prune -f", continue_on_error: false },
       ],
     }),
   },
@@ -91,35 +96,38 @@ function fill(cmd: string, values: Record<string, string>) {
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
-function scheduleText(s?: Schedule) {
+function scheduleText(t: TFn, s?: Schedule) {
   if (!s) return "";
-  return s.kind === "interval" ? `co ${s.minutes} min` : `codziennie o ${s.time}`;
+  return s.kind === "interval" ? t("automations.schedInterval", { minutes: s.minutes }) : t("automations.schedDaily", { time: s.time });
 }
 
-function targetText(t: Target, conns: SshConn[]) {
-  if (t.kind === "local") return "Lokalnie";
-  if (t.conns.length === 1) return conns.find((c) => c.id === t.conns[0])?.name ?? "1 serwer";
-  const n = t.conns.length;
-  return `${n} ${n >= 2 && n <= 4 ? "serwery" : "serwerów"}`;
+function targetText(t: TFn, tg: Target, conns: SshConn[]) {
+  if (tg.kind === "local") return t("automations.local");
+  if (tg.conns.length === 1) return conns.find((c) => c.id === tg.conns[0])?.name ?? t("automations.servers", { count: 1 });
+  return t("automations.servers", { count: tg.conns.length });
 }
 
-const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleString("pl-PL", { dateStyle: "short", timeStyle: "short" });
+const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleString(locale(), { dateStyle: "short", timeStyle: "short" });
 const fmtDur = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
-const STATUS_TEXT: Record<string, string> = { running: "w trakcie", ok: "sukces", failed: "błąd", cancelled: "anulowano" };
-const TRIGGER_TEXT: Record<string, string> = { manual: "ręcznie", schedule: "harmonogram", mcp: "MCP" };
+const STATUS_KEY: Record<string, string> = { running: "automations.statusRunning", ok: "automations.statusOk", failed: "automations.statusFailed", cancelled: "automations.statusCancelled" };
+const TRIGGER_KEY: Record<string, string> = { manual: "automations.trigManual", schedule: "automations.trigSchedule" };
+const statusText = (t: TFn, s: string) => (STATUS_KEY[s] ? t(STATUS_KEY[s]) : s);
+const triggerText = (t: TFn, s: string) => (s === "mcp" ? "MCP" : TRIGGER_KEY[s] ? t(TRIGGER_KEY[s]) : s);
 
 function newId() {
   return crypto.randomUUID();
 }
 
 function StepIcon({ status }: { status: string }) {
+  const t = useT();
   if (status === "running") return <Loader2 size={14} className="auto-spin" />;
   if (status === "ok") return <Check size={14} className="auto-ok" />;
   if (status === "failed") return <X size={14} className="auto-bad" />;
-  return <span className="auto-dot" title={status === "skipped" ? "pominięty" : "oczekuje"} />;
+  return <span className="auto-dot" title={status === "skipped" ? t("automations.stepSkipped") : t("automations.stepPending")} />;
 }
 
 function StepRow({ s }: { s: StepRun }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const pre = useRef<HTMLPreElement>(null);
   useEffect(() => {
@@ -135,21 +143,22 @@ function StepRow({ s }: { s: StepRun }) {
         {s.exit_code != null && s.exit_code !== 0 && <span className="tag danger">exit {s.exit_code}</span>}
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
-      {open && <pre ref={pre} className="auto-output mono">{s.output || "(brak wyniku)"}</pre>}
+      {open && <pre ref={pre} className="auto-output mono">{s.output || t("automations.noResult")}</pre>}
     </div>
   );
 }
 
 function RunPanel({ run, onCancel }: { run: Run; onCancel?: () => void }) {
+  const t = useT();
   return (
     <div className="card auto-run">
       <div className="card-head">
         <strong>{run.automation_name}</strong>
-        <span className={`badge ${run.status === "ok" ? "ok" : ""} auto-st-${run.status}`}>{STATUS_TEXT[run.status] ?? run.status}</span>
-        <span className="dim small">{TRIGGER_TEXT[run.trigger] ?? run.trigger} · {fmtTime(run.started)}</span>
+        <span className={`badge ${run.status === "ok" ? "ok" : ""} auto-st-${run.status}`}>{statusText(t, run.status)}</span>
+        <span className="dim small">{triggerText(t, run.trigger)} · {fmtTime(run.started)}</span>
         <span className="grow" />
         {run.status === "running" && onCancel && (
-          <button className="btn sm" onClick={onCancel}><Square size={12} /> Anuluj</button>
+          <button className="btn sm" onClick={onCancel}><Square size={12} /> {t("common.cancel")}</button>
         )}
       </div>
       <div className="auto-hosts">
@@ -167,6 +176,7 @@ function RunPanel({ run, onCancel }: { run: Run; onCancel?: () => void }) {
 function ParamDialog({ names, title, onSubmit, onClose }: {
   names: string[]; title: string; onSubmit: (v: Record<string, string>) => void; onClose: () => void;
 }) {
+  const t = useT();
   const [values, setValues] = useState<Record<string, string>>({});
   const missing = names.some((n) => !values[n]?.trim());
   return (
@@ -182,8 +192,8 @@ function ParamDialog({ names, title, onSubmit, onClose }: {
           </label>
         ))}
         <div className="form-actions">
-          <button className="btn" type="button" onClick={onClose}>Anuluj</button>
-          <button className="btn primary" type="submit" disabled={missing}>Uruchom</button>
+          <button className="btn" type="button" onClick={onClose}>{t("common.cancel")}</button>
+          <button className="btn primary" type="submit" disabled={missing}>{t("common.run")}</button>
         </div>
       </form>
     </div>
@@ -193,6 +203,7 @@ function ParamDialog({ names, title, onSubmit, onClose }: {
 function Editor({ initial, conns, onSave, onCancel }: {
   initial: Automation; conns: SshConn[]; onSave: (a: Automation) => void; onCancel: () => void;
 }) {
+  const t = useT();
   const [a, setA] = useState<Automation>(initial);
   const patch = (p: Partial<Automation>) => setA({ ...a, ...p });
   const setStep = (i: number, p: Partial<Step>) => patch({ steps: a.steps.map((s, j) => (j === i ? { ...s, ...p } : s)) });
@@ -221,26 +232,26 @@ function Editor({ initial, conns, onSave, onCancel }: {
   return (
     <div className="auto-editor">
       <div className="form-grid">
-        <label className="span3"><span>Nazwa</span>
+        <label className="span3"><span>{t("automations.name")}</span>
           <input autoFocus value={a.name} onChange={(e) => patch({ name: e.target.value })} />
         </label>
-        <label className="span3"><span>Opis</span>
+        <label className="span3"><span>{t("automations.description")}</span>
           <input value={a.description ?? ""} onChange={(e) => patch({ description: e.target.value })} />
         </label>
       </div>
 
-      <div className="section-title">Cel</div>
+      <div className="section-title">{t("automations.target")}</div>
       <div className="seg">
-        <button className={target.kind === "local" ? "on" : ""} onClick={() => patch({ target: { kind: "local" } })}>Lokalnie</button>
-        <button className={target.kind === "ssh" ? "on" : ""} onClick={() => patch({ target: { kind: "ssh", conns: [] } })}>Serwery SSH</button>
+        <button className={target.kind === "local" ? "on" : ""} onClick={() => patch({ target: { kind: "local" } })}>{t("automations.local")}</button>
+        <button className={target.kind === "ssh" ? "on" : ""} onClick={() => patch({ target: { kind: "ssh", conns: [] } })}>{t("automations.sshServers")}</button>
       </div>
       {target.kind === "local" ? (
-        <label className="auto-field"><span>Katalog roboczy (opcjonalnie)</span>
+        <label className="auto-field"><span>{t("automations.cwd")}</span>
           <input className="mono" placeholder="~/Projects/app" value={target.cwd ?? ""}
             onChange={(e) => patch({ target: { kind: "local", cwd: e.target.value || undefined } })} />
         </label>
       ) : conns.length === 0 ? (
-        <div className="empty small">Brak zapisanych połączeń SSH. Dodaj je w zakładce Serwery.</div>
+        <div className="empty small">{t("automations.noConns")}</div>
       ) : (
         <div className="auto-conns">
           {conns.map((c) => (
@@ -253,31 +264,31 @@ function Editor({ initial, conns, onSave, onCancel }: {
         </div>
       )}
 
-      <div className="section-title">Kroki <span className="dim small">— użyj {"{{nazwa}}"} dla wartości podawanych przy uruchomieniu</span></div>
+      <div className="section-title">{t("automations.steps")} <span className="dim small">{t("automations.stepsHint")}</span></div>
       {a.steps.map((s, i) => (
         <div key={i} className="auto-edit-step">
           <div className="auto-edit-row">
             <span className="auto-num">{i + 1}</span>
-            <input className="auto-step-title" placeholder="Nazwa kroku (opcjonalnie)" value={s.name ?? ""} onChange={(e) => setStep(i, { name: e.target.value || undefined })} />
-            <label className="auto-check small"><input type="checkbox" checked={s.continue_on_error} onChange={(e) => setStep(i, { continue_on_error: e.target.checked })} /> kontynuuj przy błędzie</label>
-            <button className="icon-btn sm" title="W górę" disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp size={14} /></button>
-            <button className="icon-btn sm" title="W dół" disabled={i === a.steps.length - 1} onClick={() => move(i, 1)}><ArrowDown size={14} /></button>
-            <button className="icon-btn sm" title="Usuń krok" onClick={() => patch({ steps: a.steps.filter((_, j) => j !== i) })}><Trash2 size={14} /></button>
+            <input className="auto-step-title" placeholder={t("automations.stepName")} value={s.name ?? ""} onChange={(e) => setStep(i, { name: e.target.value || undefined })} />
+            <label className="auto-check small"><input type="checkbox" checked={s.continue_on_error} onChange={(e) => setStep(i, { continue_on_error: e.target.checked })} /> {t("automations.continueOnError")}</label>
+            <button className="icon-btn sm" title={t("automations.moveUp")} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp size={14} /></button>
+            <button className="icon-btn sm" title={t("automations.moveDown")} disabled={i === a.steps.length - 1} onClick={() => move(i, 1)}><ArrowDown size={14} /></button>
+            <button className="icon-btn sm" title={t("automations.removeStep")} onClick={() => patch({ steps: a.steps.filter((_, j) => j !== i) })}><Trash2 size={14} /></button>
           </div>
-          <input className="mono auto-cmd" placeholder="komenda" value={s.command} onChange={(e) => setStep(i, { command: e.target.value })} />
+          <input className="mono auto-cmd" placeholder={t("automations.command")} value={s.command} onChange={(e) => setStep(i, { command: e.target.value })} />
         </div>
       ))}
-      <button className="btn sm" onClick={() => patch({ steps: [...a.steps, { command: "", continue_on_error: false }] })}><Plus size={13} /> Dodaj krok</button>
+      <button className="btn sm" onClick={() => patch({ steps: [...a.steps, { command: "", continue_on_error: false }] })}><Plus size={13} /> {t("automations.addStep")}</button>
 
-      <div className="section-title">Harmonogram</div>
+      <div className="section-title">{t("automations.schedule")}</div>
       <div className="auto-sched">
         <select className="select" value={schedKind} onChange={(e) => {
           const k = e.target.value;
           patch({ schedule: k === "interval" ? { kind: "interval", minutes: 60 } : k === "daily" ? { kind: "daily", time: "03:00" } : undefined });
         }}>
-          <option value="none">brak</option>
-          <option value="interval">co N minut</option>
-          <option value="daily">codziennie o</option>
+          <option value="none">{t("automations.schedNone")}</option>
+          <option value="interval">{t("automations.schedEveryN")}</option>
+          <option value="daily">{t("automations.schedDailyAt")}</option>
         </select>
         {a.schedule?.kind === "interval" && (
           <input type="number" min={1} className="auto-num-input" value={a.schedule.minutes}
@@ -287,22 +298,23 @@ function Editor({ initial, conns, onSave, onCancel }: {
           <input type="time" value={a.schedule.time} onChange={(e) => patch({ schedule: { kind: "daily", time: e.target.value } })} />
         )}
         {a.schedule && (
-          <label className="auto-check"><input type="checkbox" checked={a.enabled} onChange={(e) => patch({ enabled: e.target.checked })} /> harmonogram włączony</label>
+          <label className="auto-check"><input type="checkbox" checked={a.enabled} onChange={(e) => patch({ enabled: e.target.checked })} /> {t("automations.schedEnabled")}</label>
         )}
       </div>
       {a.schedule && findParams(a.steps).length > 0 && (
-        <div className="mcp-error small">Automatyzacje z parametrami {"{{…}}"} nie uruchamiają się z harmonogramu.</div>
+        <div className="mcp-error small">{t("automations.paramsNoSchedule")}</div>
       )}
 
       <div className="form-actions">
-        <button className="btn" onClick={onCancel}>Anuluj</button>
-        <button className="btn primary" disabled={!valid} onClick={save}>Zapisz</button>
+        <button className="btn" onClick={onCancel}>{t("common.cancel")}</button>
+        <button className="btn primary" disabled={!valid} onClick={save}>{t("common.save")}</button>
       </div>
     </div>
   );
 }
 
 export default function AutomationsView({ onCommand }: { onCommand: (command: string, title: string) => void }) {
+  const t = useT();
   const [list, setList] = useState<Automation[]>([]);
   const [conns, setConns] = useState<SshConn[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
@@ -396,24 +408,24 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
   return (
     <div className="view">
       <header className="view-head">
-        <div><h1>Automatyzacje</h1><p>Zapisane przepływy poleceń: ręcznie, z harmonogramu lub na wielu serwerach</p></div>
+        <div><h1>{t("automations.title")}</h1><p>{t("automations.subtitle")}</p></div>
         {!editing && (
           <div className="view-actions auto-actions">
             <div className="seg">
-              <button className={tab === "list" ? "on" : ""} onClick={() => setTab("list")}>Automatyzacje</button>
-              <button className={tab === "history" ? "on" : ""} onClick={() => setTab("history")}>Historia</button>
+              <button className={tab === "list" ? "on" : ""} onClick={() => setTab("list")}>{t("automations.tabList")}</button>
+              <button className={tab === "history" ? "on" : ""} onClick={() => setTab("history")}>{t("automations.tabHistory")}</button>
             </div>
             <div className="auto-tpl-wrap">
-              <button className="btn" onClick={() => setShowTemplates(!showTemplates)}><FileText size={14} /> Z szablonu</button>
+              <button className="btn" onClick={() => setShowTemplates(!showTemplates)}><FileText size={14} /> {t("automations.fromTemplate")}</button>
               {showTemplates && (
                 <div className="auto-tpl-menu card" onMouseLeave={() => setShowTemplates(false)}>
-                  {TEMPLATES.map((t) => (
-                    <button key={t.label} className="auto-tpl-item" onClick={() => { setShowTemplates(false); setEditing({ id: newId(), ...t.make() }); }}>{t.label}</button>
+                  {TEMPLATES.map((tpl) => (
+                    <button key={tpl.label} className="auto-tpl-item" onClick={() => { setShowTemplates(false); setEditing({ id: newId(), ...tpl.make(t) }); }}>{t(tpl.label)}</button>
                   ))}
                 </div>
               )}
             </div>
-            <button className="btn primary" onClick={() => setEditing(blank())}><Plus size={14} /> Nowa</button>
+            <button className="btn primary" onClick={() => setEditing(blank())}><Plus size={14} /> {t("automations.new")}</button>
           </div>
         )}
       </header>
@@ -426,7 +438,7 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
         <>
           {running.map((r) => <RunPanel key={r.id} run={r} onCancel={() => cancel(r.id)} />)}
           {list.length === 0 ? (
-            <div className="empty big"><Workflow size={28} /><p>Brak automatyzacji. Utwórz nową albo zacznij od szablonu.</p></div>
+            <div className="empty big"><Workflow size={28} /><p>{t("automations.empty")}</p></div>
           ) : (
             <div className="auto-list">
               {list.map((a) => {
@@ -436,33 +448,33 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
                   <div key={a.id} className="card auto-card">
                     <div className="card-head">
                       <strong>{a.name}</strong>
-                      <span className="tag">{targetText(a.target, conns)}</span>
+                      <span className="tag">{targetText(t, a.target, conns)}</span>
                       {a.schedule && (
-                        <span className={`tag ${a.enabled ? "" : "dim"}`}><Clock size={11} /> {scheduleText(a.schedule)}{a.enabled ? "" : " (wyłączony)"}</span>
+                        <span className={`tag ${a.enabled ? "" : "dim"}`}><Clock size={11} /> {scheduleText(t, a.schedule)}{a.enabled ? "" : t("automations.disabledSuffix")}</span>
                       )}
                     </div>
                     {a.description && <div className="dim small">{a.description}</div>}
                     <div className="card-meta small">
-                      {a.steps.length} {a.steps.length === 1 ? "krok" : a.steps.length < 5 ? "kroki" : "kroków"}
+                      {t("automations.stepsCount", { count: a.steps.length })}
                       {last && (
-                        <> · ostatnio: <span className={`auto-st-${last.status}`}>{STATUS_TEXT[last.status]}</span>, {fmtTime(last.started)}</>
+                        <>{t("automations.lastRun")}<span className={`auto-st-${last.status}`}>{statusText(t, last.status)}</span>, {fmtTime(last.started)}</>
                       )}
                     </div>
                     <div className="auto-card-actions">
-                      <button className="btn primary sm" disabled={busy} onClick={() => startOrAsk(a, false)}><Play size={12} /> Uruchom</button>
-                      <button className="btn sm" onClick={() => setEditing(a)}><Pencil size={12} /> Edytuj</button>
+                      <button className="btn primary sm" disabled={busy} onClick={() => startOrAsk(a, false)}><Play size={12} /> {t("common.run")}</button>
+                      <button className="btn sm" onClick={() => setEditing(a)}><Pencil size={12} /> {t("common.edit")}</button>
                       {canTerminal(a) && (
-                        <button className="btn sm" onClick={() => startOrAsk(a, true)}><Terminal size={12} /> Otwórz w terminalu</button>
+                        <button className="btn sm" onClick={() => startOrAsk(a, true)}><Terminal size={12} /> {t("automations.openInTerminal")}</button>
                       )}
                       <span className="grow" />
                       {confirmDel === a.id ? (
                         <>
-                          <span className="small">Usunąć?</span>
-                          <button className="btn primary danger sm" onClick={() => { persist(list.filter((x) => x.id !== a.id)); setConfirmDel(null); }}>Usuń</button>
-                          <button className="btn sm" onClick={() => setConfirmDel(null)}>Nie</button>
+                          <span className="small">{t("automations.deleteQ")}</span>
+                          <button className="btn primary danger sm" onClick={() => { persist(list.filter((x) => x.id !== a.id)); setConfirmDel(null); }}>{t("common.delete")}</button>
+                          <button className="btn sm" onClick={() => setConfirmDel(null)}>{t("common.no")}</button>
                         </>
                       ) : (
-                        <button className="icon-btn sm" title="Usuń" onClick={() => setConfirmDel(a.id)}><Trash2 size={14} /></button>
+                        <button className="icon-btn sm" title={t("common.delete")} onClick={() => setConfirmDel(a.id)}><Trash2 size={14} /></button>
                       )}
                     </div>
                   </div>
@@ -474,16 +486,16 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
       ) : (
         <div className="auto-history">
           {runs.length === 0 ? (
-            <div className="empty big"><Clock size={28} /><p>Brak uruchomień.</p></div>
+            <div className="empty big"><Clock size={28} /><p>{t("automations.noRuns")}</p></div>
           ) : (
             <div className="snip-list">
               {runs.map((r) => (
                 <button key={r.id} className={`snip-row auto-hist-row ${selected === r.id ? "on" : ""}`} onClick={() => setSelected(selected === r.id ? null : r.id)}>
                   <span className="snip-text">
                     <span className="snip-name">{r.automation_name}</span>
-                    <span className="snip-cmd dim small">{TRIGGER_TEXT[r.trigger] ?? r.trigger} · {fmtTime(r.started)}{r.finished ? ` · ${r.finished - r.started} s` : ""}</span>
+                    <span className="snip-cmd dim small">{triggerText(t, r.trigger)} · {fmtTime(r.started)}{r.finished ? ` · ${r.finished - r.started} s` : ""}</span>
                   </span>
-                  <span className={`auto-st-${r.status}`}>{STATUS_TEXT[r.status] ?? r.status}</span>
+                  <span className={`auto-st-${r.status}`}>{statusText(t, r.status)}</span>
                 </button>
               ))}
             </div>

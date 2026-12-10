@@ -1,0 +1,26 @@
+export default {
+  en: {
+    views_title: "Views", views_text: "All OpenTerm tools: terminal, SSH, files, Proxmox, Docker, Vault and more. Every view has a shortcut.",
+    workspaces_title: "Workspaces", workspaces_text: "Separate sets of tabs, e.g. “Work” and “Home”. Switch without closing sessions.",
+    tabs_title: "Tabs", tabs_text: "Each tab is a separate session. Double-click to rename, + opens a new one in the current directory.",
+    terminal_title: "Terminal", terminal_text: "Your shell. Split the pane, search the output, zoom the font.",
+    ai_title: "AI assistant", ai_text: "Explains errors and runs tasks step by step — you approve every command. It only knows Vault secrets by name.",
+    palette_title: "Command palette", palette_text: "One field for everything: actions, SSH servers, projects, snippets. Type user@host to connect.",
+    panel_title: "Live panel", panel_text: "CPU, RAM, disk, Docker containers, open ports and git status for the current directory.",
+    bottom_title: "Quick actions", bottom_text: "Log viewer, broadcast to many panes at once and split view — always at hand.",
+    settings_title: "Settings", settings_text: "Themes, font, AI provider, MCP server. Restart this tour anytime with {key}.",
+    end: "Finish",
+  },
+  pl: {
+    views_title: "Widoki", views_text: "Wszystkie narzędzia OpenTerm: terminal, SSH, pliki, Proxmox, Docker, Vault i więcej. Każdy widok ma skrót.",
+    workspaces_title: "Workspace'y", workspaces_text: "Osobne zestawy kart, np. „Praca” i „Dom”. Przełączasz się bez zamykania sesji.",
+    tabs_title: "Karty", tabs_text: "Każda karta to osobna sesja. Dwuklik zmienia nazwę, + otwiera nową w bieżącym katalogu.",
+    terminal_title: "Terminal", terminal_text: "Twoja powłoka. Podziel panel na kilka, szukaj w wyniku, powiększaj czcionkę.",
+    ai_title: "Asystent AI", ai_text: "Wyjaśnia błędy i wykonuje zadania krok po kroku — każdą komendę zatwierdzasz sam. Sekrety z Vaulta zna tylko z nazwy.",
+    palette_title: "Paleta komend", palette_text: "Jedno pole do wszystkiego: akcje, serwery SSH, projekty, snippety. Wpisz user@host, żeby się połączyć.",
+    panel_title: "Panel na żywo", panel_text: "CPU, RAM, dysk, kontenery Dockera, otwarte porty i stan gita w bieżącym katalogu.",
+    bottom_title: "Szybkie akcje", bottom_text: "Podgląd logów, broadcast do wielu paneli naraz i podział widoku — zawsze pod ręką.",
+    settings_title: "Ustawienia", settings_text: "Motywy, czcionka, dostawca AI, serwer MCP. Tę wycieczkę uruchomisz ponownie skrótem {key}.",
+    end: "Zakończ",
+  },
+};

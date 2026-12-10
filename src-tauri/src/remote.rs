@@ -57,10 +57,10 @@ async fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<ExecRes
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let child = cmd.spawn().map_err(|e| format!("nie można uruchomić: {e}"))?;
+    let child = cmd.spawn().map_err(|e| crate::t!("cannot start: {e}", "nie można uruchomić: {e}"))?;
     let out = tokio::time::timeout(timeout, child.wait_with_output())
         .await
-        .map_err(|_| format!("przekroczono limit czasu ({} s)", timeout.as_secs()))?
+        .map_err(|_| crate::t!("timed out ({} s)", "przekroczono limit czasu ({} s)", timeout.as_secs()))?
         .map_err(|e| e.to_string())?;
     Ok(ExecResult {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -96,6 +96,6 @@ pub async fn download(c: &SshConn, remote_path: &str, local: &str, timeout: Dura
 
 #[tauri::command]
 pub async fn remote_exec(app: AppHandle, conn: String, command: String, timeout_secs: Option<u64>) -> Result<ExecResult, String> {
-    let c = find(&app, &conn).ok_or_else(|| format!("nie ma zapisanego połączenia „{conn}”"))?;
+    let c = find(&app, &conn).ok_or_else(|| crate::t!("no saved connection \"{conn}\"", "nie ma zapisanego połączenia „{conn}”"))?;
     exec(&c, &command, Duration::from_secs(timeout_secs.unwrap_or(30).min(600))).await
 }

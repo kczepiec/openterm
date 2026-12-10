@@ -9,6 +9,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { SearchAddon } from "@xterm/addon-search";
 import type { IDecoration, IMarker, ITheme } from "@xterm/xterm";
 import { isMac } from "../api";
+import { tr, useT } from "../i18n";
 import "./TerminalPane.css";
 
 export interface PaneHandle {
@@ -132,6 +133,7 @@ interface Props {
 }
 
 export default function TerminalPane({ paneKey, cwd, command, title, mcpRequest, visible, focused, fontSize, theme, cursorStyle, integration, onFocus, onExit, onExplain, onLongCommand }: Props) {
+  const t = useT();
   const host = useRef<HTMLDivElement>(null);
   const fit = useRef<FitAddon | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -224,7 +226,7 @@ export default function TerminalPane({ paneKey, cwd, command, title, mcpRequest,
       el.classList.toggle("running", b.exit === undefined);
       el.classList.toggle("ok", b.exit === 0);
       el.classList.toggle("fail", b.exit !== undefined && b.exit !== 0);
-      el.title = b.exit === undefined ? "Trwa…" : `${fmtDuration(b.durationMs ?? 0)} · kod wyjścia ${b.exit}`;
+      el.title = b.exit === undefined ? tr("terminal.running") : tr("terminal.exitInfo", { duration: fmtDuration(b.durationMs ?? 0), code: b.exit });
       if (el.dataset.bound) return;
       el.dataset.bound = "1";
       el.addEventListener("mousedown", (e) => e.stopPropagation());
@@ -348,7 +350,7 @@ export default function TerminalPane({ paneKey, cwd, command, title, mcpRequest,
           },
         });
       })
-      .catch((err) => term.write(`\r\n\x1b[31mNie udało się uruchomić powłoki: ${err}\x1b[0m\r\n`));
+      .catch((err) => term.write(`\r\n\x1b[31m${tr("terminal.shellFail", { err: String(err) })}\x1b[0m\r\n`));
 
     const enc = term.onData((d) => {
       if (ptyId === null) return;
@@ -424,10 +426,10 @@ export default function TerminalPane({ paneKey, cwd, command, title, mcpRequest,
       <div className={`term-host${bcast ? " bcast" : ""}`} ref={host} onMouseDown={onFocus} />
       {menu && (
         <div className="blk-menu" style={{ left: mx, top: my }}>
-          <button onClick={act(() => navigator.clipboard.writeText(menu.command))}>Kopiuj komendę</button>
-          <button onClick={act(() => navigator.clipboard.writeText(menu.output()))}>Kopiuj wynik</button>
-          <button onClick={act(menu.rerun)}>Uruchom ponownie</button>
-          {onExplain && <button onClick={act(() => onExplain(menu.command, menu.output()))}>Wyjaśnij z AI</button>}
+          <button onClick={act(() => navigator.clipboard.writeText(menu.command))}>{t("terminal.copyCommand")}</button>
+          <button onClick={act(() => navigator.clipboard.writeText(menu.output()))}>{t("terminal.copyOutput")}</button>
+          <button onClick={act(menu.rerun)}>{t("terminal.rerun")}</button>
+          {onExplain && <button onClick={act(() => onExplain(menu.command, menu.output()))}>{t("terminal.explain")}</button>}
         </div>
       )}
     </>

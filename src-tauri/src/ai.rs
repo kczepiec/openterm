@@ -121,7 +121,7 @@ fn parse_sse_line(line: &str) -> Sse {
             Sse::Delta(v["delta"]["text"].as_str().unwrap_or_default().to_string())
         }
         Some("message_stop") => Sse::Done,
-        Some("error") => Sse::Error(v["error"]["message"].as_str().unwrap_or("błąd API").to_string()),
+        Some("error") => Sse::Error(v["error"]["message"].as_str().unwrap_or(crate::i18n::tr("API error", "błąd API")).to_string()),
         _ => Sse::Ignore,
     }
 }
@@ -153,16 +153,16 @@ fn save_config(app: &AppHandle, c: &Config) -> Result<(), String> {
 fn status_error(p: Provider, status: u16) -> String {
     let name = p.label();
     match status {
-        401 | 403 => format!("Nieprawidłowy klucz API {name} ({status}). Sprawdź go w Ustawieniach."),
-        404 => format!("Model niedostępny dla tego klucza {name} (404). Wybierz inny model w Ustawieniach."),
-        429 => "Przekroczono limit zapytań (429). Spróbuj ponownie za chwilę.".into(),
-        529 | 503 => format!("API {name} jest przeciążone. Spróbuj ponownie za chwilę."),
-        s => format!("Błąd API {name} (HTTP {s})."),
+        401 | 403 => crate::t!("Invalid {name} API key ({status}). Check it in Settings.", "Nieprawidłowy klucz API {name} ({status}). Sprawdź go w Ustawieniach."),
+        404 => crate::t!("Model unavailable for this {name} key (404). Pick another model in Settings.", "Model niedostępny dla tego klucza {name} (404). Wybierz inny model w Ustawieniach."),
+        429 => crate::i18n::tr("Rate limit exceeded (429). Try again in a moment.", "Przekroczono limit zapytań (429). Spróbuj ponownie za chwilę.").into(),
+        529 | 503 => crate::t!("The {name} API is overloaded. Try again in a moment.", "API {name} jest przeciążone. Spróbuj ponownie za chwilę."),
+        s => crate::t!("{name} API error (HTTP {s}).", "Błąd API {name} (HTTP {s})."),
     }
 }
 
 fn net_error(p: Provider) -> impl Fn(reqwest::Error) -> String {
-    move |e| format!("Błąd sieci: nie udało się połączyć z API {} ({e}).", p.label())
+    move |e| crate::t!("Network error: could not reach the {} API ({e}).", "Błąd sieci: nie udało się połączyć z API {} ({e}).", p.label())
 }
 
 fn tail_chars(s: &str, n: usize) -> &str {
@@ -188,7 +188,7 @@ fn context_block(ctx: &AiContext) -> String {
 
 fn chat_system(ctx: &AiContext) -> String {
     format!(
-        "You are OpenTerm's terminal assistant, built into a desktop terminal app. Answer in the user's language (the UI is Polish). \
+        "You are OpenTerm's terminal assistant, built into a desktop terminal app. Answer in the user's language (the UI language is {}). \
 Be brief. The user's environment is given below. \
 When you propose commands, put each runnable command in its own ```sh fenced block, exactly one command per block, with no prose or comments inside it. \
 Prefer safe, non-destructive variants, and warn explicitly before any destructive command (rm -rf, force push, reset --hard, dd, mkfs, etc.).\n\n\
@@ -199,7 +199,9 @@ Read that output, then propose the next single command, or fix the approach if i
 Use non-interactive flags (-y, --noconfirm, NONINTERACTIVE=1). Commands needing a password (sudo, .pkg installers) or a TTY cannot run there: \
 say so and tell the user to use the Insert button to run that one in their terminal, then ask them to report back. \
 If the user says they skipped a command, propose an alternative or ask what they prefer. \
-When the task is complete, say so in one line starting with \"Gotowe:\" and put no command block in that reply.\n\nEnvironment:{}",
+When the task is complete, say so in one line starting with \"{}\" and put no command block in that reply.\n\nEnvironment:{}",
+        if crate::i18n::is_pl() { "Polish" } else { "English" },
+        if crate::i18n::is_pl() { "Gotowe:" } else { "Done:" },
         context_block(ctx) + &vault_block()
     )
 }
@@ -228,7 +230,7 @@ Reply with ONLY the command: no prose, no markdown, no backticks, no explanation
 }
 
 fn api_key(p: Provider) -> Result<String, String> {
-    crate::secrets::get(p.key_name()).ok_or_else(|| format!("Brak klucza API {}. Ustaw go w Ustawieniach.", p.label()))
+    crate::secrets::get(p.key_name()).ok_or_else(|| crate::t!("Missing {} API key. Set it in Settings.", "Brak klucza API {}. Ustaw go w Ustawieniach.", p.label()))
 }
 
 fn request(key: &str, body: &serde_json::Value) -> reqwest::RequestBuilder {
@@ -257,7 +259,7 @@ async fn resolve_model(app: &AppHandle, c: &Config) -> Result<String, String> {
         return Ok(m);
     }
     let list = openai_models().await?;
-    let first = list.into_iter().next().map(|m| m.id).ok_or("Brak dostępnych modeli OpenAI dla tego klucza.")?;
+    let first = list.into_iter().next().map(|m| m.id).ok_or(crate::i18n::tr("No OpenAI models available for this key.", "Brak dostępnych modeli OpenAI dla tego klucza."))?;
     let mut c2 = load_config(app);
     c2.openai_model = first.clone();
     let _ = save_config(app, &c2);
@@ -316,14 +318,14 @@ pub async fn ai_set_model(app: AppHandle, model: String) -> Result<(), String> {
     match c.provider {
         Provider::Anthropic => {
             if !MODELS.contains(&model.as_str()) {
-                return Err("Nieznany model".into());
+                return Err(crate::i18n::tr("Unknown model", "Nieznany model").into());
             }
             c.model = model;
         }
         Provider::Openai => {
             let ok = !model.is_empty() && model.len() < 100 && model.chars().all(|ch| ch.is_ascii_alphanumeric() || "-._:".contains(ch));
             if !ok {
-                return Err("Nieprawidłowa nazwa modelu".into());
+                return Err(crate::i18n::tr("Invalid model name", "Nieprawidłowa nazwa modelu").into());
             }
             c.openai_model = model;
         }
@@ -448,7 +450,7 @@ pub async fn ai_suggest(app: AppHandle, prompt: String, context: AiContext) -> R
         Provider::Openai => v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string(),
     };
     let cmd = text.trim().trim_matches('`').trim_start_matches("sh\n").trim().to_string();
-    if cmd.is_empty() { Err("Model nie zwrócił komendy.".into()) } else { Ok(cmd) }
+    if cmd.is_empty() { Err(crate::i18n::tr("The model returned no command.", "Model nie zwrócił komendy.").into()) } else { Ok(cmd) }
 }
 
 #[derive(Serialize)]
@@ -490,7 +492,7 @@ pub async fn ai_exec(request_id: String, command: String, cwd: Option<String>, t
     let res = tokio::select! {
         r = tokio::time::timeout(limit, run) => match r {
             Ok(Ok(o)) => Ok((Some(o), false, false)),
-            Ok(Err(e)) => Err(format!("Nie udało się uruchomić: {e}")),
+            Ok(Err(e)) => Err(crate::t!("Failed to run: {e}", "Nie udało się uruchomić: {e}")),
             Err(_) => Ok((None, true, false)),
         },
         _ = cancel.notified() => Ok((None, false, true)),

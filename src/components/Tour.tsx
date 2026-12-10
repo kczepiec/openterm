@@ -2,27 +2,29 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "reac
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, X } from "lucide-react";
 import { modKey } from "../api";
+import { useT } from "../i18n";
 import "./Tour.css";
 
-type Step = { sel: string; title: string; text: string; keys?: string[] };
+type Step = { sel: string; id: string; keys?: string[]; vars?: Record<string, string> };
 type Box = { x: number; y: number; w: number; h: number };
 
 const M = modKey;
 const STEPS: Step[] = [
-  { sel: ".sidebar .nav", title: "Widoki", text: "Wszystkie narzędzia OpenTerm: terminal, SSH, pliki, Proxmox, Docker, Vault i więcej. Każdy widok ma skrót.", keys: [M + "1…9"] },
-  { sel: ".ws-wrap", title: "Workspace'y", text: "Osobne zestawy kart, np. „Praca” i „Dom”. Przełączasz się bez zamykania sesji." },
-  { sel: ".topbar .tabs", title: "Karty", text: "Każda karta to osobna sesja. Dwuklik zmienia nazwę, + otwiera nową w bieżącym katalogu.", keys: [M + "T", M + "W"] },
-  { sel: ".main", title: "Terminal", text: "Twoja powłoka. Podziel panel na kilka, szukaj w wyniku, powiększaj czcionkę.", keys: [M + "D", M + "F", M + "+"] },
-  { sel: "[data-tour=ai]", title: "Asystent AI", text: "Wyjaśnia błędy i wykonuje zadania krok po kroku — każdą komendę zatwierdzasz sam. Sekrety z Vaulta zna tylko z nazwy.", keys: [M + "I"] },
-  { sel: ".kbd-btn", title: "Paleta komend", text: "Jedno pole do wszystkiego: akcje, serwery SSH, projekty, snippety. Wpisz user@host, żeby się połączyć.", keys: [M + "K"] },
-  { sel: ".right-panel", title: "Panel na żywo", text: "CPU, RAM, dysk, kontenery Dockera, otwarte porty i stan gita w bieżącym katalogu.", keys: [M + "B"] },
-  { sel: ".bottombar", title: "Szybkie akcje", text: "Podgląd logów, broadcast do wielu paneli naraz i podział widoku — zawsze pod ręką." },
-  { sel: "[data-tour=settings]", title: "Ustawienia", text: "Motywy, czcionka, dostawca AI, serwer MCP. Tę wycieczkę uruchomisz ponownie skrótem " + M + "/.", keys: [M + ","] },
+  { sel: ".sidebar .nav", id: "views", keys: [M + "1…9"] },
+  { sel: ".ws-wrap", id: "workspaces" },
+  { sel: ".topbar .tabs", id: "tabs", keys: [M + "T", M + "W"] },
+  { sel: ".main", id: "terminal", keys: [M + "D", M + "F", M + "+"] },
+  { sel: "[data-tour=ai]", id: "ai", keys: [M + "I"] },
+  { sel: ".kbd-btn", id: "palette", keys: [M + "K"] },
+  { sel: ".right-panel", id: "panel", keys: [M + "B"] },
+  { sel: ".bottombar", id: "bottom" },
+  { sel: "[data-tour=settings]", id: "settings", keys: [M + ","], vars: { key: M + "/" } },
 ];
 const PAD = 8;
 const CARD_W = 320;
 
 export default function Tour({ onClose }: { onClose: () => void }) {
+  const t = useT();
   const steps = useMemo(() => STEPS.filter((s) => document.querySelector(s.sel)), []);
   const [i, setI] = useState(0);
   const [hole, setHole] = useState<Box | null>(null);
@@ -88,15 +90,15 @@ export default function Tour({ onClose }: { onClose: () => void }) {
       <div className="tour-card" style={card}>
         <div className="tour-card-in" key={i}>
           <div className="tour-step">{i + 1} / {steps.length}</div>
-          <h3>{step.title}</h3>
-          <p>{step.text}</p>
+          <h3>{t(`tour.${step.id}_title`)}</h3>
+          <p>{t(`tour.${step.id}_text`, step.vars)}</p>
           {step.keys && <div className="tour-keys">{step.keys.map((k) => <kbd key={k}>{k}</kbd>)}</div>}
         </div>
         <div className="tour-foot">
-          <button className="tour-skip" onClick={onClose}><X size={12} /> Zakończ</button>
+          <button className="tour-skip" onClick={onClose}><X size={12} /> {t("tour.end")}</button>
           <span className="grow" />
           {i > 0 && <button className="btn sm" onClick={() => go(-1)}><ArrowLeft size={13} /></button>}
-          <button className="btn primary sm" onClick={() => (last ? onClose() : go(1))}>{last ? "Gotowe" : <>Dalej <ArrowRight size={13} /></>}</button>
+          <button className="btn primary sm" onClick={() => (last ? onClose() : go(1))}>{last ? t("common.done") : <>{t("common.next")} <ArrowRight size={13} /></>}</button>
         </div>
       </div>
     </div>,

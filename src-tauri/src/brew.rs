@@ -136,7 +136,7 @@ fn load_index(app: &AppHandle) -> Result<Vec<Pkg>, String> {
         }
     }
     if pkgs.is_empty() {
-        return Err("Nie udało się pobrać katalogu Homebrew (formulae.brew.sh). Sprawdź połączenie z internetem.".into());
+        return Err(crate::i18n::tr("Could not download the Homebrew catalog (formulae.brew.sh). Check your internet connection.", "Nie udało się pobrać katalogu Homebrew (formulae.brew.sh). Sprawdź połączenie z internetem.").into());
     }
     Ok(pkgs)
 }

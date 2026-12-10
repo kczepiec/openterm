@@ -81,10 +81,10 @@ fn read_store() -> State {
     match e.get_password() {
         Ok(json) => match serde_json::from_str(&json) {
             Ok(d) => State::Ready(d),
-            Err(err) => State::Locked(format!("Uszkodzony sejf w Pęku kluczy: {err}")),
+            Err(err) => State::Locked(crate::t!("Corrupted vault in Keychain: {err}", "Uszkodzony sejf w Pęku kluczy: {err}")),
         },
         Err(keyring::Error::NoEntry) => State::Ready(Data::default()),
-        Err(err) => State::Locked(format!("Brak dostępu do Pęku kluczy: {err}")),
+        Err(err) => State::Locked(crate::t!("No access to Keychain: {err}", "Brak dostępu do Pęku kluczy: {err}")),
     }
 }
 
@@ -102,7 +102,7 @@ fn persist(d: &Data) -> Result<(), String> {
 }
 
 fn locked_err(msg: &str) -> String {
-    format!("{msg}. Odblokuj sejf w Ustawieniach → Vault.")
+    crate::t!("{msg}. Unlock the vault in Settings → Vault.", "{msg}. Odblokuj sejf w Ustawieniach → Vault.")
 }
 
 /// Loads the vault now (this is where the OS may ask for access). Retries after a refusal.
@@ -298,7 +298,7 @@ pub struct VaultInput {
 pub async fn vault_save(item: VaultInput, secret: Option<String>) -> Result<(), String> {
     let name = item.name.trim().to_uppercase().replace([' ', '-'], "_");
     if !valid_name(&name) {
-        return Err("Nazwa: wielkie litery, cyfry i _, np. GITHUB_TOKEN".into());
+        return Err(crate::i18n::tr("Name: uppercase letters, digits and _, e.g. GITHUB_TOKEN", "Nazwa: wielkie litery, cyfry i _, np. GITHUB_TOKEN").into());
     }
     let secret = secret.filter(|s| !s.is_empty());
     let mut g = lock();
@@ -308,7 +308,7 @@ pub async fn vault_save(item: VaultInput, secret: Option<String>) -> Result<(), 
         State::Unloaded => unreachable!(),
     };
     if d.items.iter().any(|i| i.name == name && Some(&i.id) != item.id.as_ref()) {
-        return Err(format!("{name} już istnieje"));
+        return Err(crate::t!("{name} already exists", "{name} już istnieje"));
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0);
     let clean = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
@@ -324,7 +324,7 @@ pub async fn vault_save(item: VaultInput, secret: Option<String>) -> Result<(), 
             it.updated = now;
         }
         None => {
-            let secret = secret.ok_or("Podaj wartość sekretu")?;
+            let secret = secret.ok_or(crate::i18n::tr("Enter the secret value", "Podaj wartość sekretu"))?;
             d.items.push(Item { id: uuid::Uuid::new_v4().to_string(), name, kind: item.kind, username: clean(item.username), secret, note: clean(item.note), updated: now });
         }
     }

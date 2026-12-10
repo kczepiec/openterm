@@ -103,7 +103,7 @@ fn start(app: AppHandle, port: u16) {
                     .await;
             }
             Err(e) => {
-                *app.state::<McpState>().error.lock().unwrap() = Some(format!("Nie można otworzyć portu {port}: {e}"));
+                *app.state::<McpState>().error.lock().unwrap() = Some(crate::t!("Cannot open port {port}: {e}", "Nie można otworzyć portu {port}: {e}"));
                 app.state::<McpState>().shutdown.lock().unwrap().take();
             }
         }

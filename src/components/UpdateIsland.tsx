@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, Check, RotateCw, X } from "lucide-react";
 import appPkg from "../../package.json";
 import { beam } from "../beam";
+import { useT } from "../i18n";
 import "./UpdateIsland.css";
 
 type Phase = "idle" | "available" | "downloading" | "ready" | "error";
@@ -41,6 +42,7 @@ async function checkForUpdate(): Promise<Found | null> {
 }
 
 export default function UpdateIsland() {
+  const t = useT();
   const [found, setFound] = useState<Found | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [pct, setPct] = useState(0);
@@ -68,7 +70,7 @@ export default function UpdateIsland() {
   };
 
   const open = !!found && phase !== "idle" && dismissed !== found.version;
-  const title = phase === "downloading" ? "Pobieranie…" : phase === "ready" ? "Gotowe do instalacji" : phase === "error" ? "Aktualizacja nie powiodła się" : "Dostępna aktualizacja";
+  const title = phase === "downloading" ? t("update.downloading") : phase === "ready" ? t("update.ready") : phase === "error" ? t("update.failed") : t("update.available");
 
   const Icon = phase === "ready" ? Check : phase === "error" ? RotateCw : ArrowDownToLine;
 
@@ -83,7 +85,7 @@ export default function UpdateIsland() {
               <span>{appPkg.version} <i>→</i> {found.version}</span>
             </div>
             {phase === "available" && (
-              <button className="upd-close" title="Później" onClick={() => setDismissed(found.version)}><X size={12} /></button>
+              <button className="upd-close" title={t("common.later")} onClick={() => setDismissed(found.version)}><X size={12} /></button>
             )}
           </div>
           <button ref={btn} className="upd-btn" disabled={phase === "downloading"} onClick={() => void act()}
@@ -91,9 +93,9 @@ export default function UpdateIsland() {
             {phase === "downloading" ? (
               <span className="upd-btn-label">{pct}%</span>
             ) : phase === "ready" ? (
-              <><RotateCw size={12} strokeWidth={2.4} /> Uruchom ponownie</>
+              <><RotateCw size={12} strokeWidth={2.4} /> {t("update.restart")}</>
             ) : (
-              <>{phase === "error" ? "Spróbuj ponownie" : "Zaktualizuj"}</>
+              <>{phase === "error" ? t("update.retry") : t("update.update")}</>
             )}
           </button>
         </>

@@ -181,7 +181,7 @@ fn load(app: &AppHandle) -> Vec<Cluster> {
 }
 
 fn store(app: &AppHandle, list: &[Cluster]) -> Result<(), String> {
-    let p = file(app).ok_or("Brak katalogu konfiguracji")?;
+    let p = file(app).ok_or(crate::i18n::tr("No config directory", "Brak katalogu konfiguracji"))?;
     let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
     std::fs::write(p, text).map_err(|e| e.to_string())
 }
@@ -191,7 +191,7 @@ fn secret_key(id: &str) -> String {
 }
 
 fn find_cluster(app: &AppHandle, id: &str) -> Result<Cluster, String> {
-    load(app).into_iter().find(|c| c.id == id).ok_or_else(|| "Nie znaleziono klastra".to_string())
+    load(app).into_iter().find(|c| c.id == id).ok_or_else(|| crate::i18n::tr("Cluster not found", "Nie znaleziono klastra").to_string())
 }
 
 fn normalize(mut c: Cluster) -> Result<Cluster, String> {
@@ -208,13 +208,13 @@ fn normalize(mut c: Cluster) -> Result<Cluster, String> {
         c.port = 8006;
     }
     if c.host.is_empty() {
-        return Err("Podaj adres hosta".into());
+        return Err(crate::i18n::tr("Enter the host address", "Podaj adres hosta").into());
     }
     if c.name.is_empty() {
         c.name = c.host.clone();
     }
     if !c.token_id.contains('@') || !c.token_id.contains('!') {
-        return Err("ID tokenu ma format użytkownik@realm!nazwa, np. root@pam!openterm".into());
+        return Err(crate::i18n::tr("Token ID format is user@realm!name, e.g. root@pam!openterm", "ID tokenu ma format użytkownik@realm!nazwa, np. root@pam!openterm").into());
     }
     if c.ssh_conn.as_deref() == Some("") {
         c.ssh_conn = None;
@@ -240,13 +240,13 @@ fn connect_error(c: &Cluster, e: &reqwest::Error) -> String {
     let addr = format!("{}:{}", c.host, c.port);
     let dbg = format!("{e:?}").to_lowercase();
     if e.is_timeout() {
-        format!("Przekroczono czas oczekiwania na {addr}. Sprawdź adres, port i sieć/VPN.")
+        crate::t!("Timed out waiting for {addr}. Check the address, port and network/VPN.", "Przekroczono czas oczekiwania na {addr}. Sprawdź adres, port i sieć/VPN.")
     } else if dbg.contains("certificate") || dbg.contains("unknownissuer") || dbg.contains("invalid peer") {
-        "Certyfikat TLS serwera nie jest zaufany. Dla certyfikatu self-signed odznacz „Weryfikuj TLS”.".into()
+        crate::i18n::tr("The server's TLS certificate is not trusted. For a self-signed certificate, uncheck \"Verify TLS\".", "Certyfikat TLS serwera nie jest zaufany. Dla certyfikatu self-signed odznacz „Weryfikuj TLS”.").into()
     } else if e.is_connect() {
-        format!("Nie można połączyć się z {addr}. Sprawdź, czy host jest włączony i port jest poprawny.")
+        crate::t!("Cannot connect to {addr}. Check that the host is up and the port is correct.", "Nie można połączyć się z {addr}. Sprawdź, czy host jest włączony i port jest poprawny.")
     } else {
-        format!("Błąd połączenia z {addr}: {e}")
+        crate::t!("Connection error to {addr}: {e}", "Błąd połączenia z {addr}: {e}")
     }
 }
 
@@ -277,20 +277,20 @@ async fn call(
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(match status.as_u16() {
-            401 => "Odrzucono token API (401). Sprawdź ID tokenu i sekret oraz czy token nie wygasł.".into(),
-            403 => "Brak uprawnień (403). Przy włączonej separacji uprawnień nadaj rolę samemu tokenowi (Datacenter → Permissions).".into(),
+            401 => crate::i18n::tr("API token rejected (401). Check the token ID and secret, and whether the token has expired.", "Odrzucono token API (401). Sprawdź ID tokenu i sekret oraz czy token nie wygasł.").into(),
+            403 => crate::i18n::tr("Permission denied (403). With privilege separation enabled, assign a role to the token itself (Datacenter → Permissions).", "Brak uprawnień (403). Przy włączonej separacji uprawnień nadaj rolę samemu tokenowi (Datacenter → Permissions).").into(),
             _ => {
                 let msg: String = text.chars().take(200).collect();
-                format!("Proxmox zwrócił błąd {}: {}", status.as_u16(), msg.trim())
+                crate::t!("Proxmox returned error {}: {}", "Proxmox zwrócił błąd {}: {}", status.as_u16(), msg.trim())
             }
         });
     }
-    let v: Value = serde_json::from_str(&text).map_err(|_| "Nieprawidłowa odpowiedź serwera (to na pewno Proxmox VE?)".to_string())?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| crate::i18n::tr("Invalid server response (is this really Proxmox VE?)", "Nieprawidłowa odpowiedź serwera (to na pewno Proxmox VE?)").to_string())?;
     Ok(v.get("data").cloned().unwrap_or(Value::Null))
 }
 
 fn secret_for(c: &Cluster) -> Result<String, String> {
-    crate::secrets::get(&secret_key(&c.id)).ok_or_else(|| "Brak sekretu tokenu — wpisz go w ustawieniach klastra.".to_string())
+    crate::secrets::get(&secret_key(&c.id)).ok_or_else(|| crate::i18n::tr("Missing token secret — enter it in the cluster settings.", "Brak sekretu tokenu — wpisz go w ustawieniach klastra.").to_string())
 }
 
 async fn get(c: &Cluster, path: &str) -> Result<Value, String> {
@@ -302,7 +302,7 @@ async fn post(c: &Cluster, path: &str, form: &[(&str, String)]) -> Result<Value,
 }
 
 fn upid_of(v: Value) -> Result<String, String> {
-    v.as_str().map(String::from).ok_or_else(|| "Proxmox nie zwrócił identyfikatora zadania".to_string())
+    v.as_str().map(String::from).ok_or_else(|| crate::i18n::tr("Proxmox did not return a task ID", "Proxmox nie zwrócił identyfikatora zadania").to_string())
 }
 
 // ---------- argument checks (values go into URL paths) ----------
@@ -311,18 +311,18 @@ fn check_node(node: &str) -> Result<(), String> {
     if !node.is_empty() && node.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_') {
         Ok(())
     } else {
-        Err("Nieprawidłowa nazwa węzła".into())
+        Err(crate::i18n::tr("Invalid node name", "Nieprawidłowa nazwa węzła").into())
     }
 }
 
 fn check_kind(kind: &str) -> Result<(), String> {
-    if kind == "qemu" || kind == "lxc" { Ok(()) } else { Err("Typ gościa musi być qemu lub lxc".into()) }
+    if kind == "qemu" || kind == "lxc" { Ok(()) } else { Err(crate::i18n::tr("Guest type must be qemu or lxc", "Typ gościa musi być qemu lub lxc").into()) }
 }
 
 fn check_snap(name: &str) -> Result<(), String> {
     let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if ok { Ok(()) } else { Err("Nazwa snapshotu: litery, cyfry, _ i -, zaczyna się od litery".into()) }
+    if ok { Ok(()) } else { Err(crate::i18n::tr("Snapshot name: letters, digits, _ and -, must start with a letter", "Nazwa snapshotu: litery, cyfry, _ i -, zaczyna się od litery").into()) }
 }
 
 fn guest_path(node: &str, kind: &str, vmid: u32) -> Result<String, String> {
@@ -340,7 +340,7 @@ async fn overview(c: &Cluster) -> Result<Overview, String> {
 
 async fn guest_action(c: &Cluster, node: &str, kind: &str, vmid: u32, action: &str) -> Result<String, String> {
     if !["start", "shutdown", "stop", "reboot", "suspend", "resume"].contains(&action) {
-        return Err("Nieznana akcja".into());
+        return Err(crate::i18n::tr("Unknown action", "Nieznana akcja").into());
     }
     let path = format!("{}/status/{action}", guest_path(node, kind, vmid)?);
     upid_of(post(c, &path, &[]).await?)
@@ -390,7 +390,7 @@ async fn backup(c: &Cluster, node: &str, vmid: u32) -> Result<String, String> {
             on("active") && on("enabled")
         })
         .and_then(|s| s.get("storage").and_then(Value::as_str))
-        .ok_or("Węzeł nie ma aktywnego magazynu z typem zawartości „backup”")?
+        .ok_or(crate::i18n::tr("The node has no active storage with content type \"backup\"", "Węzeł nie ma aktywnego magazynu z typem zawartości „backup”"))?
         .to_string();
     let form = [("vmid", vmid.to_string()), ("mode", "snapshot".into()), ("storage", storage)];
     upid_of(post(c, &format!("/nodes/{node}/vzdump"), &form).await?)
@@ -403,7 +403,7 @@ async fn tasks(c: &Cluster) -> Result<Vec<TaskOut>, String> {
 async fn task_status(c: &Cluster, node: &str, upid: &str) -> Result<TaskStatus, String> {
     check_node(node)?;
     if !upid.starts_with("UPID:") || !upid.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == ':' || ch == '-' || ch == '_' || ch == '@' || ch == '!' || ch == '.') {
-        return Err("Nieprawidłowy UPID".into());
+        return Err(crate::i18n::tr("Invalid UPID", "Nieprawidłowy UPID").into());
     }
     let v = get(c, &format!("/nodes/{node}/tasks/{upid}/status")).await?;
     let running = v.get("status").and_then(Value::as_str) == Some("running");
@@ -434,7 +434,7 @@ pub async fn proxmox_cluster_save(app: AppHandle, cluster: Cluster, secret: Opti
     }
     let secret = secret.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if secret.is_none() && crate::secrets::get(&secret_key(&c.id)).is_none() {
-        return Err("Podaj sekret tokenu API".into());
+        return Err(crate::i18n::tr("Enter the API token secret", "Podaj sekret tokenu API").into());
     }
     if let Some(s) = secret {
         crate::secrets::set(&secret_key(&c.id), &s)?;
@@ -554,10 +554,10 @@ fn pick_cluster(app: &AppHandle, args: &Value) -> Result<Cluster, String> {
         Some(q) => list
             .into_iter()
             .find(|c| c.id == q || c.name.eq_ignore_ascii_case(q))
-            .ok_or_else(|| format!("Nie znaleziono klastra „{q}”")),
+            .ok_or_else(|| crate::t!("Cluster \"{q}\" not found", "Nie znaleziono klastra „{q}”")),
         None if list.len() == 1 => Ok(list.into_iter().next().unwrap()),
-        None if list.is_empty() => Err("Brak zapisanych klastrów Proxmox".into()),
-        None => Err("Podaj parametr cluster (zapisano kilka klastrów)".into()),
+        None if list.is_empty() => Err(crate::i18n::tr("No saved Proxmox clusters", "Brak zapisanych klastrów Proxmox").into()),
+        None => Err(crate::i18n::tr("Provide the cluster parameter (several clusters are saved)", "Podaj parametr cluster (zapisano kilka klastrów)").into()),
     }
 }
 
@@ -566,8 +566,8 @@ fn pretty<T: Serialize>(v: &T) -> Result<String, String> {
 }
 
 async fn locate(c: &Cluster, args: &Value) -> Result<Guest, String> {
-    let vmid = args.get("vmid").and_then(Value::as_u64).ok_or("Brak vmid")? as u32;
-    overview(c).await?.guests.into_iter().find(|g| g.vmid == vmid).ok_or_else(|| format!("Nie znaleziono gościa {vmid}"))
+    let vmid = args.get("vmid").and_then(Value::as_u64).ok_or(crate::i18n::tr("Missing vmid", "Brak vmid"))? as u32;
+    overview(c).await?.guests.into_iter().find(|g| g.vmid == vmid).ok_or_else(|| crate::t!("Guest {vmid} not found", "Nie znaleziono gościa {vmid}"))
 }
 
 pub async fn mcp_call(app: &AppHandle, name: &str, args: &Value) -> Option<Result<String, String>> {

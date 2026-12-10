@@ -179,15 +179,15 @@ fn now_secs() -> i64 {
 // ---------- helpers ----------
 
 fn conn_of(app: &AppHandle, conn: &str) -> Result<SshConn, String> {
-    remote::find(app, conn).ok_or_else(|| format!("nie ma zapisanego połączenia „{conn}”"))
+    remote::find(app, conn).ok_or_else(|| crate::t!("no saved connection \"{conn}\"", "nie ma zapisanego połączenia „{conn}”"))
 }
 
 fn fail_msg(r: &ExecResult) -> String {
     let e = r.stderr.trim();
     if r.code == 255 && e.contains("Permission denied") {
-        return "host wymaga hasła — dodaj klucz SSH".into();
+        return crate::i18n::tr("host requires a password — add an SSH key", "host wymaga hasła — dodaj klucz SSH").into();
     }
-    if e.is_empty() { format!("polecenie zakończone kodem {}", r.code) } else { e.to_string() }
+    if e.is_empty() { crate::t!("command exited with code {}", "polecenie zakończone kodem {}", r.code) } else { e.to_string() }
 }
 
 async fn run(c: &SshConn, cmd: &str) -> Result<String, String> {
@@ -210,11 +210,12 @@ fn base_name(p: &str) -> String {
 
 pub async fn list_impl(c: &SshConn, path: &str) -> Result<Vec<Entry>, String> {
     let script = format!(
-        "d={q}\n[ -d \"$d\" ] || {{ echo \"to nie jest katalog: $d\" >&2; exit 4; }}\n\
+        "d={q}\n[ -d \"$d\" ] || {{ echo \"{not_dir}: $d\" >&2; exit 4; }}\n\
          if find \"$d\" -maxdepth 0 -printf '' >/dev/null 2>&1; then\n\
          echo '#find'; find \"$d\" -mindepth 1 -maxdepth 1 -printf '%y\\t%Y\\t%s\\t%T@\\t%m\\t%f\\n'\n\
          else echo '#ls'; LC_ALL=C ls -lAn \"$d\"; fi",
-        q = sh_quote(path)
+        q = sh_quote(path),
+        not_dir = crate::i18n::tr("not a directory", "to nie jest katalog")
     );
     let r = remote::exec(c, &script, T_CMD).await?;
     let entries = parse_listing(&r.stdout, now_secs());
@@ -226,15 +227,17 @@ pub async fn list_impl(c: &SshConn, path: &str) -> Result<Vec<Entry>, String> {
 
 pub async fn read_impl(c: &SshConn, path: &str) -> Result<String, String> {
     let script = format!(
-        "f={q}\n[ -f \"$f\" ] || {{ echo \"to nie jest zwykły plik\" >&2; exit 4; }}\n\
+        "f={q}\n[ -f \"$f\" ] || {{ echo \"{not_file}\" >&2; exit 4; }}\n\
          n=$(wc -c < \"$f\" | tr -d ' ')\n\
-         [ \"$n\" -le {MAX_TEXT} ] || {{ echo \"plik jest większy niż 2 MB\" >&2; exit 5; }}\n\
+         [ \"$n\" -le {MAX_TEXT} ] || {{ echo \"{too_big}\" >&2; exit 5; }}\n\
          cat \"$f\"",
-        q = sh_quote(path)
+        q = sh_quote(path),
+        not_file = crate::i18n::tr("not a regular file", "to nie jest zwykły plik"),
+        too_big = crate::i18n::tr("file is larger than 2 MB", "plik jest większy niż 2 MB")
     );
     let out = run(c, &script).await?;
     if out.contains('\0') || out.contains('\u{FFFD}') {
-        return Err("plik jest binarny lub nie jest w UTF-8".into());
+        return Err(crate::i18n::tr("file is binary or not UTF-8", "plik jest binarny lub nie jest w UTF-8").into());
     }
     Ok(out)
 }
@@ -282,7 +285,7 @@ pub async fn sftp_rename(app: AppHandle, conn: String, from: String, to: String)
 #[tauri::command]
 pub async fn sftp_delete(app: AppHandle, conn: String, path: String, is_dir: bool) -> Result<(), String> {
     if path.trim_matches('/').is_empty() || path == "~" {
-        return Err("odmowa: nie usuwam katalogu głównego".into());
+        return Err(crate::i18n::tr("refused: will not delete the root directory", "odmowa: nie usuwam katalogu głównego").into());
     }
     let flag = if is_dir { "-r" } else { "" };
     run(&conn_of(&app, &conn)?, &format!("rm {flag} -- {}", sh_quote(&path))).await.map(|_| ())
@@ -302,7 +305,7 @@ pub async fn sftp_download(app: AppHandle, conn: String, remote_path: String, lo
 pub async fn sftp_upload(app: AppHandle, conn: String, local: String, remote_dir: String) -> Result<(), String> {
     let c = conn_of(&app, &conn)?;
     if std::fs::metadata(&local).map(|m| m.is_dir()).unwrap_or(false) {
-        return Err(format!("{}: wysyłanie folderów nie jest obsługiwane", base_name(&local)));
+        return Err(crate::t!("{}: uploading folders is not supported", "{}: wysyłanie folderów nie jest obsługiwane", base_name(&local)));
     }
     let dest = join(&remote_dir, &base_name(&local));
     let r = remote::upload(&c, &local, &dest, T_XFER).await?;
@@ -342,7 +345,7 @@ pub async fn mcp_call(app: &AppHandle, name: &str, args: &Value) -> Option<Resul
     }
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
     Some(async {
-        let c = conn_of(app, &s("conn").ok_or("brak parametru conn")?)?;
+        let c = conn_of(app, &s("conn").ok_or(crate::i18n::tr("missing parameter conn", "brak parametru conn"))?)?;
         match name {
             "files_list" => {
                 let path = match s("path") {
@@ -352,12 +355,12 @@ pub async fn mcp_call(app: &AppHandle, name: &str, args: &Value) -> Option<Resul
                 let e = list_impl(&c, &path).await?;
                 serde_json::to_string_pretty(&json!({"path": path, "entries": e})).map_err(|e| e.to_string())
             }
-            "files_read" => read_impl(&c, &s("path").ok_or("brak parametru path")?).await,
+            "files_read" => read_impl(&c, &s("path").ok_or(crate::i18n::tr("missing parameter path", "brak parametru path"))?).await,
             _ => {
-                let path = s("path").ok_or("brak parametru path")?;
-                let content = s("content").ok_or("brak parametru content")?;
+                let path = s("path").ok_or(crate::i18n::tr("missing parameter path", "brak parametru path"))?;
+                let content = s("content").ok_or(crate::i18n::tr("missing parameter content", "brak parametru content"))?;
                 write_impl(&c, &path, &content).await?;
-                Ok(format!("zapisano {} bajtów do {path}", content.len()))
+                Ok(crate::t!("wrote {} bytes to {path}", "zapisano {} bajtów do {path}", content.len()))
             }
         }
     }

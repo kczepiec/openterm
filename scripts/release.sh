@@ -126,5 +126,12 @@ git push origin HEAD "$TAG"
 gh release create "$TAG" -R "$REPO" --title "OpenTerm $VERSION" --notes "$NOTES" \
   "$OUT/$DMG" "$OUT/$APP_TGZ" "$OUT/$APP_TGZ.sig" "$OUT/latest.json"
 
+# Forget the build copy and the DMG mounts the bundler used: extra registrations of the same
+# bundle id make the Dock show a second OpenTerm icon next to the pinned one.
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+"$LSREGISTER" -u "$BUNDLE/macos/OpenTerm.app" 2>/dev/null || true
+"$LSREGISTER" -dump 2>/dev/null | sed -n 's|^path: *\(/Volumes/dmg\.[^ ]*/OpenTerm\.app\) .*|\1|p' | sort -u \
+  | while read -r p; do "$LSREGISTER" -u "$p" 2>/dev/null || true; done
+
 echo "✓ Done: https://github.com/$REPO/releases/tag/$TAG"
 echo "  Manifest: https://github.com/$REPO/releases/latest/download/latest.json"

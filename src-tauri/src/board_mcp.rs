@@ -95,6 +95,42 @@ fn drop_pending_for(token: &str, map: &mut HashMap<String, Pending>) -> Vec<Stri
     ids
 }
 
+/// Answers every open question with "stopped": the page that would answer them is gone.
+fn drop_all(map: &mut HashMap<String, Pending>) -> Vec<String> {
+    let ids: Vec<String> = map.keys().cloned().collect();
+    for id in &ids {
+        if let Some(p) = map.remove(id) {
+            let _ = p.tx.send(("stopped".into(), None));
+        }
+    }
+    ids
+}
+
+/// Logs a decision exactly once, as "stopped" if the wait never finished (the CLI dropped the call).
+struct LogOnDrop<F: FnOnce(&str)>(Option<F>);
+
+impl<F: FnOnce(&str)> LogOnDrop<F> {
+    fn new(f: F) -> Self {
+        Self(Some(f))
+    }
+    fn finish(&mut self, decision: &str) {
+        if let Some(f) = self.0.take() {
+            f(decision);
+        }
+    }
+}
+
+impl<F: FnOnce(&str)> Drop for LogOnDrop<F> {
+    fn drop(&mut self) {
+        self.finish("stopped");
+    }
+}
+
+/// The board tools an agent may call without asking; never `approve`, which only the CLI calls.
+pub fn allowed_tools() -> Vec<String> {
+    ["board_list", "board_add_card", "board_take_card", "board_move_card"].iter().map(|t| format!("mcp__{NAME}__{t}")).collect()
+}
+
 /// The prompt tool's answer as Claude reads it: one JSON text, the input passed back unchanged.
 fn approve_answer(decision: &str, input: &Value, reason: Option<&str>) -> String {
     let v = match decision {
@@ -114,6 +150,12 @@ pub fn approval_reply(app: AppHandle, request: String, decision: String, reason:
     if let Some(p) = app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&request) {
         let _ = p.tx.send((decision, reason));
     }
+}
+
+/// Called when the page loads: questions from before a reload can no longer be answered.
+#[tauri::command]
+pub fn approval_reset(app: AppHandle) {
+    drop_all(&mut app.state::<BoardMcpState>().approvals.lock().unwrap());
 }
 
 /// The page's answer to a `board-tool` event.
@@ -216,24 +258,31 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
         "request": request, "agentId": run.agent_id, "chatId": run.chat_id, "tool": tool, "input": input,
         "risk": risk, "suggest": suggest, "cwd": run.cwd,
     }));
+    let logged_reason = std::sync::Arc::new(Mutex::new(None::<String>));
+    let mut log = {
+        let (app, run, input, why, req) = (app.clone(), run.clone(), crate::approval::trim_input(&input), logged_reason.clone(), request.clone());
+        LogOnDrop::new(move |decision: &str| {
+            // dropped mid-wait: forget the question too
+            app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&req);
+            crate::approval::audit_append(&app, crate::approval::AuditEntry {
+                at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+                agent_id: run.agent_id,
+                agent: run.agent_name,
+                chat_id: run.chat_id,
+                tool,
+                input,
+                risk: risk.level,
+                decision: decision.into(),
+                reason: why.lock().unwrap().take(),
+            });
+        })
+    };
     let (decision, reason) = match sent {
         Ok(()) => rx.await.unwrap_or(("stopped".into(), None)),
-        Err(_) => {
-            app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&request);
-            ("stopped".into(), None)
-        }
+        Err(_) => ("stopped".into(), None),
     };
-    crate::approval::audit_append(app, crate::approval::AuditEntry {
-        at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
-        agent_id: run.agent_id.clone(),
-        agent: run.agent_name.clone(),
-        chat_id: run.chat_id.clone(),
-        tool,
-        input: crate::approval::trim_input(&input),
-        risk: risk.level,
-        decision: decision.clone(),
-        reason: reason.clone(),
-    });
+    *logged_reason.lock().unwrap() = reason.clone();
+    log.finish(&decision);
     approve_answer(&decision, &input, reason.as_deref())
 }
 
@@ -272,6 +321,33 @@ mod tests {
         assert_eq!(d["message"], "The user denied this: not on prod");
         let s: Value = serde_json::from_str(&approve_answer("stopped", &input, None)).unwrap();
         assert_eq!(s, json!({ "behavior": "deny", "message": "Stopped." }));
+    }
+
+    #[test]
+    fn startup_answers_every_open_question() {
+        let mut map = HashMap::new();
+        let (tx, mut rx) = oneshot::channel();
+        map.insert("r".to_string(), Pending { token: "t".into(), chat_id: "c".into(), tx });
+        assert_eq!(drop_all(&mut map), vec!["r".to_string()]);
+        assert!(map.is_empty());
+        assert_eq!(rx.try_recv().unwrap().0, "stopped");
+    }
+
+    #[test]
+    fn unfinished_wait_still_logs() {
+        let seen = std::sync::Arc::new(Mutex::new(None));
+        {
+            let s = seen.clone();
+            let _g = LogOnDrop::new(move |d: &str| *s.lock().unwrap() = Some(d.to_string()));
+        }
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("stopped"));
+        let seen2 = std::sync::Arc::new(Mutex::new(None));
+        {
+            let s = seen2.clone();
+            let mut g = LogOnDrop::new(move |d: &str| *s.lock().unwrap() = Some(d.to_string()));
+            g.finish("denied");
+        }
+        assert_eq!(seen2.lock().unwrap().as_deref(), Some("denied"));
     }
 
     #[test]

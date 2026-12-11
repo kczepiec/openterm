@@ -631,7 +631,7 @@ pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String
         vec![]
     };
     if board {
-        allowed.push(format!("mcp__{}", crate::board_mcp::NAME));
+        allowed.extend(crate::board_mcp::allowed_tools());
     }
     let mut out = vec![];
     if asks {
@@ -860,7 +860,8 @@ mod tests {
             let i = a.iter().position(|x| x == "--permission-prompt-tool").expect(mode);
             assert_eq!(a[i + 1], "mcp__openterm_board__approve");
             let al = allowed(&a);
-            assert!(al.contains(&"mcp__openterm_board".to_string()));
+            assert!(al.contains(&"mcp__openterm_board__board_add_card".to_string()));
+            assert!(!al.iter().any(|x| x == "mcp__openterm_board" || x.ends_with("__approve")));
             assert!(al.contains(&"Bash(git push:*)".to_string()));
             assert!(!al.contains(&"Bash(rm:*)".to_string()));
             assert!(!al.contains(&"mcp__figma".to_string()));
@@ -874,12 +875,15 @@ mod tests {
     fn plan_and_bypass_keep_their_rules() {
         let p = args("plan", true, &["Bash(git push:*)"]);
         assert!(!p.contains(&"--permission-prompt-tool".to_string()));
-        assert_eq!(allowed(&p), vec!["mcp__openterm_board".to_string()]);
+        assert_eq!(allowed(&p), crate::board_mcp::allowed_tools());
         let b = args("bypassPermissions", true, &[]);
         assert!(!b.contains(&"--permission-prompt-tool".to_string()));
         let mut al = allowed(&b);
         al.sort();
-        assert_eq!(al, vec!["mcp__figma".to_string(), "mcp__openterm_board".to_string()]);
+        let mut want = crate::board_mcp::allowed_tools();
+        want.push("mcp__figma".into());
+        want.sort();
+        assert_eq!(al, want);
     }
 
     #[test]

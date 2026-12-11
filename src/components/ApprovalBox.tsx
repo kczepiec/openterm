@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, FilePen, Plug, ShieldAlert, ShieldCheck, ShieldQuestion, SquareTerminal, X } from "lucide-react";
 import { useT } from "../i18n";
 import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
-import { isRefused } from "./approvalState";
+import { enterAllows, isRefused } from "./approvalState";
 import "./ApprovalBox.css";
 
 const EDITS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
@@ -54,7 +54,12 @@ export function ApprovalBox({ item, chatId }: { item: ApprovalItem; chatId: stri
   const waitingSlot = open && isHeld(item.request);
   const head = title(item, t);
 
-  useEffect(() => { if (open) box.current?.focus({ preventScroll: true }); }, [open]);
+  const [shownAt] = useState(() => Date.now());
+  // never pull focus out of a field the user is typing in
+  useEffect(() => {
+    const busy = document.activeElement?.matches("input, textarea, [contenteditable=true]");
+    if (open && !busy) box.current?.focus({ preventScroll: true });
+  }, [open]);
 
   if (!open) {
     const done = {
@@ -81,7 +86,7 @@ export function ApprovalBox({ item, chatId }: { item: ApprovalItem; chatId: stri
     <div ref={box} className={`apv ${item.risk}`} tabIndex={-1} role="group" aria-label={head.text}
       onKeyDown={(e) => {
         if (mode !== "ask" || waitingSlot) return;
-        if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); allow(); }
+        if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (enterAllows(item.risk, shownAt, Date.now())) allow(); }
         if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); deny(); }
       }}>
       <div className="apv-head">
@@ -116,7 +121,7 @@ export function ApprovalBox({ item, chatId }: { item: ApprovalItem; chatId: stri
             <button className="btn sm ghost" onClick={() => setMode("deny")} title="Esc">{t("agents.apvDeny")}</button>
             <span className="grow" />
             {item.suggest && <button className="btn sm ghost" onClick={() => setMode("always")}>{t("agents.apvAlwaysBtn")}</button>}
-            <button className="btn sm primary" onClick={allow} title="Enter">{t("agents.apvOnce")}</button>
+            <button className="btn sm primary" onClick={allow} title={item.risk === "high" ? undefined : "Enter"}>{t("agents.apvOnce")}</button>
           </div>
         )}
     </div>

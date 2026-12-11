@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ApprovalItem, Chat } from "./agentChat";
-import { applyAnswer, closeStale, isRefused, saveAllow, waitingChats } from "./approvalState";
+import { applyAnswer, closeStale, enterAllows, isRefused, saveAllow, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
   ({ role: "approval", request, tool: "Bash", input: { command: "git push" }, risk: "medium", reasons: [], state });
@@ -45,4 +45,18 @@ describe("approval state", () => {
   it("finds threads waiting on a question", () => {
     expect([...waitingChats([chat("a", [q("1")]), chat("b", [q("2", "denied")])])]).toEqual(["a"]);
   });
+});
+
+
+it("big inputs are cut before they are saved", () => {
+  const s = storedInput({ file_path: "/a", content: "x".repeat(200_000) });
+  expect(s.file_path).toBe("/a");
+  expect((s.content as string).length).toBeLessThan(2100);
+  expect(JSON.stringify(s).length).toBeLessThan(3000);
+});
+
+it("Enter never allows a high-risk question, nor one just shown", () => {
+  expect(enterAllows("high", 0, 5000)).toBe(false);
+  expect(enterAllows("medium", 1000, 1500)).toBe(false);
+  expect(enterAllows("medium", 1000, 2200)).toBe(true);
 });

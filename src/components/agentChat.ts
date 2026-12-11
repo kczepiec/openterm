@@ -23,7 +23,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
-import { applyAnswer, closeStale, saveAllow, waitingChats, type Decision } from "./approvalState";
+import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -603,11 +603,13 @@ type ApprovalEvent = {
 
 /** Shows agents' questions in their threads. App starts it once. */
 export function startApprovals() {
+  // questions open before a reload show as stopped; tell the CLI so too
+  void invoke("approval_reset").catch(() => {});
   const offs = [
     listen<ApprovalEvent>("approval-request", ({ payload: e }) => {
       if (!chats.some((c) => c.id === e.chatId)) { void invoke("approval_reply", { request: e.request, decision: "denied", reason: "The thread is gone." }); return; }
       push(e.chatId, {
-        role: "approval", request: e.request, tool: e.tool, input: e.input ?? {}, risk: e.risk.level, reasons: e.risk.reasons,
+        role: "approval", request: e.request, tool: e.tool, input: storedInput(e.input ?? {}), risk: e.risk.level, reasons: e.risk.reasons,
         host: e.risk.host ?? undefined, suggest: e.suggest ?? undefined, cwd: e.cwd ?? undefined, state: "pending",
       });
       if (!document.hasFocus()) {

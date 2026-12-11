@@ -187,7 +187,13 @@ pub fn classify(tool: &str, input: &Value) -> Risk {
 /// Commands whose first two words make the pattern (`git push`, `npm run`).
 const TWO_WORD: &[&str] = &["git", "docker", "podman", "systemctl", "npm", "pnpm", "yarn", "kubectl", "cargo", "brew", "go", "make"];
 /// Never saved as "Always allow": they would allow anything.
-const REFUSED: &[&str] = &["rm", "sudo", "doas", "su", "ssh", "scp", "sh", "bash", "zsh", "eval", "xargs", "env", "dd"];
+const REFUSED: &[&str] = &[
+    "rm", "sudo", "doas", "su", "ssh", "scp", "sh", "bash", "zsh", "eval", "xargs", "env", "dd",
+    // wrappers run whatever follows them
+    "nohup", "timeout", "nice", "time", "command", "exec", "find", "stdbuf", "watch",
+];
+/// OpenTerm MCP tools that run or write anything: "always" for them would equal `Bash(*)`.
+const SHELL_LIKE: &[&str] = &["exec", "terminal_run", "terminal_send", "files_write"];
 
 pub fn suggest_pattern(tool: &str, input: &Value, risk: &Risk) -> Option<String> {
     if risk.level == Level::High || risk.host.is_some() {
@@ -198,7 +204,9 @@ pub fn suggest_pattern(tool: &str, input: &Value, risk: &Risk) -> Option<String>
         let [(words, _)] = segs.as_slice() else { return None };
         let first = base_name(&words[0]);
         let head = match words.get(1) {
-            Some(second) if TWO_WORD.contains(&first) && !second.starts_with('-') => format!("{first} {second}"),
+            // `git -C repo push` would become `Bash(git:*)`, which allows every git command
+            Some(second) if TWO_WORD.contains(&first) && second.starts_with('-') => return None,
+            Some(second) if TWO_WORD.contains(&first) => format!("{first} {second}"),
             _ => first.to_string(),
         };
         format!("Bash({head}:*)")
@@ -218,7 +226,7 @@ pub fn valid_pattern(p: &str) -> bool {
     let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if let Some(rest) = p.strip_prefix("mcp__") {
         return match rest.split_once("__") {
-            Some((server, tool)) => name_ok(server) && name_ok(tool),
+            Some((server, tool)) => name_ok(server) && name_ok(tool) && !SHELL_LIKE.contains(&tool),
             None => false,
         };
     }
@@ -395,6 +403,19 @@ mod tests {
         let ssh = json!({ "command": "ssh prod-1 uptime" });
         assert_eq!(suggest_pattern("Bash", &ssh, &low()), None);
         assert_eq!(suggest_pattern("Bash", &json!({ "command": "sudo ls" }), &low()), None);
+    }
+
+    #[test]
+    fn no_suggestion_for_shell_like_tools_or_flags() {
+        assert_eq!(suggest_pattern("mcp__auri__exec", &json!({ "command": "ls" }), &low()), None);
+        assert_eq!(suggest_pattern("mcp__auri__terminal_run", &json!({ "command": "ls" }), &low()), None);
+        assert_eq!(suggest_pattern("mcp__auri__files_write", &json!({ "path": "/a" }), &low()), None);
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "git -C repo push" }), &low()), None);
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "npm --prefix x install" }), &low()), None);
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "nohup make" }), &low()), None);
+        for p in ["mcp__auri__exec", "mcp__x__terminal_run", "mcp__x__terminal_send", "mcp__x__files_write", "Bash(nohup:*)", "Bash(timeout:*)", "Bash(find:*)", "Bash(command:*)", "Bash(exec:*)"] {
+            assert!(!valid_pattern(p), "{p}");
+        }
     }
 
     #[test]

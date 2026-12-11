@@ -53,3 +53,19 @@ export function saveAllow(agents: Agent[], chats: Chat[], chatId: string, patter
 export function waitingChats(chats: Chat[]): Set<string> {
   return new Set(chats.filter((c) => c.items.some((i) => isQuestion(i) && i.state === "pending")).map((c) => c.id));
 }
+
+const MAX = 2048;
+/** The input as a thread keeps it: long strings cut, so a few big writes can't fill storage. Claude still gets the full input. */
+export function storedInput(input: Record<string, unknown>): Record<string, unknown> {
+  const cut = (v: unknown): unknown =>
+    typeof v === "string" ? (v.length > MAX ? `${v.slice(0, MAX)}…` : v)
+    : Array.isArray(v) ? v.map(cut)
+    : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, cut(x)]))
+    : v;
+  return cut(input) as Record<string, unknown>;
+}
+
+/** Enter allows only a question that is not high risk and has been on screen for a second, so a keystroke meant for the composer can't. */
+export function enterAllows(risk: string, shownAt: number, now: number): boolean {
+  return risk !== "high" && now - shownAt >= 1000;
+}

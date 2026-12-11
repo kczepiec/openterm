@@ -705,7 +705,7 @@ export default function App() {
       )}
       {tourOn && <Tour onClose={() => setTourOn(false)} />}
       {!onboarding && news.length > 0 && <WhatsNew entries={news} onClose={() => setNews([])} />}
-      {settingsOpen && <SettingsView settings={settings} setSettings={setSettings} shell={shell} initialTab={settingsTab} nav={NAV} onGuide={startTour} onClose={() => { setSettingsOpen(false); setSettingsTab("look"); }} />}
+      {settingsOpen && <SettingsView settings={settings} setSettings={setSettings} shell={shell} initialTab={settingsTab} nav={NAV} onGuide={startTour} onCommand={(command, title) => openTab({ command, title })} onClose={() => { setSettingsOpen(false); setSettingsTab("look"); }} />}
     </div>
   );
 }

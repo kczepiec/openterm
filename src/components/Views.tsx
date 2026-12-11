@@ -1,4 +1,5 @@
 import { AiSettings } from "./AiPanel";
+import { ProvidersSettings } from "./Providers";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Boxes, Copy, Pencil, Play, Plus, RotateCw, Square, Star, Terminal as TermIcon, Trash2, X, Server, ScrollText, Palette, SquareTerminal, Sparkles, Plug, Info } from "lucide-react";
@@ -329,7 +330,7 @@ function AboutSettings({ shell, onGuide }: { shell: string; onGuide?: () => void
   );
 }
 
-export function SettingsView({ settings, setSettings, shell, onClose, initialTab = "look", onGuide, nav = [] }: { settings: Settings; setSettings: (s: Settings) => void; shell: string; onClose: () => void; initialTab?: (typeof SETTINGS_TABS)[number]["id"]; onGuide?: () => void; nav?: { id: string; label: string; icon: React.ComponentType<{ size?: number }> }[] }) {
+export function SettingsView({ settings, setSettings, shell, onClose, initialTab = "look", onGuide, onCommand, nav = [] }: { settings: Settings; setSettings: (s: Settings) => void; shell: string; onClose: () => void; initialTab?: (typeof SETTINGS_TABS)[number]["id"]; onGuide?: () => void; onCommand?: (command: string, title: string) => void; nav?: { id: string; label: string; icon: React.ComponentType<{ size?: number }> }[] }) {
   const t = useT();
   const [langSel, setLangSel] = useState<LangSetting>(getLangSetting());
   const set = (p: Partial<Settings>) => setSettings({ ...settings, ...p });
@@ -431,7 +432,7 @@ export function SettingsView({ settings, setSettings, shell, onClose, initialTab
             </SettingRow>
           </div>
             )}
-            {tab === "ai" && <AiSettings />}
+            {tab === "ai" && <><AiSettings />{onCommand && <ProvidersSettings onCommand={(c, title) => { onClose(); onCommand(c, title); }} />}</>}
             {tab === "mcp" && <McpSettings />}
             {tab === "about" && <AboutSettings shell={shell} onGuide={onGuide} />}
           </div>

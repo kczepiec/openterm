@@ -5,6 +5,7 @@ mod history;
 mod i18n;
 mod migrate;
 mod monitor;
+mod providers;
 mod proxmox;
 mod sftp;
 mod info;
@@ -39,6 +40,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             i18n::app_set_lang,
+            providers::claude_cli_path,
+            providers::providers_list,
+            providers::provider_add,
+            providers::provider_rename,
+            providers::provider_remove,
+            providers::provider_login_command,
+            providers::agent_run,
+            providers::agent_cancel,
             pty::pty_spawn,
             pty::pty_write,
             pty::pty_resize,

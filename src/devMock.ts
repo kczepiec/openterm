@@ -19,6 +19,13 @@ export function installDevMock() {
         return 1;
       }
       case "app_set_lang": return null;
+case "claude_cli_path": return "/Users/demo/.local/bin/claude";
+case "providers_list": return [
+  { id: "p1", name: "Claude Max", usage: { five_hour: { utilization: 0.42, resets_at: Date.now() / 1000 + 7200 }, seven_day: { utilization: 0.15, resets_at: Date.now() / 1000 + 400000 }, updated: Date.now() / 1000 }, auth: { logged_in: true, email: "demo@example.com", subscription: "max", method: "claude.ai", org: null } },
+  { id: "p2", name: "Work", usage: { five_hour: { utilization: 0.93, resets_at: Date.now() / 1000 + 1500 }, seven_day: { utilization: 0.74, resets_at: Date.now() / 1000 + 90000 }, updated: Date.now() / 1000 }, auth: { logged_in: true, email: "work@example.com", subscription: "pro", method: "claude.ai", org: null } },
+  { id: "p3", name: "Claude 3", usage: null, auth: { logged_in: false, email: null, subscription: null, method: null, org: null } },
+];
+
       case "pty_cwd": return "/Users/demo/Projects/openterm";
       case "shell_name": return "Zsh";
       case "home_dir": return "/Users/demo";

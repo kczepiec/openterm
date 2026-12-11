@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.2.21",
+    "changes": [
+      { "type": "improved", "en": "Agent loops are sturdier: a step that hits a passing API or network error is tried again twice, a loop that keeps giving the same answer or the same failure stops with \"no progress\", and agent conditions give a clear yes or no with a reason.", "pl": "Pętle agentów są odporniejsze: krok, który trafi na chwilowy błąd API lub sieci, jest ponawiany jeszcze dwa razy, pętla dająca wciąż tę samą odpowiedź albo ten sam błąd zatrzymuje się z komunikatem „brak postępu”, a warunki agenta dają jasne tak lub nie z uzasadnieniem." },
+      { "type": "improved", "en": "Agents cost less: agent conditions run on a small model with read tools only, only the 30 newest memories go into each turn (the agent searches the rest), and board cards come with a message only when they changed.", "pl": "Agenci kosztują mniej: warunki agenta działają na małym modelu tylko z narzędziami do odczytu, do każdej tury trafia tylko 30 najnowszych pamięci (resztę agent wyszukuje), a karty z tablicy przychodzą z wiadomością tylko wtedy, gdy się zmieniły." },
+      { "type": "improved", "en": "Agents follow working and secure-code rules: read before changing, run the project's checks before saying done, ask before anything destructive, keep secrets out of code and never weaken a check to make it pass.", "pl": "Agenci trzymają się zasad pracy i bezpiecznego kodu: czytają przed zmianą, uruchamiają testy projektu, zanim powiedzą, że gotowe, pytają przed czymś nieodwracalnym, nie wpisują sekretów do kodu i nigdy nie osłabiają testów, żeby przeszły." },
+      { "type": "fixed", "en": "Agents now see memories saved during a conversation and the current board in later turns of the same thread.", "pl": "Agenci widzą teraz pamięci zapisane w trakcie rozmowy i aktualną tablicę w kolejnych turach tego samego wątku." },
+      { "type": "fixed", "en": "Agents: git branch with options (such as deleting a branch), and git diff, log or show writing to a file with --output, now ask before they run.", "pl": "Agenci: git branch z opcjami (np. usuwanie gałęzi) oraz git diff, log i show zapisujące do pliku przez --output pytają teraz przed uruchomieniem." }
+    ]
+  },
+  {
     "version": "0.2.20",
     "changes": [
       { "type": "added", "en": "Agents: loop rules — pick an automation as an agent's own loop: steps, retries with limits, each step keeps its conversation, approvals in the thread.", "pl": "Agenci: reguły pętli — wybierz automatyzację jako własną pętlę agenta: kroki, ponowienia z limitami, każdy krok zachowuje swoją rozmowę, zatwierdzenia w wątku." }

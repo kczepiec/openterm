@@ -578,6 +578,10 @@ fn agent_cwd(target: &HostTarget) -> Option<String> {
     }
 }
 
+/// The model an agent Condition runs on with Claude, and the one it falls back to when busy.
+const CONDITION_MODEL: &str = "haiku";
+const CONDITION_FALLBACK: &str = "sonnet";
+
 /// What an agent Condition must answer on Claude (`--json-schema`): the verdict and a short reason.
 const VERDICT_SCHEMA: &str = r#"{"type":"object","properties":{"verdict":{"type":"boolean","description":"true for YES, false for NO"},"reason":{"type":"string","description":"One sentence: why"}},"required":["verdict","reason"],"additionalProperties":false}"#;
 
@@ -1015,17 +1019,22 @@ async fn run_host(
                     CondTest::OutputContains => last.as_ref().is_some_and(|l| l.1.contains(value.as_str())),
                     CondTest::Agent => {
                         let prev = prev_output(&last);
+                        let (provider_id, kind) = (provider.clone().filter(|p| !p.is_empty()).or_else(|| ctx.and_then(|c| c.provider_id.clone())), agent_kind.or(ctx.and_then(|c| c.kind)));
+                        let claude = provider_id.as_ref().and_then(|p| env.accounts.kinds.get(p).copied()).or(kind).unwrap_or(env.accounts.default_kind) == Kind::Claude;
                         // in a thread, the thread's account and kind stand in for none; still read-only, never resumed
                         let req = || AgentReq {
-                            provider_id: provider.clone().filter(|p| !p.is_empty()).or_else(|| ctx.and_then(|c| c.provider_id.clone())),
-                            kind: agent_kind.or(ctx.and_then(|c| c.kind)),
+                            provider_id: provider_id.clone(),
+                            kind,
                             prompt: condition_prompt(&value.replace(PREV_OUTPUT, &prev), &prev),
-                            model: None,
+                            // a yes/no judgement needs no large model
+                            model: claude.then(|| CONDITION_MODEL.into()),
                             cwd: agent_cwd(&plan.target),
                             permission_mode: Some("plan".into()),
                             session_id: None,
                             resume: false, system: None, skills: false, mcp: vec![], files: vec![], board: None, allow: vec![], team_role: None, no_cards: false,
                             schema: Some(VERDICT_SCHEMA.into()),
+                            restricted: true,
+                            fallback_model: claude.then(|| CONDITION_FALLBACK.into()),
                         };
                         let mut sink = |chunk: &str| {
                             upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
@@ -1114,7 +1123,7 @@ async fn run_host(
                         permission_mode: Some(permission.clone()),
                         session_id: Some(s.map_or_else(|| uuid::Uuid::new_v4().to_string(), |s| s.id.clone())),
                         resume: s.is_some(),
-                        system: None, skills: false, mcp: vec![], files: vec![], board: None, allow: vec![], team_role: None, no_cards: false, schema: None,
+                        system: None, skills: false, mcp: vec![], files: vec![], board: None, allow: vec![], team_role: None, no_cards: false, schema: None, restricted: false, fallback_model: None,
                     };
                     // a thread's turn: the agent's mode, approvals, board server and prompt; no cards
                     if let Some(c) = ctx {
@@ -2307,7 +2316,10 @@ mod tests {
         let auto = auto_with(vec![], vec![ask], vec![edge("trigger", "c", None)]);
         let (a, seen) = request_agent();
         run_with(&auto, &HashMap::new(), None, a).await;
-        assert_eq!(seen.lock().unwrap()[0].schema.as_deref(), Some(VERDICT_SCHEMA));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].schema.as_deref(), Some(VERDICT_SCHEMA));
+        assert!(seen[0].restricted);
+        assert_eq!((seen[0].model.as_deref(), seen[0].fallback_model.as_deref()), (Some(CONDITION_MODEL), Some(CONDITION_FALLBACK)));
     }
 
     #[test]

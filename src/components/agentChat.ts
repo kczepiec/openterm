@@ -24,7 +24,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
-import { WORK_RULES } from "./agentPrompt";
+import { boardUpdate, memoryBlock, searchMemories, WORK_RULES } from "./agentPrompt";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
 import { notify } from "../notify";
@@ -118,6 +118,8 @@ export type Chat = {
   groupId?: string;
   /** A team thread's CLI conversation per agent, created on the agent's first turn. `account` is the one that answered first. */
   sessions?: Record<string, { id: string; started: boolean; account?: string }>;
+  /** The open cards last sent with a message in this thread (see boardUpdate). */
+  boardSent?: string;
   /** Each flow node's last session in this thread, by node id (the agent's loop rules). */
   flowSessions?: Record<string, NodeSession>;
 };
@@ -537,15 +539,10 @@ function cardThreadEnded(threadId: string) {
 const COLUMN_NAME: Record<Column, string> = { todo: "to do", doing: "in progress", review: "review", done: "done" };
 
 /** The board as the agent sees it; `team` for a turn in a group thread, which may not take cards. */
-function boardPrompt(a: Agent, team: boolean): string {
-  const name = (id?: string) => (id ? agents.find((x) => x.id === id)?.name ?? "?" : "anybody");
-  const proj = (c: Card) => (c.project ? `, project ${c.project.split("/").filter(Boolean).pop()}` : "");
-  const open = cards.filter((c) => c.column !== "done").sort((p, q) => q.updated - p.updated).slice(0, BOARD_IN_PROMPT);
+function boardPrompt(team: boolean): string {
+  // the open cards change often: they come with the message (boardLines), so this prompt and its cache stay put
   return [
-    "## The OpenTerm board\nThe board is a kanban in OpenTerm shared by the user and all agents" + (agents.length > 1 ? ` (${agents.map((x) => x.name).join(", ")})` : "") + ".",
-    open.length
-      ? `Open cards:\n${open.map((c) => `- [${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${c.agentId === a.id ? "you" : name(c.agentId)}${proj(c)}${c.jira ? `, Jira ${c.jira.key}` : ""})`).join("\n")}`
-      : "The board has no open cards.",
+    "## The OpenTerm board\nThe board is a kanban in OpenTerm shared by the user and all agents" + (agents.length > 1 ? ` (${agents.map((x) => x.name).join(", ")})` : "") + ". Call board_list for its open cards when you need them and none came with the message.",
     boardHowTo(team),
   ].join("\n\n");
 }
@@ -660,6 +657,11 @@ export function startApprovals() {
 // Agent turns get board tools through a small MCP server in OpenTerm (board_mcp.rs); each call comes
 // here as a `board-tool` event naming the agent and chat, and its answer goes back with board_tool_reply.
 
+/** The open cards as an agent sees them, newest first. */
+function boardLines(agentId: string): string[] {
+  return cards.filter((c) => c.column !== "done").sort((p, q) => q.updated - p.updated).slice(0, BOARD_IN_PROMPT).map((c) => `- ${cardLine(c, agentId)}`);
+}
+
 function cardLine(c: Card, me: string): string {
   const who = c.agentId ? (c.agentId === me ? "you" : agents.find((x) => x.id === c.agentId)?.name ?? "?") : "anybody";
   const proj = c.project ? `, project ${c.project.split("/").filter(Boolean).pop()}` : "";
@@ -674,6 +676,12 @@ function boardTool(agentId: string, chatId: string, name: string, args: Record<s
     case "board_list": {
       const open = cards.filter((c) => c.column !== "done").sort((p, q) => q.updated - p.updated).slice(0, 100);
       return open.length ? open.map((c) => cardLine(c, agentId)).join("\n") : "The board has no open cards.";
+    }
+    case "memory_search": {
+      const a = agents.find((x) => x.id === agentId)!;
+      if (!a.memoryOn) throw new Error("Memory is off for this agent.");
+      const found = searchMemories(a.memories, str("query"));
+      return found.length ? found.map((t) => `- ${t}`).join("\n") : "No saved memory matches.";
     }
     case "board_add_card": {
       const title = str("title").replace(/\s+/g, " ").slice(0, CARD_TITLE);
@@ -738,9 +746,7 @@ function systemPrompt(a: Agent, team = false, remember = !team): string {
     ].join("\n"));
   }
   if (a.memoryOn) {
-    parts.push(a.memories.length
-      ? `Your saved memories (${a.memories.length}):\n${a.memories.map((m) => `- ${m.text}`).join("\n")}`
-      : "You have no saved memories yet.");
+    parts.push(memoryBlock(a.memories));
     // team turns don't write memory, so they aren't told how
     if (remember) parts.push([
       "To save a fact that will matter in later conversations (a preference, a decision, how this project works), write it on its own line as <remember>the fact</remember>.",
@@ -748,7 +754,7 @@ function systemPrompt(a: Agent, team = false, remember = !team): string {
       "Do not save secrets, passwords or tokens.",
     ].join(" "));
   }
-  parts.push(boardPrompt(a, team));
+  parts.push(boardPrompt(team));
   return parts.join("\n\n");
 }
 
@@ -918,8 +924,11 @@ function run(id: string, text: string, files: string[] = []) {
     saved.forEach((f) => push(id, { role: "memory", text: f }));
     if (dropped.length) push(id, { role: "memory", text: `− ${dropped.join("; ")}` });
   };
+  // the open cards ride along with the message when they changed since this conversation last got them
+  const board = agent ? boardUpdate(boardLines(agent.id), chat.boardSent, !chat.started) : { block: "", sent: "" };
+  if (agent) update(id, (c) => ({ ...c, boardSent: board.sent }));
   const handle = runAgent({
-    prompt: turnPrompt(text, files),
+    prompt: board.block ? `${board.block}\n\n${turnPrompt(text, files)}` : turnPrompt(text, files),
     files,
     system: agent ? systemPrompt(agent) : undefined,
     skills: agent ? attached(agent).length > 0 : false,

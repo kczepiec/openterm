@@ -198,7 +198,7 @@ impl<F: FnOnce(&str)> Drop for LogOnDrop<F> {
 
 /// The board tools an agent may call without asking; never `approve`, which only the CLI calls.
 pub fn allowed_tools() -> Vec<String> {
-    ["board_list", "board_add_card", "board_take_card", "board_move_card"].iter().map(|t| format!("mcp__{NAME}__{t}")).collect()
+    ["board_list", "board_add_card", "board_take_card", "board_move_card", "memory_search"].iter().map(|t| format!("mcp__{NAME}__{t}")).collect()
 }
 
 /// The prompt tool's answer as Claude reads it: one JSON text, the input passed back unchanged.
@@ -299,6 +299,8 @@ fn tools(team: bool) -> Value {
         t("board_take_card", "Starts working on a card in a new task of yours; the card moves to in progress.", json!({ "id": { "type": "string", "description": "Card id from board_list" } }), &["id"]),
         t("approve", "OpenTerm's permission prompt: asks the user whether a tool call may run. Claude calls it itself; agents never call it directly.",
           json!({ "tool_name": { "type": "string" }, "input": { "type": "object" }, "tool_use_id": { "type": "string" } }), &["tool_name", "input"]),
+        t("memory_search", "Searches your saved memories (the older ones not in your instructions) by words; returns the best matches.",
+          json!({ "query": { "type": "string", "description": "Words to look for" } }), &["query"]),
         t("board_move_card", "Moves a card to another column: review when the user should check it, done when nothing is left.",
           json!({ "id": { "type": "string" }, "column": { "type": "string", "enum": ["todo", "doing", "review", "done"] } }), &["id", "column"]),
     ]);
@@ -431,7 +433,7 @@ fn refused(run: &BoardRun, name: &str) -> Option<String> {
 }
 
 async fn ask_page(app: &AppHandle, run: &BoardRun, name: &str, args: Value) -> Result<String, String> {
-    if !matches!(name, "board_list" | "board_add_card" | "board_take_card" | "board_move_card") {
+    if !matches!(name, "board_list" | "board_add_card" | "board_take_card" | "board_move_card" | "memory_search") {
         return Err(format!("unknown tool: {name}"));
     }
     if let Some(why) = refused(run, name) {

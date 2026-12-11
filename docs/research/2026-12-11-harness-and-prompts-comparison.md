@@ -134,3 +134,34 @@ and `npm test`). Then 3 and 5, then 8–10.
   instructions, so those instructions win where they differ.
 
 Tests: `cargo test --lib` 132 passed, `npm test` 75 passed, `tsc` clean.
+
+## 7. Batch 2: tokens, cost and secure code
+
+Finding: Claude CLI's `--system-prompt-snapshot` is `on` by default. It records the system
+prompt on a conversation's first request and resends that record on every resume. Because of
+this, OpenTerm's appended prompt (memories, board cards) was frozen in resumed threads.
+
+- **A. Stable but current prompt:** turns that append OpenTerm's prompt pass
+  `--system-prompt-snapshot off` and `--exclude-dynamic-system-prompt-sections`. The prompt
+  is fresh on every turn, and the per-machine sections (git status, cwd) no longer break the
+  cache. The open board cards left the system prompt. A plain thread turn sends them in an
+  `<openterm_board>` block of the message, on the first turn and when they changed
+  (`boardUpdate`, `chat.boardSent`). Team and flow turns call `board_list`.
+- **B. Memory cap:** only the 30 newest memories go into the system prompt
+  (`memoryBlock`). Before, the cap was 256 × 500 characters, about 30k tokens per turn. The
+  rest are found with the new `memory_search` tool of `openterm_board`, which is read-only
+  and always allowed.
+- **C. Cheap Conditions:** agent Conditions on Claude run on `haiku` with
+  `--fallback-model sonnet`.
+- **G. Secure code:** `WORK_RULES` gained a "Secure code" block: no secrets in code, logs or
+  commits; untrusted input is validated, parameterized and never built into shell commands;
+  no weakened checks; small changes with tests; new dependencies only with a reason.
+- **H. Restricted judgements:** agent Conditions pass `--restricted --strict-mcp-config
+  --tools Read,Glob,Grep`. They get no shell and no settings, hooks or MCP servers from the
+  repo, and no other tool definitions. A live check of one Condition cost USD 0.13 with
+  every tool loaded and USD 0.03 with the three read tools.
+
+Every new flag is used only when `claude --help` lists it (`claude_turn_flags`, help cached
+per binary), so an older CLI keeps working.
+
+Tests: `cargo test --lib` 133 passed, `npm test` 82 passed, `tsc` clean.

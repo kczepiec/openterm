@@ -181,6 +181,60 @@ fn cli(kind: Kind) -> Result<PathBuf, String> {
     find_bin(kind).ok_or_else(|| format!("{} CLI not found", kind.label()))
 }
 
+/// `--help` of each CLI binary, read once: which flags this install knows.
+fn helps() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static H: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    H.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn cli_help(bin: &Path) -> String {
+    if let Some(h) = helps().lock().ok().and_then(|m| m.get(bin).cloned()) {
+        return h;
+    }
+    let run = tokio::process::Command::new(bin).arg("--help").stdin(Stdio::null()).kill_on_drop(true).output();
+    let help = match tokio::time::timeout(std::time::Duration::from_secs(10), run).await {
+        Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => return String::new(),
+    };
+    if let Ok(mut m) = helps().lock() {
+        m.insert(bin.to_path_buf(), help.clone());
+    }
+    help
+}
+
+/// Claude flags for cost and safety that only newer CLIs know; `help` is the CLI's `--help`, so an
+/// older CLI gets none of them instead of failing. `appended`: the turn appends OpenTerm's system
+/// prompt, which changes when memories change. The CLI otherwise freezes the system prompt for the
+/// whole conversation, and moving the per-machine sections (git status, cwd) out of it keeps the
+/// prompt cache valid across turns.
+fn claude_turn_flags(help: &str, appended: bool, schema: Option<&str>, restricted: bool, fallback: Option<&str>) -> Vec<String> {
+    let has = |f: &str| help.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == f);
+    let mut out: Vec<String> = vec![];
+    if appended && has("--system-prompt-snapshot") {
+        out.extend(["--system-prompt-snapshot".into(), "off".into()]);
+    }
+    if appended && has("--exclude-dynamic-system-prompt-sections") {
+        out.push("--exclude-dynamic-system-prompt-sections".into());
+    }
+    if let Some(s) = schema.filter(|_| has("--json-schema")) {
+        out.extend(["--json-schema".into(), s.into()]);
+    }
+    if restricted && has("--restricted") {
+        out.push("--restricted".into());
+        if has("--strict-mcp-config") {
+            out.push("--strict-mcp-config".into());
+        }
+        // only the read tools: every other tool's definition costs tokens on each request
+        if has("--tools") {
+            out.extend(["--tools".into(), "Read,Glob,Grep".into()]);
+        }
+    }
+    if let Some(m) = fallback.filter(|m| !m.trim().is_empty() && has("--fallback-model")) {
+        out.extend(["--fallback-model".into(), m.trim().into()]);
+    }
+    out
+}
+
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -673,6 +727,11 @@ pub(crate) struct AgentReq {
     /// JSON Schema the final answer must follow (Claude's `--json-schema`; Codex ignores it). The
     /// validated answer comes back as the result, serialized.
     pub schema: Option<String>,
+    /// A read-only judgement (an agent Condition): Claude runs `--restricted` with only the MCP
+    /// servers OpenTerm gives it, so no shell, and no settings, hooks or servers from the repo.
+    pub restricted: bool,
+    /// Claude model to fall back to when the main one is busy.
+    pub fallback_model: Option<String>,
 }
 
 /// Claude's permission flags for a turn. In `default` and `acceptEdits` a turn with the board server
@@ -740,7 +799,7 @@ pub async fn agent_run(
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), Run { cancel: tx, team: team_role.is_some() });
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role, no_cards: false, schema: None };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role, no_cards: false, schema: None, restricted: false, fallback_model: None };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -763,7 +822,7 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role, no_cards, schema } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role, no_cards, schema, restricted, fallback_model } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
     // the board tools, for this turn only; the token is dropped with `_board`
     let _board = board.and_then(|b| crate::board_mcp::register(app, board_run(b, team_role.as_deref(), no_cards)));
@@ -801,9 +860,8 @@ pub(crate) async fn run_turn(
             if let Some(sys) = &system {
                 cmd.args(["--append-system-prompt", sys.as_str()]);
             }
-            if let Some(schema) = &schema {
-                cmd.args(["--json-schema", schema.as_str()]);
-            }
+            let help = cli_help(&cli(acc.kind)?).await;
+            cmd.args(claude_turn_flags(&help, system.is_some(), schema.as_deref(), restricted, fallback_model.as_deref()));
             if skills {
                 cmd.arg("--add-dir").arg(crate::skills::root(app)?);
             }
@@ -932,6 +990,22 @@ mod tests {
     }
     fn allowed(a: &[String]) -> Vec<String> {
         a.iter().skip_while(|x| *x != "--allowedTools").skip(1).take_while(|x| !x.starts_with("--")).cloned().collect()
+    }
+
+    #[test]
+    fn turn_flags_follow_the_cli() {
+        let new = "  --json-schema <schema>  x\n  --restricted  r\n  --strict-mcp-config  s\n  --tools <tools...>  t\n  --system-prompt-snapshot <on|off>  p\n  --exclude-dynamic-system-prompt-sections\n  --fallback-model <model>  f";
+        let all = claude_turn_flags(new, true, Some("{}"), true, Some("sonnet"));
+        assert_eq!(
+            all,
+            ["--system-prompt-snapshot", "off", "--exclude-dynamic-system-prompt-sections", "--json-schema", "{}", "--restricted", "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--fallback-model", "sonnet"]
+        );
+        // a plain turn with no appended prompt changes nothing
+        assert!(claude_turn_flags(new, false, None, false, None).is_empty());
+        // an older CLI gets none of them, rather than failing on an unknown flag
+        assert!(claude_turn_flags("  --model <m>\n  --resume", true, Some("{}"), true, Some("sonnet")).is_empty());
+        // a flag is a whole word, not a prefix of another
+        assert!(claude_turn_flags("  --restricted-mode", false, None, true, None).is_empty());
     }
 
     #[test]

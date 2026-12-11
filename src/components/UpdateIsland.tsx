@@ -61,7 +61,6 @@ export default function UpdateIsland() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [pct, setPct] = useState(0);
   const [dismissed, setDismissed] = useState("");
-  const btn = useRef<HTMLButtonElement>(null);
   const foundVersion = useRef<string | null>(null);
 
   useEffect(() => {
@@ -106,15 +105,16 @@ export default function UpdateIsland() {
     };
   }, []);
 
-  const act = async () => {
-    if (!found || !btn.current) return;
+  /** `from` is the button that was pressed: the full one, or the icon-only one in the collapsed sidebar. */
+  const act = async (from: HTMLElement) => {
+    if (!found) return;
     if (phase === "available" || phase === "error") {
-      void beam(btn.current, "out");
+      void beam(from, "out");
       setPhase("downloading");
       setPct(0);
       try { await found.install(setPct); setPhase("ready"); } catch { setPhase("error"); }
     } else if (phase === "ready") {
-      await beam(btn.current, "in", 900);
+      await beam(from, "in", 900);
       await found.restart();
     }
   };
@@ -128,6 +128,10 @@ export default function UpdateIsland() {
     <div className="upd" data-open={open} data-phase={phase} aria-hidden={!open}>
       {found && (
         <>
+          <button className="upd-mini" disabled={phase === "downloading"} onClick={(e) => void act(e.currentTarget)}
+            title={phase === "downloading" ? `${title} ${pct}%` : `${title}: ${appPkg.version} → ${found.version}`} aria-label={title}>
+            <Icon key={phase} size={15} strokeWidth={2.2} />
+          </button>
           <div className="upd-head">
             <span className="upd-icon"><Icon key={phase} size={14} strokeWidth={2.2} /></span>
             <div className="upd-copy">
@@ -138,7 +142,7 @@ export default function UpdateIsland() {
               <button className="upd-close" title={t("common.later")} onClick={() => setDismissed(found.version)}><X size={12} /></button>
             )}
           </div>
-          <button ref={btn} className="upd-btn" disabled={phase === "downloading"} onClick={() => void act()}
+          <button className="upd-btn" disabled={phase === "downloading"} onClick={(e) => void act(e.currentTarget)}
             style={{ "--pct": `${pct}%` } as React.CSSProperties}>
             {phase === "downloading" ? (
               <span className="upd-btn-label">{pct}%</span>

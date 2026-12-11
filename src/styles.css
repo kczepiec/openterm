@@ -778,7 +778,7 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 .sidebar { --rail-ease: cubic-bezier(.32, .72, 0, 1); transition: width .28s var(--rail-ease); overflow-x: hidden; }
 .sidebar .nav li, .sidebar .side-list li, .sidebar .workspace, .sidebar .side-label { white-space: nowrap; overflow: hidden; }
 .sidebar .nav li span, .sidebar .side-list li > span:last-of-type, .sidebar .workspace > span, .sidebar .workspace > .dim,
-.sidebar .side-label > span, .sidebar .side-count, .sidebar > .side-label, .sidebar .upd {
+.sidebar .side-label > span, .sidebar .side-count, .sidebar > .side-label {
   transition: opacity .16s ease .08s; }
 .sidebar .side-label { transition: padding .28s var(--rail-ease); }
 .sidebar .side-label > span { min-width: 0; overflow: hidden; text-overflow: clip; }
@@ -789,7 +789,7 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 .sidebar.slim { width: 60px; }
 .sidebar.slim .nav li span, .sidebar.slim .nav li kbd, .sidebar.slim .side-list li > span:last-of-type,
 .sidebar.slim .workspace > span, .sidebar.slim .workspace > .dim, .sidebar.slim .side-label > span, .sidebar.slim .side-count,
-.sidebar.slim > .side-label, .sidebar.slim .upd { opacity: 0; transition-delay: 0s; transition-duration: .1s; pointer-events: none; }
+.sidebar.slim > .side-label { opacity: 0; transition-delay: 0s; transition-duration: .1s; pointer-events: none; }
 .sidebar.slim .side-empty { max-height: 0; opacity: 0; }
 .sidebar.slim .side-label { padding-right: 9px; }
 .sidebar.slim .side-remove { display: none !important; }

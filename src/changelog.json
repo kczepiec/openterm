@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.9",
+    "changes": [
+      { "type": "fixed", "en": "The update notice shows in the collapsed sidebar too, as a single button.", "pl": "Powiadomienie o aktualizacji widać też w zwiniętym pasku bocznym, jako jeden przycisk." },
+      { "type": "fixed", "en": "Icons in small buttons, such as the plus buttons in the sidebar, sit in the centre.", "pl": "Ikony w małych przyciskach, np. plusy w pasku bocznym, są wyśrodkowane." }
+    ]
+  },
+  {
     "version": "0.2.8",
     "changes": [
       { "type": "improved", "en": "After a release, open apps keep checking for the update for longer, so the notice shows up even when GitHub is slow to publish it.", "pl": "Po wydaniu otwarte aplikacje dłużej sprawdzają aktualizację, więc powiadomienie pojawia się nawet gdy GitHub publikuje ją z opóźnieniem." },

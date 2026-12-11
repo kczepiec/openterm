@@ -21,6 +21,8 @@ export type AgentEvent =
   | { type: "done"; result: string; is_error: boolean; cost_usd: number; duration_ms: number }
   | { type: "error"; message: string };
 
+const USAGE_EVENT = "openterm:provider-usage";
+
 export type PermissionMode = "default" | "acceptEdits" | "plan" | "bypassPermissions";
 
 /**
@@ -33,7 +35,10 @@ export function runAgent(
 ) {
   const runId = crypto.randomUUID();
   const channel = new Channel<AgentEvent>();
-  channel.onmessage = onEvent;
+  channel.onmessage = (e) => {
+    if (e.type === "usage") window.dispatchEvent(new Event(USAGE_EVENT));
+    onEvent(e);
+  };
   const done = invoke<void>("agent_run", {
     runId, providerId: opts.providerId, prompt: opts.prompt, model: opts.model ?? null,
     cwd: opts.cwd ?? null, permissionMode: opts.permissionMode ?? null, onEvent: channel,
@@ -51,7 +56,8 @@ export function useProviders() {
   useEffect(() => {
     load();
     window.addEventListener("focus", load);
-    return () => window.removeEventListener("focus", load);
+    window.addEventListener(USAGE_EVENT, load);
+    return () => { window.removeEventListener("focus", load); window.removeEventListener(USAGE_EVENT, load); };
   }, [load]);
   return { list, error, reload: load };
 }
@@ -177,5 +183,32 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
         {(msg || error) && <div className="set-row"><div className="mcp-error">{msg || error}</div></div>}
       </div>
     </section>
+  );
+}
+
+/** Sidebar: compact usage per signed-in account; click opens Settings → AI. */
+export function SidebarAccounts({ onOpen }: { onOpen: () => void }) {
+  const t = useT();
+  const { list } = useProviders();
+  if (!list?.length) return null;
+  return (
+    <div className="side-section">
+      <div className="side-label">{t("providers.sideTitle")}</div>
+      <ul className="side-list side-accounts">
+        {list.map((p) => (
+          <li key={p.id} onClick={onOpen} title={p.auth.email ?? p.name}>
+            <UsageRings usage={p.usage} size={26} />
+            <span className="sa-text">
+              <span className="sa-name">{p.name}</span>
+              <span className="sa-usage">
+                {!p.auth.logged_in ? t("providers.signedOut")
+                  : p.usage ? `${t("providers.fiveHour")} ${pct(p.usage.five_hour)} · ${t("providers.sevenDay")} ${pct(p.usage.seven_day)}`
+                  : t("providers.noUsageShort")}
+              </span>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }

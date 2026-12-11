@@ -1,6 +1,8 @@
 export default {
   en: {
     title: "Claude Code accounts",
+    sideTitle: "Claude accounts",
+    noUsageShort: "No usage yet",
     hint: "Each account is a separate Claude Code CLI sign-in that agents can use. OpenTerm never sees your credentials.",
     add: "Add account",
     noCli: "Claude Code CLI isn't installed. Install it from",
@@ -24,6 +26,8 @@ export default {
   },
   pl: {
     title: "Konta Claude Code",
+    sideTitle: "Konta Claude",
+    noUsageShort: "Brak danych o zużyciu",
     hint: "Każde konto to osobne logowanie w Claude Code CLI, z którego mogą korzystać agenci. OpenTerm nie widzi Twoich danych logowania.",
     add: "Dodaj konto",
     noCli: "Claude Code CLI nie jest zainstalowany. Zainstaluj go ze strony",

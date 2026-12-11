@@ -27,6 +27,7 @@ import AutomationsView from "./components/AutomationsView";
 import AiPanel from "./components/AiPanel";
 import VaultView from "./components/VaultView";
 import UpdateIsland from "./components/UpdateIsland";
+import { SidebarAccounts } from "./components/Providers";
 import Tour from "./components/Tour";
 import Onboarding from "./components/Onboarding";
 import WhatsNew, { entriesBetween } from "./components/WhatsNew";
@@ -98,7 +99,7 @@ export default function App() {
   const [activeId, setActiveId] = useState(() => tabs[0].id);
   const [view, setViewRaw] = useState<View>("terminal");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"look" | "mcp">("look");
+  const [settingsTab, setSettingsTab] = useState<"look" | "mcp" | "ai">("look");
   const [onboarding, setOnboarding] = useState(() => !load<boolean>("onboarded", false));
   const [tourOn, setTourOn] = useState(false);
   // Release notes after an update. Users who were onboarded before this existed have no
@@ -590,6 +591,7 @@ export default function App() {
               ))}
             </ul>
           </div>
+          <SidebarAccounts onOpen={() => { setSettingsTab("ai"); setSettingsOpen(true); }} />
           <UpdateIsland />
         </nav>
 

@@ -87,6 +87,17 @@ export function UsageRings({ usage, size = 44 }: { usage: Usage | null; size?: n
   );
 }
 
+function Meter({ label, w }: { label: string; w: UsageWindow | null | undefined }) {
+  const u = Math.min(1, Math.max(0, w?.utilization ?? 0));
+  return (
+    <div className={`prov-meter ${w ? level(u) : "none"}`}>
+      <span className="pm-label">{label}</span>
+      <span className="pm-track"><span className="pm-fill" style={{ width: `${u * 100}%` }} /></span>
+      <span className="pm-val">{pct(w)}</span>
+    </div>
+  );
+}
+
 const pct = (w: UsageWindow | null | undefined) => (w ? `${Math.round(w.utilization * 100)}%` : "—");
 
 function resetIn(ts: number, t: ReturnType<typeof useT>) {
@@ -150,33 +161,31 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
           </div>
         )}
         {list?.map((p) => (
-          <div className="set-row prov-row" key={p.id}>
-            <UsageRings usage={p.usage} />
+          <div className={`set-row prov-row${p.auth.logged_in ? "" : " off"}`} key={p.id}>
+            <UsageRings usage={p.usage} size={46} />
             <div className="prov-main">
-              <input className="prov-name" value={names[p.id] ?? p.name} spellCheck={false}
-                onChange={(e) => setNames({ ...names, [p.id]: e.target.value })}
-                onBlur={() => rename(p)} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
-              <div className="prov-meta">
-                {p.auth.logged_in
-                  ? <><span className="prov-dot on" />{p.auth.email ?? t("providers.signedIn")}{p.auth.subscription && <span className="prov-plan">{PLAN[p.auth.subscription] ?? p.auth.subscription}</span>}</>
-                  : <><span className="prov-dot" />{t("providers.signedOut")}</>}
+              <div className="prov-title">
+                <input className="prov-name" value={names[p.id] ?? p.name} spellCheck={false} size={Math.max(4, (names[p.id] ?? p.name).length)}
+                  onChange={(e) => setNames({ ...names, [p.id]: e.target.value })}
+                  onBlur={() => rename(p)} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
+                {p.auth.subscription && <span className="prov-plan">{PLAN[p.auth.subscription] ?? p.auth.subscription}</span>}
               </div>
-              <div className="prov-usage">
-                {p.usage
-                  ? <>
-                      <span>{t("providers.fiveHour")} <b>{pct(p.usage.five_hour)}</b></span>
-                      <span>{t("providers.sevenDay")} <b>{pct(p.usage.seven_day)}</b></span>
-                      {p.usage.five_hour && <span className="prov-reset">{t("providers.resets", { when: resetIn(p.usage.five_hour.resets_at, t) })}</span>}
-                    </>
-                  : <span className="prov-reset">{t("providers.noUsage")}</span>}
-              </div>
+              <div className="prov-meta">{p.auth.logged_in ? (p.auth.email ?? t("providers.signedIn")) : t("providers.signedOut")}</div>
             </div>
-            <div className="prov-actions">
-              {!p.auth.logged_in && <button className="btn sm" disabled={!cli} onClick={() => login(p)}><LogIn size={13} /> {t("providers.signIn")}</button>}
-              <button className={`icon-btn sm ghost${confirmDel === p.id ? " danger" : ""}`}
-                title={confirmDel === p.id ? t("providers.confirmRemove") : t("providers.remove")}
-                onBlur={() => setConfirmDel("")} onClick={() => del(p.id)}><Trash2 size={13} /></button>
-            </div>
+            {p.auth.logged_in
+              ? <div className="prov-meters">
+                  {p.usage
+                    ? <>
+                        <Meter label={t("providers.fiveHour")} w={p.usage.five_hour} />
+                        <Meter label={t("providers.sevenDay")} w={p.usage.seven_day} />
+                        {p.usage.five_hour && <div className="prov-reset">{t("providers.resets", { when: resetIn(p.usage.five_hour.resets_at, t) })}</div>}
+                      </>
+                    : <div className="prov-reset">{t("providers.noUsage")}</div>}
+                </div>
+              : <button className="btn sm" disabled={!cli} onClick={() => login(p)}><LogIn size={13} /> {t("providers.signIn")}</button>}
+            <button className={`icon-btn sm ghost prov-del${confirmDel === p.id ? " danger" : ""}`}
+              title={confirmDel === p.id ? t("providers.confirmRemove") : t("providers.remove")}
+              onBlur={() => setConfirmDel("")} onClick={() => del(p.id)}><Trash2 size={13} /></button>
           </div>
         ))}
         {list?.length === 0 && cli && <div className="set-row"><div className="setting-hint">{t("providers.empty")}</div></div>}
@@ -196,13 +205,13 @@ export function SidebarAccounts({ onOpen }: { onOpen: () => void }) {
       <div className="side-label">{t("providers.sideTitle")}</div>
       <ul className="side-list side-accounts">
         {list.map((p) => (
-          <li key={p.id} onClick={onOpen} title={p.auth.email ?? p.name}>
-            <UsageRings usage={p.usage} size={26} />
+          <li key={p.id} className={p.auth.logged_in ? "" : "off"} onClick={onOpen} title={p.auth.email ?? p.name}>
+            <UsageRings usage={p.usage} size={28} />
             <span className="sa-text">
               <span className="sa-name">{p.name}</span>
               <span className="sa-usage">
                 {!p.auth.logged_in ? t("providers.signedOut")
-                  : p.usage ? `${t("providers.fiveHour")} ${pct(p.usage.five_hour)} · ${t("providers.sevenDay")} ${pct(p.usage.seven_day)}`
+                  : p.usage ? <><i>{t("providers.fiveHour")}</i> {pct(p.usage.five_hour)}<i className="sa-sep">{t("providers.sevenDay")}</i> {pct(p.usage.seven_day)}</>
                   : t("providers.noUsageShort")}
               </span>
             </span>

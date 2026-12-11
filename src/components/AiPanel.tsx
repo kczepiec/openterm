@@ -81,24 +81,32 @@ export function TextBlock({ text }: { text: string }) {
   const out: ReactNode[] = [];
   text.split(/\n{2,}/).forEach((para, i) => {
     const lines = para.split("\n").filter((l) => l.trim());
-    if (!lines.length) return;
-    const bullet = lines.every((l) => /^\s*[-*]\s+/.test(l));
-    const numbered = lines.every((l) => /^\s*\d+[.)]\s+/.test(l));
-    if (bullet || numbered) {
-      const items = lines.map((l, j) => <li key={j}>{inline(l.replace(/^\s*([-*]|\d+[.)])\s+/, ""))}</li>);
-      out.push(numbered ? <ol key={i}>{items}</ol> : <ul key={i}>{items}</ul>);
-    } else {
-      out.push(
-        <p key={i}>
-          {lines.map((l, j) => (
-            <Fragment key={j}>
-              {j > 0 && <br />}
-              {inline(l)}
-            </Fragment>
-          ))}
-        </p>,
-      );
+    // a paragraph may mix plain lines and a list ("Two options:\n- a\n- b"): split it into runs
+    const kind = (l: string) => (/^\s*[-*]\s+/.test(l) ? "ul" : /^\s*\d+[.)]\s+/.test(l) ? "ol" : "p");
+    const runs: { kind: string; lines: string[] }[] = [];
+    for (const l of lines) {
+      const k = kind(l);
+      if (runs.length && runs[runs.length - 1].kind === k) runs[runs.length - 1].lines.push(l);
+      else runs.push({ kind: k, lines: [l] });
     }
+    runs.forEach((r, ri) => {
+      const key = `${i}-${ri}`;
+      if (r.kind !== "p") {
+        const items = r.lines.map((l, j) => <li key={j}>{inline(l.replace(/^\s*([-*]|\d+[.)])\s+/, ""))}</li>);
+        out.push(r.kind === "ol" ? <ol key={key}>{items}</ol> : <ul key={key}>{items}</ul>);
+      } else {
+        out.push(
+          <p key={key}>
+            {r.lines.map((l, j) => (
+              <Fragment key={j}>
+                {j > 0 && <br />}
+                {inline(l)}
+              </Fragment>
+            ))}
+          </p>,
+        );
+      }
+    });
   });
   return <>{out}</>;
 }

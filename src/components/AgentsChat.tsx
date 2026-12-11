@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, MessageSquarePlus, Square, SquareTerminal, Trash2, Wrench } from "lucide-react";
+import { ArrowUp, ChevronDown, Folder, MessageSquarePlus, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, User, Wrench } from "lucide-react";
 import { useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders, type PermissionMode } from "./Providers";
@@ -18,16 +18,45 @@ function Message({ text }: { text: string }) {
     : <TextBlock key={i} text={s.text} />)}</>;
 }
 
-/** Groups consecutive tool calls into one line. */
-function groups(items: ChatItem[]) {
-  const out: (ChatItem | { role: "tools"; names: string[] })[] = [];
+type Shown = ChatItem | { role: "tools"; names: string[] };
+
+/** Splits the chat into turns: a user message, then everything the agent did in reply. Consecutive
+ *  tool calls become one line. */
+function turns(items: ChatItem[]) {
+  const out: { user?: string; reply: Shown[] }[] = [];
   for (const it of items) {
-    const prev = out[out.length - 1];
+    if (it.role === "user") { out.push({ user: it.text, reply: [] }); continue; }
+    if (!out.length) out.push({ reply: [] });
+    const reply = out[out.length - 1].reply;
+    const prev = reply[reply.length - 1];
     if (it.role === "tool" && prev?.role === "tools") prev.names.push(it.name);
-    else out.push(it.role === "tool" ? { role: "tools", names: [it.name] } : it);
+    else reply.push(it.role === "tool" ? { role: "tools", names: [it.name] } : it);
   }
   return out;
 }
+
+function ago(ms: number, t: ReturnType<typeof useT>) {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return t("agents.ago_now");
+  if (s < 3600) return t("agents.agoMinutes", { count: Math.floor(s / 60) });
+  if (s < 86400) return t("agents.agoHours", { count: Math.floor(s / 3600) });
+  return t("agents.agoDays", { count: Math.floor(s / 86400) });
+}
+
+/** A select drawn as a compact pill with a leading icon. */
+function Pill({ icon: Icon, label, value, onChange, disabled, children }: {
+  icon: typeof Folder; label: string; value: string; onChange: (v: string) => void; disabled?: boolean; children: React.ReactNode;
+}) {
+  return (
+    <label className={`ac-pill${disabled ? " disabled" : ""}`} title={label}>
+      <Icon size={13} />
+      <select value={value} onChange={(e) => onChange(e.target.value)} disabled={disabled} aria-label={label}>{children}</select>
+      <ChevronDown size={12} className="ac-pill-chev" />
+    </label>
+  );
+}
+
+const SUGGESTIONS = ["agents.sugExplain", "agents.sugTests", "agents.sugReview"];
 
 export default function AgentsChat({ projects, onOpenTerminal }: { projects: string[]; onOpenTerminal: (cwd: string) => void }) {
   const t = useT();
@@ -46,6 +75,8 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
   const project = projects.includes(cwd) ? cwd : projects[0] ?? "";
   const signed = (accounts ?? []).filter((a) => a.auth.logged_in);
   const kindsUsed = KINDS.filter((k) => (accounts ?? []).some((a) => a.kind === k.id));
+  const chatKind = (accounts ?? []).find((a) => a.id === chat?.account)?.kind ?? (chat?.pick === "kind:codex" ? "codex" : "claude");
+  const Mark = KINDS.find((k) => k.id === chatKind)!.icon;
 
   // follow the conversation as it grows
   const count = chat?.items.length ?? 0;
@@ -75,7 +106,7 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
             <li key={c.id} className={c.id === selected ? "on" : ""}>
               <button className="ac-item" onClick={() => setSelected(c.id)}>
                 <span className="ac-item-title">{isRunning(c.id) && <i className="ac-live" />}{c.title || t("agents.untitled")}</span>
-                <span className="ac-item-sub">{basename(c.cwd)}{c.accountName && ` · ${c.accountName}`}</span>
+                <span className="ac-item-sub"><span>{basename(c.cwd)}</span><span>{ago(c.updated, t)}</span></span>
               </button>
               <button className="icon-btn sm ghost ac-del" title={t("agents.remove")} aria-label={t("agents.remove")}
                 onClick={() => { removeChat(c.id); if (c.id === selected) setSelected(null); }}><Trash2 size={13} /></button>
@@ -91,19 +122,35 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
               <span className="ac-head-title">{chat.title || t("agents.untitled")}</span>
               <span className="ac-head-sub">{basename(chat.cwd)}{chat.accountName && ` · ${chat.accountName}`} · {t(MODES.find((m) => m.id === chat.mode)?.label ?? "agents.edit")}</span>
             </div>
-            <button className="btn sm" onClick={() => onOpenTerminal(chat.cwd)}><SquareTerminal size={13} /> {t("agents.openTerminal")}</button>
+            <button className="icon-btn ghost" title={t("agents.openTerminal")} aria-label={t("agents.openTerminal")} onClick={() => onOpenTerminal(chat.cwd)}><SquareTerminal size={16} /></button>
           </header>
         )}
 
         <div className="ac-scroll" ref={scroller}>
           {!chat || chat.items.length === 0
-            ? <div className="ac-empty"><h3>{t("agents.chatEmptyTitle")}</h3><p>{t("agents.chatEmpty")}</p></div>
-            : groups(chat.items).map((it, i) =>
-                it.role === "user" ? <div key={i} className="ac-msg user"><Message text={it.text} /></div>
-                : it.role === "agent" ? <div key={i} className="ac-msg agent"><Message text={it.text} /></div>
-                : it.role === "tools" ? <div key={i} className="ac-tools"><Wrench size={12} /> {it.names.join(" · ")}</div>
-                : <div key={i} className="ac-msg error">{(it as { text: string }).text}</div>)}
-          {busy && <div className="ac-thinking"><span /><span /><span /></div>}
+            ? <div className="ac-empty">
+                <span className="ac-empty-icon"><Sparkles size={20} /></span>
+                <h3>{t("agents.chatEmptyTitle")}</h3>
+                <p>{t("agents.chatEmpty")}</p>
+                {!chat && <div className="ac-sugs">{SUGGESTIONS.map((k) => (
+                  <button key={k} className="ac-sug" onClick={() => { setText(t(k)); area.current?.focus(); }}>{t(k)}</button>
+                ))}</div>}
+              </div>
+            : turns(chat.items).map((turn, i, all) => (
+                <div key={i} className="ac-turn">
+                  {turn.user !== undefined && <div className="ac-msg user"><Message text={turn.user} /></div>}
+                  {(turn.reply.length > 0 || (busy && i === all.length - 1)) && (
+                    <div className="ac-reply">
+                      <div className="ac-who"><span className={`ac-avatar pk-mark ${chatKind}`}><Mark size={13} /></span>{chat.accountName ?? KINDS.find((k) => k.id === chatKind)!.label}</div>
+                      {turn.reply.map((it, j) =>
+                        it.role === "agent" ? <div key={j} className="ac-msg agent"><Message text={it.text} /></div>
+                        : it.role === "tools" ? <div key={j} className="ac-tools"><Wrench size={11} /> {it.names.join(" · ")}</div>
+                        : <div key={j} className="ac-msg error">{(it as { text: string }).text}</div>)}
+                      {busy && i === all.length - 1 && <div className="ac-thinking"><span /><span /><span /></div>}
+                    </div>
+                  )}
+                </div>
+              ))}
         </div>
 
         <div className="ac-compose">
@@ -113,18 +160,19 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); } }} />
           <div className="ac-compose-bar">
             {!chat && <>
-              <select className="select sm" value={project} onChange={(e) => setCwd(e.target.value)} disabled={!projects.length} aria-label={t("agents.project")}>
+              <Pill icon={Folder} label={t("agents.project")} value={project} onChange={setCwd} disabled={!projects.length}>
                 {projects.length ? projects.map((p) => <option key={p} value={p}>{basename(p)}</option>) : <option>{t("agents.noProjects")}</option>}
-              </select>
-              <select className="select sm" value={pick} onChange={(e) => setPick(e.target.value)} aria-label={t("agents.account")}>
+              </Pill>
+              <Pill icon={User} label={t("agents.account")} value={pick} onChange={setPick}>
                 <option value="">{t("agents.anyDefault")}</option>
                 {kindsUsed.map((k) => <option key={k.id} value={`kind:${k.id}`}>{t("agents.anyKind", { name: k.label })}</option>)}
                 {signed.map((a) => <option key={a.id} value={`id:${a.id}`}>{a.name}</option>)}
-              </select>
-              <select className="select sm" value={mode} onChange={(e) => setMode(e.target.value as PermissionMode)} aria-label={t("agents.access")}>
+              </Pill>
+              <Pill icon={ShieldCheck} label={t("agents.access")} value={mode} onChange={(v) => setMode(v as PermissionMode)}>
                 {MODES.map((m) => <option key={m.id} value={m.id}>{t(m.label)}</option>)}
-              </select>
+              </Pill>
             </>}
+            {chat && <span className="ac-hint">{t("agents.enterHint")}</span>}
             <span className="spacer" />
             {busy
               ? <button className="ac-send stop" title={t("agents.stop")} aria-label={t("agents.stop")} onClick={() => chat && stopChat(chat.id)}><Square size={12} /></button>

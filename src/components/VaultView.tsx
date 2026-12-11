@@ -53,23 +53,27 @@ export default function VaultView() {
 
   return (
     <div className="view vault">
-      <header className="vault-hero">
-        <div className="vault-hero-icon"><ShieldCheck size={26} /></div>
-        <div className="vault-hero-text">
+      <header className="view-head vault-head">
+        <div>
           <h1>Vault</h1>
           <p>{t("vault.subtitle")}</p>
-          <div className="vault-hero-meta">
+          <div className="vault-meta">
             <span className={`vault-state ${locked ? "bad" : "ok"}`}><Lock size={11} /> {locked ? t("vault.locked") : t("vault.unlocked")}</span>
             {!locked && items && <span>{t("vault.count", { count: items.length })}</span>}
             <span>{t("vault.keychain")}</span>
           </div>
         </div>
-        <div className="vault-how">
+        {!locked && <button className="btn primary sm" onClick={() => { setForm({ ...EMPTY }); setError(""); }}><Plus size={13} /> {t("vault.add")}</button>}
+      </header>
+
+      <section className="vault-how">
+        <span className="vault-how-icon"><ShieldCheck size={16} /></span>
+        <div className="vault-how-text">
           <div className="vault-how-label">{t("vault.how_label")}</div>
-          <code><span className="c-dim">$</span> curl -H "Authorization: Bearer <b>$GITHUB_TOKEN</b>" …</code>
           <small>{t("vault.how_a")}<b>[vault:GITHUB_TOKEN]</b>{t("vault.how_b")}</small>
         </div>
-      </header>
+        <code><span className="c-dim">$</span> curl -H "Authorization: Bearer <b>$GITHUB_TOKEN</b>" …</code>
+      </section>
 
       {locked ? (
         <div className="vault-locked">
@@ -80,12 +84,6 @@ export default function VaultView() {
         </div>
       ) : (
         <>
-          <div className="vault-toolbar">
-            <h2>{t("vault.secrets")}</h2>
-            <span className="grow" />
-            <button className="btn primary sm" onClick={() => { setForm({ ...EMPTY }); setError(""); }}><Plus size={13} /> {t("vault.add")}</button>
-          </div>
-
           {items && items.length === 0 && (
             <div className="vault-empty">
               <div className="vault-locked-icon"><KeyRound size={20} /></div>
@@ -131,38 +129,45 @@ export default function VaultView() {
               <strong>{form.id ? t("vault.edit_title") : t("vault.new_title")}</strong>
               <button className="icon-btn sm ghost" onClick={() => setForm(null)} title={t("common.cancel")}><X size={14} /></button>
             </div>
-            <div className="vault-kinds">
-              {KINDS.map((k) => (
-                <button key={k.id} className={form.kind === k.id ? "on" : ""} onClick={() => setForm({ ...form, kind: k.id })}><k.icon size={15} /><span>{t(k.label)}</span></button>
-              ))}
-            </div>
-            <label className="vault-field">
-              <span>{t("vault.var_name")}</span>
-              <div className="vault-name-input"><i>$</i><input className="field mono" autoFocus placeholder="GITHUB_TOKEN" value={form.name} onChange={(e) => setForm({ ...form, name: envName(e.target.value) })} /></div>
-            </label>
-            {form.kind === "login" && (
-              <label className="vault-field">
-                <span>{t("vault.username")}</span>
-                <input className="field" autoComplete="off" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} />
-              </label>
-            )}
-            <label className="vault-field">
-              <span>{form.kind === "login" ? t("vault.password") : form.kind === "note" ? t("vault.content") : t("vault.value")}</span>
-              <input className="field mono" type="password" autoComplete="off" value={form.secret}
-                placeholder={form.id ? t("vault.keep_empty") : ""} onChange={(e) => setForm({ ...form, secret: e.target.value })}
-                onKeyDown={(e) => e.key === "Enter" && void save()} />
-            </label>
-            <label className="vault-field">
-              <span>{t("vault.note_label")}<i>{t("vault.note_vis")}</i></span>
-              <input className="field" placeholder={t("vault.note_ph")} value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
-            </label>
-            {form.name && (
-              <div className="vault-usage">
-                <span>{t("vault.in_commands")}</span>
-                <code>${form.name}</code>
-                {form.kind === "login" && <><code>${form.name}_USER</code><code>${form.name}_PASSWORD</code></>}
+            <div className="set-card">
+              <div className="set-row col">
+                <div className="set-text"><div>{t("vault.kind")}</div></div>
+                <div className="nav-pick vault-kinds">
+                  {KINDS.map((k) => (
+                    <button key={k.id} className={form.kind === k.id ? "on" : ""} onClick={() => setForm({ ...form, kind: k.id })}><k.icon size={14} /><span>{t(k.label)}</span></button>
+                  ))}
+                </div>
               </div>
-            )}
+            </div>
+            <div className="set-card">
+              <label className="set-row col vault-field">
+                <span>{t("vault.var_name")}</span>
+                <div className="vault-name-input"><i>$</i><input className="field mono" autoFocus placeholder="GITHUB_TOKEN" value={form.name} onChange={(e) => setForm({ ...form, name: envName(e.target.value) })} /></div>
+                {form.name && (
+                  <div className="vault-usage">
+                    <span>{t("vault.in_commands")}</span>
+                    <code>${form.name}</code>
+                    {form.kind === "login" && <><code>${form.name}_USER</code><code>${form.name}_PASSWORD</code></>}
+                  </div>
+                )}
+              </label>
+              {form.kind === "login" && (
+                <label className="set-row col vault-field">
+                  <span>{t("vault.username")}</span>
+                  <input className="field" autoComplete="off" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} />
+                </label>
+              )}
+              <label className="set-row col vault-field">
+                <span>{form.kind === "login" ? t("vault.password") : form.kind === "note" ? t("vault.content") : t("vault.value")}</span>
+                <input className="field mono" type="password" autoComplete="off" value={form.secret}
+                  placeholder={form.id ? t("vault.keep_empty") : ""} onChange={(e) => setForm({ ...form, secret: e.target.value })}
+                  onKeyDown={(e) => e.key === "Enter" && void save()} />
+              </label>
+              <label className="set-row col vault-field">
+                <span>{t("vault.note_label")}<i>{t("vault.note_vis")}</i></span>
+                <input className="field" placeholder={t("vault.note_ph")} value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
+              </label>
+            </div>
             {error && <div className="mcp-error">{error}</div>}
             <div className="vault-form-foot">
               <span className="vault-foot"><Lock size={11} /> {t("vault.foot")}</span>

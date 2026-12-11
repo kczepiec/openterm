@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.18",
+    "changes": [
+      { "type": "improved", "en": "Vault now looks like the rest of the app: a regular view header with the Add button, a quieter \"How it works\" card, plain icons, and the add and edit form laid out in cards like Settings.", "pl": "Vault wygląda teraz jak reszta aplikacji: zwykły nagłówek widoku z przyciskiem Dodaj, spokojniejsza karta „Jak to działa”, jednobarwne ikony, a formularz dodawania i edycji ułożony w kartach jak w Ustawieniach." },
+      { "type": "improved", "en": "Dialogs share one surface: What's new, onboarding, the tour, snippet and Proxmox dialogs use the same tones, corners and shadow as Settings, in light and dark themes and with a see-through window.", "pl": "Okna dialogowe mają jedną wspólną powierzchnię: Co nowego, wprowadzenie, przewodnik oraz okna snippetów i Proxmoksa używają tych samych tonów, zaokrągleń i cienia co Ustawienia, w jasnym i ciemnym motywie oraz przy przezroczystym oknie." }
+    ]
+  },
+  {
     "version": "0.2.17",
     "changes": [
       { "type": "added", "en": "Agents ask before risky commands. Read-only commands run on their own; anything else waits for your OK in the thread, with a risk label, and you can allow it once, always, or deny it with a reason. Every decision is logged in the agent's Permissions tab. Claude agents only; Codex keeps its sandbox.", "pl": "Agenci pytają przed ryzykownymi poleceniami. Polecenia tylko do odczytu działają same, a reszta czeka w wątku na Twoją zgodę, z oceną ryzyka. Możesz zezwolić raz, zawsze albo odmówić z podaniem powodu. Każda decyzja trafia do zakładki Uprawnienia agenta. Tylko agenci Claude; Codex zostaje przy swoim sandboksie." },

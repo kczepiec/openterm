@@ -1,7 +1,6 @@
 .ob { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; background: color-mix(in srgb, var(--bg-sidebar, #000), #000 30%);
   animation: fade-in .4s ease backwards; }
-.ob-card { width: min(720px, calc(100vw - 48px)); height: min(620px, calc(100vh - 48px)); display: flex; flex-direction: column; border-radius: 20px;
-  background: var(--bg-card); box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 2px 6px rgba(0,0,0,.3), 0 40px 90px -30px rgba(0,0,0,.85);
+.ob-card { width: min(720px, calc(100vw - 48px)); height: min(620px, calc(100vh - 48px)); display: flex; flex-direction: column; border-radius: 16px;
   animation: dialog-in .55s var(--spring) backwards; }
 .ob-steps { display: flex; gap: 22px; padding: 22px 32px 0; font-size: 12px; color: var(--text-faint); }
 .ob-steps span { position: relative; padding-bottom: 10px; transition: color .25s ease; }
@@ -17,25 +16,25 @@
 .ob-hello h1 { margin: 10px 0 0; font-size: 28px; font-weight: 650; letter-spacing: -.025em; }
 .ob-hello p { margin: 0; max-width: 420px; font-size: 14px; line-height: 1.6; color: var(--text-dim); }
 .ob-logo { width: 84px; height: 84px; border-radius: 24px; display: grid; place-items: center; color: var(--text);
-  background: color-mix(in srgb, var(--bg-card), #fff 6%); box-shadow: inset 0 1px 0 rgba(255,255,255,.08), 0 18px 40px -12px rgba(0,0,0,.7); }
+  background: var(--s-raised); box-shadow: var(--sh-2); }
 
 .ob-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
 .ob-tile { display: flex; align-items: center; gap: 11px; padding: 10px 12px; border-radius: 12px; text-align: left; color: var(--text-dim);
-  background: color-mix(in srgb, var(--bg-card), #000 16%); box-shadow: inset 0 1px 2px rgba(0,0,0,.3);
+  background: var(--s-sunken);
   transition: background-color .2s ease, box-shadow .25s ease, transform .3s var(--spring), color .2s ease; }
 .ob-tile:hover:not(:disabled) { transform: translateY(-1px); }
 .ob-tile:active:not(:disabled) { transform: scale(.98); }
-.ob-tile.on { color: var(--text); background: color-mix(in srgb, var(--bg-card), #fff 5%); box-shadow: inset 0 1px 0 rgba(255,255,255,.05), var(--sh-1); }
+.ob-tile.on { color: var(--text); background: color-mix(in srgb, var(--s-raised), var(--text) 3%); box-shadow: var(--sh-1); }
 .ob-tile.locked { cursor: default; opacity: .75; }
-.ob-tile-icon { width: 32px; height: 32px; flex: none; border-radius: 9px; display: grid; place-items: center; background: color-mix(in srgb, var(--bg-card), #fff 7%); }
+.ob-tile-icon { width: 32px; height: 32px; flex: none; border-radius: 9px; display: grid; place-items: center; background: color-mix(in srgb, var(--text) 6%, transparent); }
 .ob-tile-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .ob-tile-text b { font-size: 13px; font-weight: 600; }
 .ob-tile-text small { font-size: 11px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ob-check { width: 18px; height: 18px; flex: none; border-radius: 6px; display: grid; place-items: center; background: color-mix(in srgb, var(--bg-card), #000 25%); box-shadow: inset 0 1px 2px rgba(0,0,0,.4); }
+.ob-check { width: 18px; height: 18px; flex: none; border-radius: 6px; display: grid; place-items: center; background: color-mix(in srgb, var(--text) 10%, transparent); }
 .ob-tile.on .ob-check { background: var(--text); color: var(--bg-card); box-shadow: none; }
 
 .ob-perms { display: flex; flex-direction: column; gap: 8px; }
-.ob-perm { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border-radius: 14px; background: color-mix(in srgb, var(--bg-card), #fff 3%); box-shadow: var(--sh-1); }
+.ob-perm { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border-radius: 12px; background: var(--s-sunken); }
 .ob-perm > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .ob-perm b { font-size: 13.5px; font-weight: 600; }
 .ob-perm small { font-size: 12px; line-height: 1.5; color: var(--text-dim); }

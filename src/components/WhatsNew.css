@@ -1,7 +1,6 @@
 .wn-overlay { align-items: center; padding-top: 0; z-index: 400; }
 .wn-sheet { width: min(440px, calc(100vw - 48px)); max-height: calc(100vh - 80px); overflow-y: auto; display: flex; flex-direction: column;
-  padding: 32px 28px 24px; border-radius: 22px; background: var(--bg-card); box-shadow: var(--sh-pop);
-  animation: dialog-in .5s var(--spring) backwards; }
+  padding: 28px 24px 20px; }
 
 .wn-head { display: flex; flex-direction: column; align-items: center; text-align: center; }
 .wn-logo { width: 64px; height: 64px; border-radius: 18px; display: grid; place-items: center; color: var(--text);
@@ -11,7 +10,7 @@
 .wn-head h2 { margin: 10px 0 0; font-size: 22px; font-weight: 650; letter-spacing: -.022em; }
 
 .wn-groups { margin-top: 22px; display: flex; flex-direction: column; gap: 8px; }
-.wn-group { padding: 12px 14px 13px; border-radius: 14px; background: var(--s-raised); box-shadow: var(--sh-1); animation: rise .45s var(--spring) backwards; }
+.wn-group { padding: 14px 18px; border-radius: 14px; background: var(--bg-card); box-shadow: var(--sh-1); animation: rise .45s var(--spring) backwards; }
 .wn-group h3 { display: flex; align-items: center; gap: 7px; margin: 0 0 8px; font-size: 11.5px; font-weight: 600; color: var(--text-dim); }
 .wn-group h3 svg { width: 20px; height: 20px; padding: 4px; border-radius: 6px; background: var(--s-sunken); color: var(--text); }
 .wn-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }

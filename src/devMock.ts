@@ -21,6 +21,20 @@ export function installDevMock() {
       }
       case "app_set_lang": return null;
 case "provider_runtimes": return [{ kind: "claude", path: "/Users/demo/.local/bin/claude", version: "2.1.335 (Claude Code)" }, { kind: "codex", path: null, version: null }];
+case "agent_tasks_list": {
+  const now = Date.now() / 1000;
+  const base = { kind: null, provider_id: null, model: null, permission_mode: "acceptEdits", cost_usd: 0, duration_ms: 0, error: "", result: "" };
+  return [
+    { ...base, id: "t1", prompt: "Add tests for the config parser and fix what fails", cwd: "/Users/demo/Projects/openterm", status: "running", created: now - 300, started: now - 240, finished: null, account: "Claude Max",
+      log: [{ kind: "text", text: "Reading src-tauri/src/config.rs to see how the parser works." }, { kind: "tool", text: "Read" }, { kind: "tool", text: "Edit" }, { kind: "text", text: "Writing tests for empty and malformed files." }] },
+    { ...base, id: "t2", prompt: "Update the README install section for Homebrew", cwd: "/Users/demo/Projects/nuvio", status: "queued", created: now - 60, started: null, finished: null, account: null, log: [] },
+    { ...base, id: "t3", prompt: "Find unused CSS classes in src/components", cwd: "/Users/demo/Projects/openterm", status: "done", created: now - 7200, started: now - 7100, finished: now - 6800, account: "Work",
+      result: "Found 6 unused classes in 3 files. Removed them; the build still passes.", log: [{ kind: "tool", text: "Grep" }, { kind: "text", text: "Checking each class against the TSX files." }], cost_usd: 0.04, duration_ms: 300000 },
+    { ...base, id: "t4", prompt: "Bump dependencies and run the test suite", cwd: "/Users/demo/Projects/nuvio", status: "failed", created: now - 90000, started: now - 89900, finished: now - 89000, account: "Work",
+      error: "npm test exited with code 1: 2 snapshot tests failed", log: [] },
+  ];
+}
+case "agent_task_add": case "agent_task_cancel": case "agent_task_retry": case "agent_tasks_remove": return null;
 case "providers_settings": return { default_kind: "claude", pooled: ["claude"] };
 case "providers_set_settings": return null;
 case "providers_list": return [

@@ -1,3 +1,4 @@
+mod agent_tasks;
 mod ai;
 mod automations;
 mod brew;
@@ -40,6 +41,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             i18n::app_set_lang,
+            agent_tasks::agent_tasks_list,
+            agent_tasks::agent_task_add,
+            agent_tasks::agent_task_cancel,
+            agent_tasks::agent_task_retry,
+            agent_tasks::agent_tasks_remove,
             providers::provider_runtimes,
             providers::providers_settings,
             providers::providers_set_settings,

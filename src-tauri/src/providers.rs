@@ -523,6 +523,40 @@ async fn choose(app: &AppHandle, provider_id: Option<String>, kind: Option<Kind>
         .ok_or_else(|| format!("No signed-in {} account", kind.label()))
 }
 
+/// For the background task queue: a signed-in account that runs nothing right now and isn't in
+/// `reserved`. `Ok(None)` means every matching account is busy; `Err` means none is signed in.
+pub(crate) async fn free_account(
+    app: &AppHandle,
+    provider_id: Option<&str>,
+    kind: Option<Kind>,
+    reserved: &std::collections::HashSet<String>,
+) -> Result<Option<(String, String)>, String> {
+    let st = load(app);
+    let busy = |id: &str| reserved.contains(id) || running_on(id) > 0;
+    if let Some(id) = provider_id.filter(|s| !s.is_empty()) {
+        let e = st.accounts.into_iter().find(|e| e.id == id).ok_or("unknown provider")?;
+        if !auth_status(e.kind, &config_dir(app, &e.id)?).await.logged_in {
+            return Err(format!("{} is not signed in", e.name));
+        }
+        return Ok((!busy(&e.id)).then(|| (e.id.clone(), e.name.clone())));
+    }
+    let kind = kind.unwrap_or(st.settings.default_kind);
+    let mut signed = 0;
+    let mut free = vec![];
+    for e in st.accounts.into_iter().filter(|e| e.kind == kind) {
+        if auth_status(kind, &config_dir(app, &e.id)?).await.logged_in {
+            signed += 1;
+            if !busy(&e.id) {
+                free.push((e, 0));
+            }
+        }
+    }
+    if signed == 0 {
+        return Err(format!("No signed-in {} account", kind.label()));
+    }
+    Ok(pick(&free, st.settings.pooled.contains(&kind)).map(|e| (e.id.clone(), e.name.clone())))
+}
+
 const PERMISSION_MODES: [&str; 4] = ["default", "acceptEdits", "plan", "bypassPermissions"];
 
 fn codex_sandbox(mode: &str) -> &'static str {

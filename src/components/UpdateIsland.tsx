@@ -24,8 +24,13 @@ const RELEASE_FEED = "https://ntfy.sh/openterm-releases/sse";
 const PUSH_RETRIES_MS = [0, 15_000, 30_000, 60_000, 90_000, 120_000, 180_000, 240_000, 360_000, 480_000, 720_000];
 const PUSH_MIN_GAP_MS = 30_000;
 
-/** Uses the Tauri updater plugin when it is configured; otherwise stays hidden. */
-async function checkForUpdate(): Promise<Found | null> {
+/** Settings → About asks for a check with UPDATE_CHECK; the island answers with UPDATE_RESULT. */
+export const UPDATE_CHECK = "openterm:update-check";
+export const UPDATE_RESULT = "openterm:update-result";
+export type UpdateResult = { status: "found"; version: string } | { status: "latest" } | { status: "error" };
+
+/** Uses the Tauri updater plugin when it is configured. "error": not configured (dev build, no endpoint) or offline. */
+async function checkForUpdate(): Promise<Found | null | "error"> {
   const mock = (window as unknown as { __OPENTERM_MOCK_UPDATE__?: string }).__OPENTERM_MOCK_UPDATE__;
   if (mock) {
     return {
@@ -51,7 +56,7 @@ async function checkForUpdate(): Promise<Found | null> {
       restart: async () => { const { relaunch } = await import("@tauri-apps/plugin-process"); await relaunch(); },
     };
   } catch {
-    return null; // updater not configured (dev build, no endpoint) or offline
+    return "error";
   }
 }
 
@@ -67,8 +72,20 @@ export default function UpdateIsland() {
     let last = 0;
     const run = () => {
       last = Date.now();
-      checkForUpdate().then((f) => { if (f) { foundVersion.current = f.version; setFound(f); setPhase((p) => (p === "idle" ? "available" : p)); } });
+      return checkForUpdate().then((f) => {
+        if (f && f !== "error") { foundVersion.current = f.version; setFound(f); setPhase((p) => (p === "idle" ? "available" : p)); }
+        return f;
+      });
     };
+    // A check asked for by hand also brings back an update the user closed with "Later".
+    const onAsk = () => {
+      void run().then((f) => {
+        if (f && f !== "error") setDismissed("");
+        const detail: UpdateResult = f === "error" ? { status: "error" } : f ? { status: "found", version: f.version } : { status: "latest" };
+        window.dispatchEvent(new CustomEvent(UPDATE_RESULT, { detail }));
+      });
+    };
+    window.addEventListener(UPDATE_CHECK, onAsk);
     const onFocus = () => { if (Date.now() - last > FOCUS_MIN_GAP_MS) run(); };
     const onVisible = () => { if (document.visibilityState === "visible") onFocus(); };
     // Release push: retry a few times until latest.json names the new version.
@@ -96,6 +113,7 @@ export default function UpdateIsland() {
       .catch(() => {}); // browser preview: no Tauri
     return () => {
       gone = true;
+      window.removeEventListener(UPDATE_CHECK, onAsk);
       feed?.close();
       pushTimers.forEach(clearTimeout);
       clearTimeout(first); clearInterval(every);

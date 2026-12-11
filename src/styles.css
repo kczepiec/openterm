@@ -466,6 +466,8 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 @media (max-width: 700px) { .set-side { width: 160px; } }
 
 .about-head { display: flex; align-items: center; gap: 16px; padding: 4px 2px 18px; }
+.about-head .grow { white-space: normal; }
+.about-upd { margin-top: 4px; color: var(--text); }
 .about-name { font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
 .about-row { min-height: 44px; padding-top: 10px; padding-bottom: 10px; }
 .about-row .set-text { color: var(--text-dim); font-size: 13px; }

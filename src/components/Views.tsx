@@ -1,4 +1,5 @@
 import { AiSettings } from "./AiPanel";
+import { UPDATE_CHECK, UPDATE_RESULT, type UpdateResult } from "./UpdateIsland";
 import { ProvidersSettings } from "./Providers";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -327,6 +328,15 @@ function AboutSettings({ shell, onGuide }: { shell: string; onGuide?: () => void
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [tauri, setTauri] = useState("—");
   const [copied, setCopied] = useState(false);
+  const [upd, setUpd] = useState<UpdateResult | { status: "checking" } | null>(null);
+  useEffect(() => {
+    const onResult = (e: Event) => setUpd((e as CustomEvent<UpdateResult>).detail);
+    window.addEventListener(UPDATE_RESULT, onResult);
+    return () => window.removeEventListener(UPDATE_RESULT, onResult);
+  }, []);
+  const checkUpdate = () => { setUpd({ status: "checking" }); window.dispatchEvent(new Event(UPDATE_CHECK)); };
+  const updText = !upd ? null : upd.status === "checking" ? t("update.checking") : upd.status === "latest" ? t("update.latest")
+    : upd.status === "found" ? t("update.foundIn", { version: upd.version }) : t("update.checkFailed");
   useEffect(() => {
     invoke<AppInfo>("app_info").then(setInfo, () => {});
     getTauriVersion().then((v) => v && setTauri(v), () => {});
@@ -353,7 +363,9 @@ function AboutSettings({ shell, onGuide }: { shell: string; onGuide?: () => void
         <div className="grow">
           <div className="about-name">OpenTerm</div>
           <div className="setting-hint">{t("settings.aboutTagline", { version: appPkg.version })}</div>
+          {updText && <div className="setting-hint about-upd" role="status">{updText}</div>}
         </div>
+        <button className="btn sm" disabled={upd?.status === "checking"} onClick={checkUpdate}>{t("update.check")}</button>
         {onGuide && <button className="btn sm" onClick={onGuide}>{t("settings.guide")}</button>}
         <button className="btn sm" onClick={copy}>{copied ? t("common.copied") : t("settings.copyInfo")}</button>
       </div>

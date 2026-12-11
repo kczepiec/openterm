@@ -4,6 +4,7 @@ const mockAi = { provider: "anthropic" };
 if (!location.search.includes("shot")) (window as unknown as { __OPENTERM_MOCK_UPDATE__: string }).__OPENTERM_MOCK_UPDATE__ = "0.2.0";
 let mockVault: { id: string; name: string; kind: string; username?: string; note?: string; updated: number }[] = [{ id: "1", name: "GITHUB_TOKEN", kind: "token", note: "repo, read:org", updated: 0 }, { id: "2", name: "PROD_DB", kind: "login", username: "admin", updated: 0 }];
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { emit } from "@tauri-apps/api/event";
 
 export function installDevMock() {
   // ?shot: skip onboarding so a fresh headless browser lands on the main view (README screenshots)
@@ -88,6 +89,7 @@ case "providers_list": return [
       case "proxmox_task_status": return { running: false, ok: true, exitstatus: "OK" };
       case "automations_get": return [{ id: "a1", name: "Sprzątanie Dockera", description: "Co noc czyści stare obrazy", steps: [{ name: "Zajętość", command: "docker system df", continue_on_error: true }, { name: "Prune", command: "docker image prune -f", continue_on_error: false }], target: { kind: "local" }, schedule: { kind: "daily", time: "03:00" }, enabled: true }];
       case "automation_run": return "run1";
+      case "automation_test": return mockTestRun(a);
       case "automation_runs": return [{ id: "run0", automation_id: "a1", automation_name: "Sprzątanie Dockera", trigger: "schedule", started: 1765000000, finished: 1765000004, status: "ok", hosts: [{ target: "Lokalnie", steps: [{ name: "Zajętość", command: "docker system df", status: "ok", exit_code: 0, output: "TYPE  SIZE\nImages  1.2GB\n", duration_ms: 850 }] }] }];
       case "sftp_home": return "/root";
       case "sftp_list": return [
@@ -115,5 +117,46 @@ case "providers_list": return [
         return { enabled: !!a.enabled, running: !!a.enabled, port: 47200, token: "openterm_demo", url: "http://127.0.0.1:47200/mcp", error: null };
       default: return null;
     }
-  });
+  }, { shouldMockEvents: true });
+}
+
+/** Walks the draft from the trigger (success / yes edges), streaming progress like the runner does. */
+async function mockTestRun(a: Record<string, unknown>) {
+  type N = { id: string; name?: string; kind: string; command?: string; title?: string; prompt?: string };
+  type E = { from: string; to: string; branch?: string };
+  const draft = a.draft as { nodes: N[]; edges: E[] };
+  const runId = a.runId as string;
+  const nodeId = a.nodeId as string | null;
+  const host = "Lokalnie";
+  const path: N[] = [];
+  if (nodeId) path.push(...draft.nodes.filter((n) => n.id === nodeId));
+  else {
+    let cur = draft.edges.find((e) => e.from === "trigger" && !e.branch);
+    while (cur && path.length < 50) {
+      const n = draft.nodes.find((x) => x.id === cur!.to);
+      if (!n || path.includes(n)) break;
+      path.push(n);
+      cur = draft.edges.find((e) => e.from === n.id && (!e.branch || e.branch === "yes"));
+    }
+  }
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const steps: { node_id: string; status: string; output: string }[] = [];
+  for (const n of path) {
+    const send = (status: string, chunk?: string) => emit("automation-progress", { run_id: runId, host, node_id: n.id, status, chunk: chunk ?? null });
+    await send("running");
+    await sleep(500);
+    const output = n.kind === "command" ? `$ ${n.command}\nok\n`
+      : n.kind === "notify" ? n.title ?? ""
+      : n.kind === "agent" ? "konto: Claude Max\n▸ Bash\nSprawdziłem logi: brak błędów, 3 ostrzeżenia o miejscu na dysku.\n"
+      : "tak";
+    if (n.kind === "command" || n.kind === "agent") await send("running", output);
+    await sleep(400);
+    const failed = !!n.command?.includes("false");
+    await send(failed ? "failed" : "ok");
+    steps.push({ node_id: n.id, status: failed ? "failed" : "ok", output });
+    if (failed) break;
+  }
+  const ran = new Set(steps.map((s) => s.node_id));
+  for (const n of draft.nodes) if (!ran.has(n.id) && !nodeId) steps.push({ node_id: n.id, status: "skipped", output: "" });
+  return { id: runId, status: steps.some((s) => s.status === "failed") ? "failed" : "ok", hosts: [{ target: host, steps }] };
 }

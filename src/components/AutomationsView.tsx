@@ -2,14 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Clock, List, Loader2, Pencil, Play, Plus, Square,
+  Check, ChevronDown, ChevronRight, Clock, Loader2, Pencil, Play, Plus, Square,
   Terminal, Trash2, Workflow, X, FileText,
 } from "lucide-react";
 import { locale, useT } from "../i18n";
 import type { TFn } from "../i18n";
-import { fill, findParams, ScheduleFields, scheduleText, TargetFields, TargetSwitch, targetText } from "./automationShared";
+import { fill, findParams, linearCommands, migrate, ParamDialog, scheduleText, targetText } from "./automationShared";
 import type { Automation, SshConn, Step } from "./automationShared";
-import AutomationCanvas from "./AutomationCanvas";
+import WorkflowEditor from "./AutomationCanvas";
 import "./AutomationsView.css";
 
 interface StepRun { name: string; command: string; status: string; exit_code?: number | null; output: string; duration_ms: number }
@@ -19,7 +19,8 @@ interface Run {
   started: number; finished?: number | null; status: string; hosts: HostRun[];
 }
 
-const TEMPLATES: { label: string; make: (t: TFn) => Omit<Automation, "id"> }[] = [
+type Template = Omit<Automation, "id" | "nodes" | "edges"> & { steps: Step[] };
+const TEMPLATES: { label: string; make: (t: TFn) => Template }[] = [
   {
     label: "automations.tplDeploy",
     make: (t) => ({
@@ -145,161 +146,6 @@ function RunPanel({ run, onCancel }: { run: Run; onCancel?: () => void }) {
   );
 }
 
-function ParamDialog({ names, title, onSubmit, onClose }: {
-  names: string[]; title: string; onSubmit: (v: Record<string, string>) => void; onClose: () => void;
-}) {
-  const t = useT();
-  const [values, setValues] = useState<Record<string, string>>({});
-  const missing = names.some((n) => !values[n]?.trim());
-  return (
-    <div className="overlay" onMouseDown={onClose}>
-      <form className="palette run-dialog" onMouseDown={(e) => e.stopPropagation()}
-        onSubmit={(e) => { e.preventDefault(); if (!missing) onSubmit(values); }}
-        onKeyDown={(e) => e.key === "Escape" && onClose()}>
-        <div className="run-head">{title}</div>
-        {names.map((n, i) => (
-          <label key={n} className="run-field">
-            <span>{n}</span>
-            <input autoFocus={i === 0} className="mono" value={values[n] ?? ""} onChange={(e) => setValues({ ...values, [n]: e.target.value })} />
-          </label>
-        ))}
-        <div className="form-actions">
-          <button className="btn" type="button" onClick={onClose}>{t("common.cancel")}</button>
-          <button className="btn primary" type="submit" disabled={missing}>{t("common.run")}</button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-type EditorMode = "canvas" | "form";
-const MODE_KEY = "openterm.automations.editorMode";
-
-function Editor({ initial, conns, onSave, onCancel }: {
-  initial: Automation; conns: SshConn[]; onSave: (a: Automation) => void; onCancel: () => void;
-}) {
-  const t = useT();
-  const [a, setA] = useState<Automation>(initial);
-  // stable identities for steps, so canvas nodes keep their state across reorders
-  const [keys, setKeys] = useState<string[]>(() => initial.steps.map(() => newId()));
-  const [mode, setModeState] = useState<EditorMode>(() => (localStorage.getItem(MODE_KEY) === "form" ? "form" : "canvas"));
-  const setMode = (m: EditorMode) => { setModeState(m); localStorage.setItem(MODE_KEY, m); };
-  const patch = (p: Partial<Automation>) => setA((cur) => ({ ...cur, ...p }));
-  const setStep = (i: number, p: Partial<Step>) => setA((cur) => ({ ...cur, steps: cur.steps.map((s, j) => (j === i ? { ...s, ...p } : s)) }));
-  const moveTo = (from: number, to: number) => {
-    if (to < 0 || to >= a.steps.length || from === to) return;
-    const reorder = <T,>(xs: T[]) => { const out = [...xs]; const [x] = out.splice(from, 1); out.splice(to, 0, x); return out; };
-    setA((cur) => ({ ...cur, steps: reorder(cur.steps) }));
-    setKeys(reorder);
-  };
-  const move = (i: number, d: number) => moveTo(i, i + d);
-  const removeStep = (i: number) => {
-    setA((cur) => ({ ...cur, steps: cur.steps.filter((_, j) => j !== i) }));
-    setKeys((ks) => ks.filter((_, j) => j !== i));
-  };
-  const addStep = () => {
-    const key = newId();
-    setA((cur) => ({ ...cur, steps: [...cur.steps, { command: "", continue_on_error: false }] }));
-    setKeys((ks) => [...ks, key]);
-    return key;
-  };
-  const target = a.target;
-  const valid = a.name.trim() && a.steps.length > 0 && a.steps.every((s) => s.command.trim()) &&
-    (target.kind === "local" || target.conns.length > 0) &&
-    (a.schedule?.kind !== "interval" || a.schedule.minutes > 0);
-
-  const save = () => {
-    const params = findParams(a.steps);
-    onSave({
-      ...a, name: a.name.trim(), description: a.description?.trim() || undefined,
-      params: params.length ? params : undefined,
-      enabled: a.schedule ? a.enabled : false,
-    });
-  };
-
-  return (
-    <div className="ae" data-mode={mode}>
-      <div className="ae-modebar">
-        <div className="seg compact">
-          <button className={mode === "canvas" ? "on" : ""} onClick={() => setMode("canvas")}><Workflow size={13} /> {t("automations.viewCanvas")}</button>
-          <button className={mode === "form" ? "on" : ""} onClick={() => setMode("form")}><List size={13} /> {t("automations.viewForm")}</button>
-        </div>
-      </div>
-      <section className="ae-card ae-basics">
-        <label className="ae-field"><span>{t("automations.name")}</span>
-          <input className="ae-input" autoFocus value={a.name} onChange={(e) => patch({ name: e.target.value })} />
-        </label>
-        <label className="ae-field"><span>{t("automations.description")}</span>
-          <input className="ae-input" value={a.description ?? ""} onChange={(e) => patch({ description: e.target.value })} />
-        </label>
-      </section>
-
-      {mode === "canvas" ? (
-        <AutomationCanvas a={a} keys={keys} conns={conns} onPatch={patch} onStep={setStep} onMove={moveTo} onRemove={removeStep} onAdd={addStep} />
-      ) : (<>
-      <section className="ae-card">
-        <header className="ae-head">
-          <h3>{t("automations.target")}</h3>
-          <TargetSwitch target={target} onChange={(tg) => patch({ target: tg })} />
-        </header>
-        <TargetFields target={target} conns={conns} onChange={(tg) => patch({ target: tg })} />
-      </section>
-
-      <section className="ae-card">
-        <header className="ae-head ae-head-col">
-          <h3>{t("automations.steps")}</h3>
-          <p>{t("automations.stepsHint")}</p>
-        </header>
-        <ol className="ae-steps">
-          {a.steps.map((s, i) => (
-            <li key={keys[i]} className="ae-step">
-              <div className="ae-step-row">
-                <span className="ae-num">{i + 1}</span>
-                <input className="ae-step-name" placeholder={t("automations.stepName")} value={s.name ?? ""} onChange={(e) => setStep(i, { name: e.target.value || undefined })} />
-                <label className="ae-chip" data-on={s.continue_on_error}>
-                  <input type="checkbox" checked={s.continue_on_error} onChange={(e) => setStep(i, { continue_on_error: e.target.checked })} />
-                  {t("automations.continueOnError")}
-                </label>
-                <div className="ae-step-tools">
-                  <button className="icon-btn sm" title={t("automations.moveUp")} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp size={14} /></button>
-                  <button className="icon-btn sm" title={t("automations.moveDown")} disabled={i === a.steps.length - 1} onClick={() => move(i, 1)}><ArrowDown size={14} /></button>
-                  <button className="icon-btn sm" title={t("automations.removeStep")} disabled={a.steps.length === 1} onClick={() => removeStep(i)}><Trash2 size={14} /></button>
-                </div>
-              </div>
-              <div className="ae-cmd">
-                <span className="ae-prompt mono">$</span>
-                <input className="mono" placeholder={t("automations.command")} value={s.command} onChange={(e) => setStep(i, { command: e.target.value })} />
-              </div>
-            </li>
-          ))}
-        </ol>
-        <button className="ae-add" onClick={() => addStep()}><Plus size={14} /> {t("automations.addStep")}</button>
-      </section>
-
-      <section className="ae-card">
-        <header className="ae-head">
-          <h3>{t("automations.schedule")}</h3>
-          {a.schedule && (
-            <label className="ae-chip" data-on={a.enabled}>
-              <input type="checkbox" checked={a.enabled} onChange={(e) => patch({ enabled: e.target.checked })} /> {t("automations.schedEnabled")}
-            </label>
-          )}
-        </header>
-        <ScheduleFields schedule={a.schedule} onChange={(schedule) => patch({ schedule })} />
-        {a.schedule && findParams(a.steps).length > 0 && (
-          <div className="ae-warn">{t("automations.paramsNoSchedule")}</div>
-        )}
-      </section>
-      </>)}
-
-      <footer className="ae-foot">
-        <button className="btn" onClick={onCancel}>{t("common.cancel")}</button>
-        <button className="btn primary" disabled={!valid} onClick={save}>{t("common.save")}</button>
-      </footer>
-    </div>
-  );
-}
-
 export default function AutomationsView({ onCommand }: { onCommand: (command: string, title: string) => void }) {
   const t = useT();
   const [list, setList] = useState<Automation[]>([]);
@@ -327,7 +173,7 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
   }, [refreshRuns]);
 
   useEffect(() => {
-    invoke<Automation[]>("automations_get").then(setList).catch(fail);
+    invoke<Automation[]>("automations_get").then((l) => setList(l.map(migrate))).catch(fail);
     invoke<SshConn[]>("ssh_conns_get").then(setConns).catch(() => setConns([]));
     refreshRuns();
     let alive = true;
@@ -359,7 +205,9 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
   const cancel = (id: string) => invoke("automation_cancel", { runId: id }).catch(fail);
 
   const terminalCommand = (a: Automation, values: Record<string, string>): string | null => {
-    const body = a.steps.map((s) => fill(s.command, values)).join(" && ");
+    const cmds = linearCommands(a);
+    if (!cmds) return null;
+    const body = cmds.map((c) => fill(c, values)).join(" && ");
     if (a.target.kind === "local") return a.target.cwd ? `cd ${q(a.target.cwd)} && ${body}` : body;
     if (a.target.conns.length !== 1) return null;
     const c = conns.find((x) => x.id === (a.target as { conns: string[] }).conns[0]);
@@ -368,10 +216,10 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
     return `ssh -t ${c.port ? `-p ${c.port} ` : ""}${tgt} -- ${q(body)}`;
   };
 
-  const canTerminal = (a: Automation) => a.target.kind === "local" || a.target.conns.length === 1;
+  const canTerminal = (a: Automation) => linearCommands(a) != null && (a.target.kind === "local" || a.target.conns.length === 1);
 
   const startOrAsk = (a: Automation, terminal: boolean) => {
-    const names = a.params?.length ? a.params : findParams(a.steps);
+    const names = a.params?.length ? a.params : findParams(a.nodes);
     if (names.length) { setAsking({ a, terminal }); return; }
     if (terminal) { const c = terminalCommand(a, {}); if (c) onCommand(c, a.name); } else run(a, {});
   };
@@ -389,39 +237,43 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
     setEditing(null);
   };
 
-  const blank = (): Automation => ({ id: newId(), name: "", steps: [{ command: "", continue_on_error: false }], target: { kind: "local" }, enabled: false });
+  const blank = (): Automation => ({ id: newId(), name: "", nodes: [], edges: [], target: { kind: "local" }, enabled: false });
   const selectedRun = runs.find((r) => r.id === selected);
+
+  if (editing) {
+    return (
+      <div className="view wf-view">
+        <WorkflowEditor initial={editing} conns={conns} onSave={saveEdited} onCancel={() => setEditing(null)} />
+      </div>
+    );
+  }
 
   return (
     <div className="view">
       <header className="view-head">
         <div><h1>{t("automations.title")}</h1><p>{t("automations.subtitle")}</p></div>
-        {!editing && (
-          <div className="view-actions auto-actions">
-            <div className="seg">
-              <button className={tab === "list" ? "on" : ""} onClick={() => setTab("list")}>{t("automations.tabList")}</button>
-              <button className={tab === "history" ? "on" : ""} onClick={() => setTab("history")}>{t("automations.tabHistory")}</button>
-            </div>
-            <div className="auto-tpl-wrap">
-              <button className="btn" onClick={() => setShowTemplates(!showTemplates)}><FileText size={14} /> {t("automations.fromTemplate")}</button>
-              {showTemplates && (
-                <div className="auto-tpl-menu card" onMouseLeave={() => setShowTemplates(false)}>
-                  {TEMPLATES.map((tpl) => (
-                    <button key={tpl.label} className="auto-tpl-item" onClick={() => { setShowTemplates(false); setEditing({ id: newId(), ...tpl.make(t) }); }}>{t(tpl.label)}</button>
-                  ))}
-                </div>
-              )}
-            </div>
-            <button className="btn primary" onClick={() => setEditing(blank())}><Plus size={14} /> {t("automations.new")}</button>
+        <div className="view-actions auto-actions">
+          <div className="seg">
+            <button className={tab === "list" ? "on" : ""} onClick={() => setTab("list")}>{t("automations.tabList")}</button>
+            <button className={tab === "history" ? "on" : ""} onClick={() => setTab("history")}>{t("automations.tabHistory")}</button>
           </div>
-        )}
+          <div className="auto-tpl-wrap">
+            <button className="btn" onClick={() => setShowTemplates(!showTemplates)}><FileText size={14} /> {t("automations.fromTemplate")}</button>
+            {showTemplates && (
+              <div className="auto-tpl-menu card" onMouseLeave={() => setShowTemplates(false)}>
+                {TEMPLATES.map((tpl) => (
+                  <button key={tpl.label} className="auto-tpl-item" onClick={() => { setShowTemplates(false); setEditing(migrate({ id: newId(), nodes: [], edges: [], ...tpl.make(t) })); }}>{t(tpl.label)}</button>
+                ))}
+              </div>
+            )}
+          </div>
+          <button className="btn primary" onClick={() => setEditing(blank())}><Plus size={14} /> {t("automations.new")}</button>
+        </div>
       </header>
 
       {error && <div className="mcp-error">{error}</div>}
 
-      {editing ? (
-        <Editor initial={editing} conns={conns} onSave={saveEdited} onCancel={() => setEditing(null)} />
-      ) : tab === "list" ? (
+      {tab === "list" ? (
         <>
           {running.map((r) => <RunPanel key={r.id} run={r} onCancel={() => cancel(r.id)} />)}
           {list.length === 0 ? (
@@ -442,7 +294,7 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
                     </div>
                     {a.description && <div className="dim small">{a.description}</div>}
                     <div className="card-meta small">
-                      {t("automations.stepsCount", { count: a.steps.length })}
+                      {t("automations.stepsCount", { count: a.nodes.length })}
                       {last && (
                         <>{t("automations.lastRun")}<span className={`auto-st-${last.status}`}>{statusText(t, last.status)}</span>, {fmtTime(last.started)}</>
                       )}
@@ -492,7 +344,7 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
       )}
 
       {asking && (
-        <ParamDialog names={asking.a.params?.length ? asking.a.params : findParams(asking.a.steps)}
+        <ParamDialog names={asking.a.params?.length ? asking.a.params : findParams(asking.a.nodes)}
           title={asking.a.name} onSubmit={submitParams} onClose={() => setAsking(null)} />
       )}
     </div>

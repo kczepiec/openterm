@@ -442,7 +442,11 @@ export default function App() {
       else if (k === "w") { handled(); closeTab(activeRef.current.id); }
       else if (k === "k") { handled(); setPalette((p) => !p); }
       else if (k === "d") { handled(); split(isMac && e.shiftKey ? "column" : "row"); }
-      else if (k === "f") { handled(); setView("terminal"); setSearchOpen(true); }
+      else if (k === "f") {
+        // the automation editor has its own canvas search
+        if ((document.querySelector(".wf-canvas") as HTMLElement | null)?.offsetParent) return;
+        handled(); setView("terminal"); setSearchOpen(true);
+      }
       else if (k === ",") { handled(); setSettingsOpen(true); }
       else if (k === "/" || k === "?") { handled(); startTour(); }
       else if (k === "i") { handled(); setView("terminal"); setAiOpen((o) => !o); }

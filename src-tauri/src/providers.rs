@@ -545,6 +545,16 @@ impl Drop for Running {
     }
 }
 
+/// One agent turn, as `agent_run` and the automation runner start it.
+pub(crate) struct AgentReq {
+    pub provider_id: Option<String>,
+    pub kind: Option<Kind>,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub cwd: Option<String>,
+    pub permission_mode: Option<String>,
+}
+
 /// Runs one agent turn and streams its events. Give `provider_id` for a fixed account, or
 /// leave it out to use `kind` (or the default kind), pooled if that kind is pooled.
 #[tauri::command]
@@ -560,12 +570,33 @@ pub async fn agent_run(
     permission_mode: Option<String>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
+    let (tx, rx) = watch::channel(false);
+    runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode };
+    let res = run_turn(&app, req, rx, &mut |ev| {
+        let _ = on_event.send(ev);
+    })
+    .await;
+    if let Ok(mut r) = runs().lock() {
+        r.remove(&run_id);
+    }
+    res
+}
+
+/// Runs one agent turn; `emit` gets every event. Setting `cancel` to true stops it.
+pub(crate) async fn run_turn(
+    app: &AppHandle,
+    req: AgentReq,
+    mut cancel: watch::Receiver<bool>,
+    emit: &mut (dyn FnMut(AgentEvent) + Send),
+) -> Result<(), String> {
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode } = req;
     let mode = permission_mode.unwrap_or_else(|| "default".into());
     if !PERMISSION_MODES.contains(&mode.as_str()) {
         return Err(format!("unknown permission mode: {mode}"));
     }
-    let acc = choose(&app, provider_id, kind).await?;
-    let dir = config_dir(&app, &acc.id)?;
+    let acc = choose(app, provider_id, kind).await?;
+    let dir = config_dir(app, &acc.id)?;
     let mut cmd = tokio::process::Command::new(cli(acc.kind)?);
     cmd.env(acc.kind.env(), &dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let model = model.filter(|m| !m.trim().is_empty());
@@ -595,10 +626,7 @@ pub async fn agent_run(
     }
     *running().lock().map_err(|e| e.to_string())?.entry(acc.id.clone()).or_insert(0) += 1;
     let _running = Running(acc.id.clone());
-    let _ = on_event.send(AgentEvent::Account { id: acc.id.clone(), name: acc.name.clone() });
-
-    let (tx, mut rx) = watch::channel(false);
-    runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
+    emit(AgentEvent::Account { id: acc.id.clone(), name: acc.name.clone() });
 
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let mut stderr = child.stderr.take().ok_or("no stderr")?;
@@ -611,16 +639,17 @@ pub async fn agent_run(
                 Ok(Some(l)) => {
                     let events = match acc.kind { Kind::Claude => parse_claude(&l), Kind::Codex => parse_codex(&l, &mut last) };
                     for ev in events {
-                        if let AgentEvent::Usage { usage } = &ev { record_usage(&app, &acc.id, usage); }
+                        if let AgentEvent::Usage { usage } = &ev { record_usage(app, &acc.id, usage); }
                         if matches!(ev, AgentEvent::Done { .. } | AgentEvent::Error { .. }) { finished = true; }
-                        let _ = on_event.send(ev);
+                        emit(ev);
                     }
                 }
                 _ => break,
             },
-            _ = rx.changed() => {
+            // a dropped sender is not a stop
+            _ = async { while !*cancel.borrow() { if cancel.changed().await.is_err() { std::future::pending::<()>().await } } } => {
                 let _ = child.kill().await;
-                let _ = on_event.send(AgentEvent::Error { message: "Stopped".into() });
+                emit(AgentEvent::Error { message: "Stopped".into() });
                 finished = true;
                 break;
             }
@@ -634,10 +663,7 @@ pub async fn agent_run(
             "" => format!("{} exited with {}", acc.kind.bin(), status.map(|s| s.to_string()).unwrap_or_default()),
             e => e.chars().take(2000).collect(),
         };
-        let _ = on_event.send(AgentEvent::Error { message });
-    }
-    if let Ok(mut r) = runs().lock() {
-        r.remove(&run_id);
+        emit(AgentEvent::Error { message });
     }
     Ok(())
 }

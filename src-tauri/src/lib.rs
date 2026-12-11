@@ -97,6 +97,7 @@ pub fn run() {
             automations::automations_set,
             automations::automation_run,
             automations::automation_cancel,
+            automations::automation_test,
             automations::automation_runs,
             sftp::sftp_home,
             sftp::sftp_list,

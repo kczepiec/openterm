@@ -1,11 +1,14 @@
 //! Saved multi-step workflows: run on demand, on a schedule, on local or several SSH hosts.
 
+use crate::providers::{AgentEvent, AgentReq, Kind};
 use crate::ssh::SshConn;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +20,11 @@ use tokio::sync::{mpsc, watch};
 const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_RUNS: usize = 100;
 const DEFAULT_STEP_TIMEOUT: u64 = 1800;
+/// How much of the previous step's output `{{prev.output}}` carries (its end).
+const PREV_OUTPUT_MAX: usize = 16 * 1024;
+const PREV_OUTPUT: &str = "{{prev.output}}";
 
+/// v1 step: only read to migrate old automations into nodes.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,6 +34,108 @@ pub struct Step {
     pub continue_on_error: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CondTest {
+    /// the previous node succeeded
+    ExitOk,
+    /// the previous node's output contains `value`
+    OutputContains,
+    /// an agent answers `value` (a question) with yes or no
+    Agent,
+}
+
+fn default_permission() -> String {
+    "acceptEdits".into()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum NodeKind {
+    Command {
+        command: String,
+        #[serde(default)]
+        continue_on_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
+    Condition {
+        test: CondTest,
+        #[serde(default)]
+        value: String,
+        /// agent test only: fixed account, or a kind to pick from (neither = default kind)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_kind: Option<Kind>,
+    },
+    Agent {
+        #[serde(default)]
+        prompt: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default = "default_permission")]
+        permission: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+        /// fixed account, or a kind to pick from (neither = default kind)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_kind: Option<Kind>,
+    },
+    Notify {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Node {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(flatten)]
+    pub kind: NodeKind,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Branch {
+    Yes,
+    No,
+    Fail,
+}
+
+/// `from` is a node id or "trigger"; no branch = the success path.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<Branch>,
+}
+
+/// Sticky note on the canvas; no effect on runs.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Note {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub w: f64,
+    #[serde(default)]
+    pub h: f64,
+    #[serde(default)]
+    pub text: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -55,8 +164,19 @@ pub struct Automation {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default)]
+    /// v1 only; moved into `nodes` on load
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<Step>,
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
+    /// Canvas drawings (pencil, shapes, text). Never run; kept as the editor wrote them so a
+    /// shape this build does not know cannot make the whole file unreadable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drawings: Vec<Value>,
     pub target: Target,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Schedule>,
@@ -66,8 +186,35 @@ pub struct Automation {
     pub params: Option<Vec<String>>,
 }
 
+/// Horizontal distance between migrated nodes on the canvas.
+const MIGRATE_GAP_X: f64 = 340.0;
+
+/// Turns a v1 step list into a left-to-right chain of command nodes.
+fn migrate(mut a: Automation) -> Automation {
+    if !a.nodes.is_empty() || a.steps.is_empty() {
+        a.steps.clear();
+        return a;
+    }
+    let mut prev = "trigger".to_string();
+    for (i, s) in std::mem::take(&mut a.steps).into_iter().enumerate() {
+        let id = format!("n{}", i + 1);
+        a.nodes.push(Node {
+            id: id.clone(),
+            name: s.name,
+            x: (i + 1) as f64 * MIGRATE_GAP_X,
+            y: 0.0,
+            kind: NodeKind::Command { command: s.command, continue_on_error: s.continue_on_error, timeout_secs: s.timeout_secs },
+        });
+        a.edges.push(Edge { from: prev, to: id.clone(), branch: None });
+        prev = id;
+    }
+    a
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StepRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub name: String,
     pub command: String,
     /// pending | running | ok | failed | skipped
@@ -75,6 +222,9 @@ pub struct StepRun {
     pub exit_code: Option<i32>,
     pub output: String,
     pub duration_ms: u64,
+    /// branch a condition took: yes | no
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -109,8 +259,11 @@ fn config_dir(app: &AppHandle) -> Option<PathBuf> {
 fn load_automations(app: &AppHandle) -> Vec<Automation> {
     config_dir(app)
         .and_then(|d| std::fs::read(d.join("automations.json")).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|b| serde_json::from_slice::<Vec<Automation>>(&b).ok())
         .unwrap_or_default()
+        .into_iter()
+        .map(migrate)
+        .collect()
 }
 
 fn load_history(app: &AppHandle) -> Vec<Run> {
@@ -137,11 +290,17 @@ fn now_ts() -> u64 {
 // ---------- execution ----------
 
 type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
+type AgentSink = Box<dyn FnMut(AgentEvent) + Send>;
+/// Runs one agent turn (the providers' runner; a fake in tests).
+type AgentRunner =
+    Arc<dyn Fn(AgentReq, watch::Receiver<bool>, AgentSink) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
 struct Live {
     cancel: watch::Sender<bool>,
     run: Arc<Mutex<Run>>,
     automation_id: String,
+    /// editor test run: kept out of the run list and history
+    test: bool,
 }
 
 fn live() -> &'static Mutex<HashMap<String, Live>> {
@@ -268,70 +427,377 @@ async fn run_local(
     Ok(status.code().unwrap_or(-1))
 }
 
+/// The automation's graph with params already filled in.
+struct Graph {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+}
+
+impl Graph {
+    fn index(&self, id: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.id == id)
+    }
+
+    /// Node the edge from `from` (node id or "trigger") on `branch` leads to.
+    fn next(&self, from: &str, branch: Option<Branch>) -> Option<usize> {
+        self.edges.iter().find(|e| e.from == from && e.branch == branch).and_then(|e| self.index(&e.to))
+    }
+
+    /// Display order: breadth-first from the trigger, then nodes nothing leads to.
+    fn order(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        let mut queue = std::collections::VecDeque::from(vec!["trigger".to_string()]);
+        while let Some(from) = queue.pop_front() {
+            for e in self.edges.iter().filter(|e| e.from == from) {
+                if let Some(i) = self.index(&e.to) {
+                    if !out.contains(&i) {
+                        out.push(i);
+                        queue.push_back(e.to.clone());
+                    }
+                }
+            }
+        }
+        for i in 0..self.nodes.len() {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        out
+    }
+}
+
+/// End of the previous step's output, for `{{prev.output}}`.
+fn prev_output(last: &Option<(bool, String)>) -> String {
+    let s = last.as_ref().map(|l| l.1.trim_end()).unwrap_or_default();
+    if s.len() <= PREV_OUTPUT_MAX {
+        return s.to_string();
+    }
+    let mut cut = s.len() - PREV_OUTPUT_MAX;
+    while !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    s[cut..].to_string()
+}
+
+fn expand_home(d: &str) -> String {
+    match d.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir().map(|h| h.join(rest).to_string_lossy().into_owned()).unwrap_or_else(|| d.to_string()),
+        None => d.to_string(),
+    }
+}
+
+/// Folder an agent works in: the local target's folder; agents for SSH hosts run here, in the home folder.
+fn agent_cwd(target: &HostTarget) -> Option<String> {
+    match target {
+        HostTarget::Local(Some(d)) if !d.trim().is_empty() => Some(expand_home(d)),
+        _ => None,
+    }
+}
+
+/// Reads YES/NO (or TAK/NIE) from the first or last word of an answer.
+fn yes_no(answer: &str) -> Option<bool> {
+    let word = |w: &str| match w.trim_matches(|c: char| !c.is_alphabetic()).to_uppercase().as_str() {
+        "YES" | "TAK" => Some(true),
+        "NO" | "NIE" => Some(false),
+        _ => None,
+    };
+    let words: Vec<&str> = answer.split_whitespace().collect();
+    words.first().and_then(|w| word(w)).or_else(|| words.last().and_then(|w| word(w)))
+}
+
+fn condition_prompt(question: &str, prev: &str) -> String {
+    let mut p = format!("{}\n\nAnswer with exactly one word: YES or NO.", question.trim());
+    if !prev.is_empty() {
+        p.push_str(&format!("\n\nOutput of the previous step:\n{prev}"));
+    }
+    p
+}
+
+/// Runs one agent turn: `on` gets readable progress, the result is the agent's final answer.
+async fn ask_agent(
+    agent: &AgentRunner,
+    req: AgentReq,
+    cancel: watch::Receiver<bool>,
+    timeout: Duration,
+    on: &mut (dyn FnMut(&str) + Send),
+) -> Result<String, String> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let fut = agent(req, cancel, Box::new(move |ev| {
+        let _ = tx.send(ev);
+    }));
+    tokio::pin!(fut);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut outcome: Option<Result<String, String>> = None;
+    let mut fut_done = false;
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Some(AgentEvent::Account { name, .. }) => on(&format!("{}\n", crate::t!("account: {name}", "konto: {name}"))),
+                Some(AgentEvent::Text { text }) => on(&format!("{}\n", text.trim_end())),
+                Some(AgentEvent::Tool { name }) => on(&format!("▸ {name}\n")),
+                Some(AgentEvent::Usage { .. }) => {}
+                Some(AgentEvent::Done { result, is_error, .. }) => {
+                    outcome.get_or_insert(if is_error { Err(result) } else { Ok(result) });
+                }
+                Some(AgentEvent::Error { message }) => {
+                    outcome.get_or_insert(Err(message));
+                }
+                // the sink went away with the finished run
+                None => break,
+            },
+            r = &mut fut, if !fut_done => {
+                fut_done = true;
+                if let Err(e) = r {
+                    outcome.get_or_insert(Err(e));
+                }
+            }
+            // dropping the run kills the CLI
+            _ = &mut deadline => return Err(crate::t!("timed out ({} s)", "przekroczono limit czasu ({} s)", timeout.as_secs())),
+        }
+    }
+    outcome.unwrap_or_else(|| Err(crate::i18n::tr("the agent ended without an answer", "agent zakończył bez odpowiedzi").into()))
+}
+
+fn node_label(n: &Node) -> String {
+    if let Some(name) = n.name.as_ref().filter(|s| !s.trim().is_empty()) {
+        return name.clone();
+    }
+    match &n.kind {
+        NodeKind::Command { .. } => crate::i18n::tr("Command", "Polecenie").into(),
+        NodeKind::Condition { .. } => crate::i18n::tr("Condition", "Warunek").into(),
+        NodeKind::Agent { .. } => "Agent".into(),
+        NodeKind::Notify { .. } => crate::i18n::tr("Notification", "Powiadomienie").into(),
+    }
+}
+
+fn node_summary(n: &Node) -> String {
+    match &n.kind {
+        NodeKind::Command { command, .. } => command.clone(),
+        NodeKind::Condition { test: CondTest::ExitOk, .. } => crate::i18n::tr("previous step succeeded?", "poprzedni krok się udał?").into(),
+        NodeKind::Condition { test: CondTest::OutputContains, value, .. } => {
+            crate::t!("output contains \"{value}\"?", "wynik zawiera „{value}”?")
+        }
+        NodeKind::Condition { value, .. } => value.clone(),
+        NodeKind::Agent { prompt, .. } => prompt.clone(),
+        NodeKind::Notify { title, .. } => title.clone(),
+    }
+}
+
+async fn exec_command(
+    target: &HostTarget,
+    cmd: &str,
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    sink: &mut (dyn FnMut(&str) + Send),
+) -> Result<i32, String> {
+    match target {
+        HostTarget::Local(cwd) => run_local(cmd, cwd.as_deref(), timeout, cancel, sink).await,
+        HostTarget::Ssh(c) => {
+            tokio::select! {
+                r = crate::remote::exec(c, cmd, timeout) => r.map(|o| {
+                    let mut text = o.stdout;
+                    if !o.stderr.is_empty() {
+                        if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
+                        text.push_str(&o.stderr);
+                    }
+                    sink(&text);
+                    o.code
+                }),
+                _ = async { while !*cancel.borrow() { if cancel.changed().await.is_err() { std::future::pending::<()>().await; } } } => Err(crate::i18n::tr("cancelled", "anulowano").to_string()),
+            }
+        }
+        HostTarget::Missing(e) => Err(e.clone()),
+    }
+}
+
+/// Walks the graph on one host; false when it stopped on an unhandled failure.
+#[allow(clippy::too_many_arguments)]
 async fn run_host(
     run_id: String,
     hi: usize,
     plan: HostPlan,
-    steps: Vec<Step>,
+    graph: Arc<Graph>,
     run: Arc<Mutex<Run>>,
     mut cancel: watch::Receiver<bool>,
     emit: Emit,
+    agent: AgentRunner,
 ) -> bool {
+    let order = graph.order();
+    let mut slot = vec![0usize; graph.nodes.len()];
+    for (si, ni) in order.iter().enumerate() {
+        slot[*ni] = si;
+    }
+    let mut visited = vec![false; graph.nodes.len()];
     let mut host_ok = true;
-    for (si, step) in steps.iter().enumerate() {
-        if !host_ok || *cancel.borrow() {
+    // (succeeded, output) of the last node that ran
+    let mut last: Option<(bool, String)> = None;
+    let mut cur = graph.next("trigger", None);
+    while let Some(ni) = cur {
+        if *cancel.borrow() {
             break;
         }
+        let si = slot[ni];
+        let node = &graph.nodes[ni];
         let progress = |status: &str, chunk: Option<&str>| {
             emit(
                 "automation-progress",
-                json!({"run_id": run_id, "host": plan.label, "host_index": hi, "step_index": si, "status": status, "chunk": chunk}),
+                json!({"run_id": run_id, "host": plan.label, "host_index": hi, "step_index": si, "node_id": node.id, "status": status, "chunk": chunk}),
             );
         };
+        let fail = |msg: String| {
+            upd(&run, |r| {
+                let s = &mut r.hosts[hi].steps[si];
+                append_output(&mut s.output, &format!("{msg}\n"));
+                s.status = "failed".into();
+            });
+            progress("failed", None);
+        };
+        if visited[ni] {
+            fail(crate::i18n::tr("this step was already run: the flow has a loop", "ten krok już się wykonał: przepływ ma pętlę").into());
+            host_ok = false;
+            break;
+        }
+        visited[ni] = true;
         upd(&run, |r| r.hosts[hi].steps[si].status = "running".into());
         progress("running", None);
         let start = Instant::now();
-        let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(DEFAULT_STEP_TIMEOUT));
-        let mut sink = |chunk: &str| {
-            upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
-            progress("running", Some(chunk));
-        };
-        let res: Result<i32, String> = match &plan.target {
-            HostTarget::Local(cwd) => run_local(&step.command, cwd.as_deref(), timeout, &mut cancel, &mut sink).await,
-            HostTarget::Ssh(c) => {
-                tokio::select! {
-                    r = crate::remote::exec(c, &step.command, timeout) => r.map(|o| {
-                        let mut text = o.stdout;
-                        if !o.stderr.is_empty() {
-                            if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
-                            text.push_str(&o.stderr);
+        match &node.kind {
+            NodeKind::Command { command, continue_on_error, timeout_secs } => {
+                let timeout = Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_STEP_TIMEOUT));
+                let mut sink = |chunk: &str| {
+                    upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
+                    progress("running", Some(chunk));
+                };
+                let res = exec_command(&plan.target, command, timeout, &mut cancel, &mut sink).await;
+                let ms = start.elapsed().as_millis() as u64;
+                let (code, ok) = match res {
+                    Ok(c) => (Some(c), c == 0),
+                    Err(e) => {
+                        upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, &format!("{e}\n")));
+                        (None, false)
+                    }
+                };
+                let status = if ok { "ok" } else { "failed" };
+                let mut output = String::new();
+                upd(&run, |r| {
+                    let s = &mut r.hosts[hi].steps[si];
+                    s.exit_code = code;
+                    s.duration_ms = ms;
+                    s.status = status.into();
+                    output = s.output.clone();
+                });
+                progress(status, None);
+                last = Some((ok, output));
+                cur = if ok {
+                    graph.next(&node.id, None)
+                } else if let Some(f) = graph.next(&node.id, Some(Branch::Fail)) {
+                    Some(f)
+                } else if *continue_on_error {
+                    graph.next(&node.id, None)
+                } else {
+                    host_ok = false;
+                    None
+                };
+            }
+            NodeKind::Condition { test, value, provider, agent_kind } => {
+                let mut answer = String::new();
+                let yes = match test {
+                    CondTest::ExitOk => last.as_ref().is_none_or(|l| l.0),
+                    CondTest::OutputContains => last.as_ref().is_some_and(|l| l.1.contains(value.as_str())),
+                    CondTest::Agent => {
+                        let prev = prev_output(&last);
+                        let req = AgentReq {
+                            provider_id: provider.clone(),
+                            kind: *agent_kind,
+                            prompt: condition_prompt(&value.replace(PREV_OUTPUT, &prev), &prev),
+                            model: None,
+                            cwd: agent_cwd(&plan.target),
+                            permission_mode: Some("plan".into()),
+                        };
+                        let mut sink = |chunk: &str| {
+                            upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
+                            progress("running", Some(chunk));
+                        };
+                        let timeout = Duration::from_secs(DEFAULT_STEP_TIMEOUT);
+                        match ask_agent(&agent, req, cancel.clone(), timeout, &mut sink).await.map(|a| (yes_no(&a), a)) {
+                            Ok((Some(y), a)) => {
+                                answer = a;
+                                y
+                            }
+                            Ok((None, a)) => {
+                                fail(crate::t!("the agent did not answer yes or no: {a}", "agent nie odpowiedział tak ani nie: {a}"));
+                                host_ok = false;
+                                break;
+                            }
+                            Err(e) => {
+                                fail(e);
+                                host_ok = false;
+                                break;
+                            }
                         }
-                        sink(&text);
-                        o.code
-                    }),
-                    _ = async { while !*cancel.borrow() { if cancel.changed().await.is_err() { std::future::pending::<()>().await; } } } => Err(crate::i18n::tr("cancelled", "anulowano").to_string()),
-                }
+                    }
+                };
+                let (branch, word) = if yes { (Branch::Yes, crate::i18n::tr("yes", "tak")) } else { (Branch::No, crate::i18n::tr("no", "nie")) };
+                upd(&run, |r| {
+                    let s = &mut r.hosts[hi].steps[si];
+                    s.status = "ok".into();
+                    s.output = if answer.is_empty() { word.into() } else { format!("{}{word}", s.output) };
+                    s.branch = Some(if yes { "yes" } else { "no" }.into());
+                    s.duration_ms = start.elapsed().as_millis() as u64;
+                });
+                progress("ok", None);
+                cur = graph.next(&node.id, Some(branch));
             }
-            HostTarget::Missing(e) => Err(e.clone()),
-        };
-        let ms = start.elapsed().as_millis() as u64;
-        let (code, ok) = match res {
-            Ok(c) => (Some(c), c == 0),
-            Err(e) => {
-                upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, &format!("{e}\n")));
-                (None, false)
+            NodeKind::Notify { title, body } => {
+                let prev = prev_output(&last);
+                let (title, body) = (title.replace(PREV_OUTPUT, &prev), body.replace(PREV_OUTPUT, &prev));
+                emit("automation-notify", json!({"run_id": run_id, "host": plan.label, "title": title, "body": body}));
+                upd(&run, |r| {
+                    let s = &mut r.hosts[hi].steps[si];
+                    s.status = "ok".into();
+                    s.output = if body.is_empty() { title.clone() } else { format!("{title}\n{body}") };
+                    s.duration_ms = start.elapsed().as_millis() as u64;
+                });
+                progress("ok", None);
+                cur = graph.next(&node.id, None);
             }
-        };
-        let status = if ok { "ok" } else { "failed" };
-        upd(&run, |r| {
-            let s = &mut r.hosts[hi].steps[si];
-            s.exit_code = code;
-            s.duration_ms = ms;
-            s.status = status.into();
-        });
-        progress(status, None);
-        if !ok && !step.continue_on_error {
-            host_ok = false;
+            NodeKind::Agent { prompt, model, permission, timeout_secs, provider, agent_kind } => {
+                let req = AgentReq {
+                    provider_id: provider.clone(),
+                    kind: *agent_kind,
+                    prompt: prompt.replace(PREV_OUTPUT, &prev_output(&last)),
+                    model: Some(model.clone()),
+                    cwd: agent_cwd(&plan.target),
+                    permission_mode: Some(permission.clone()),
+                };
+                let mut sink = |chunk: &str| {
+                    upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
+                    progress("running", Some(chunk));
+                };
+                let timeout = Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_STEP_TIMEOUT));
+                let res = ask_agent(&agent, req, cancel.clone(), timeout, &mut sink).await;
+                let ok = res.is_ok();
+                let status = if ok { "ok" } else { "failed" };
+                upd(&run, |r| {
+                    let s = &mut r.hosts[hi].steps[si];
+                    if let Err(e) = &res {
+                        append_output(&mut s.output, &format!("{e}\n"));
+                    }
+                    s.duration_ms = start.elapsed().as_millis() as u64;
+                    s.status = status.into();
+                });
+                progress(status, None);
+                last = Some((ok, res.unwrap_or_else(|e| e)));
+                cur = if ok {
+                    graph.next(&node.id, None)
+                } else if let Some(f) = graph.next(&node.id, Some(Branch::Fail)) {
+                    Some(f)
+                } else {
+                    host_ok = false;
+                    None
+                };
+            }
         }
     }
     // everything not reached is skipped
@@ -347,13 +813,14 @@ async fn run_host(
 async fn execute(
     run: Arc<Mutex<Run>>,
     plans: Vec<HostPlan>,
-    steps: Vec<Step>,
+    graph: Arc<Graph>,
     cancel: watch::Receiver<bool>,
     emit: Emit,
+    agent: AgentRunner,
 ) -> String {
     let run_id = run.lock().map(|r| r.id.clone()).unwrap_or_default();
     let tasks = plans.into_iter().enumerate().map(|(hi, p)| {
-        run_host(run_id.clone(), hi, p, steps.clone(), run.clone(), cancel.clone(), emit.clone())
+        run_host(run_id.clone(), hi, p, graph.clone(), run.clone(), cancel.clone(), emit.clone(), agent.clone())
     });
     let results = join_all(tasks).await;
     let status = if *cancel.borrow() {
@@ -370,21 +837,51 @@ async fn execute(
     status.to_string()
 }
 
+/// Fills `{{name}}` params into everything a node runs or compares.
+fn fill_graph(auto: &Automation, params: &HashMap<String, String>) -> Graph {
+    let nodes = auto
+        .nodes
+        .iter()
+        .cloned()
+        .map(|mut n| {
+            match &mut n.kind {
+                NodeKind::Command { command, .. } => *command = substitute(command, params),
+                NodeKind::Condition { value, .. } => *value = substitute(value, params),
+                NodeKind::Agent { prompt, .. } => *prompt = substitute(prompt, params),
+                NodeKind::Notify { title, body } => {
+                    *title = substitute(title, params);
+                    *body = substitute(body, params);
+                }
+            }
+            n
+        })
+        .collect();
+    Graph { nodes, edges: auto.edges.clone() }
+}
+
 fn start_run(app: &AppHandle, auto: &Automation, trigger: &str, params: &HashMap<String, String>) -> Result<String, String> {
-    if auto.steps.is_empty() {
-        return Err(crate::i18n::tr("automation has no steps", "automatyzacja nie ma kroków").into());
+    launch(app, auto, trigger, params, None).map(|(id, _)| id)
+}
+
+/// Starts a run in the background. `test`: run id for an editor test run (no history, no finished event).
+fn launch(
+    app: &AppHandle,
+    auto: &Automation,
+    trigger: &str,
+    params: &HashMap<String, String>,
+    test: Option<String>,
+) -> Result<(String, tauri::async_runtime::JoinHandle<Run>), String> {
+    let auto = migrate(auto.clone());
+    let graph = fill_graph(&auto, params);
+    if graph.next("trigger", None).is_none() {
+        return Err(crate::i18n::tr("no step is connected to the trigger", "żaden krok nie jest połączony z wyzwalaczem").into());
     }
     {
         let l = live().lock().map_err(|e| e.to_string())?;
-        if l.values().any(|x| x.automation_id == auto.id) {
+        if l.values().any(|x| x.automation_id == auto.id && x.test == test.is_some()) {
             return Err(crate::i18n::tr("this automation is already running", "ta automatyzacja już działa").into());
         }
     }
-    let steps: Vec<Step> = auto
-        .steps
-        .iter()
-        .map(|s| Step { command: substitute(&s.command, params), ..s.clone() })
-        .collect();
     let plans: Vec<HostPlan> = match &auto.target {
         Target::Local { cwd } => vec![HostPlan { label: "Lokalnie".into(), target: HostTarget::Local(cwd.clone()) }],
         Target::Ssh { conns } => {
@@ -403,35 +900,77 @@ fn start_run(app: &AppHandle, auto: &Automation, trigger: &str, params: &HashMap
                 .collect()
         }
     };
-    let run_id = uuid::Uuid::new_v4().to_string();
-    let run = Arc::new(Mutex::new(new_run(&run_id, auto, trigger, &plans, &steps)));
+    let graph = Arc::new(graph);
+    let is_test = test.is_some();
+    let run_id = test.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let multi = plans.len() > 1;
+    let run = Arc::new(Mutex::new(new_run(&run_id, &auto, trigger, &plans, &graph)));
     let (tx, rx) = watch::channel(false);
     live()
         .lock()
         .map_err(|e| e.to_string())?
-        .insert(run_id.clone(), Live { cancel: tx, run: run.clone(), automation_id: auto.id.clone() });
+        .insert(run_id.clone(), Live { cancel: tx, run: run.clone(), automation_id: auto.id.clone(), test: is_test });
     let a = app.clone();
+    let name = auto.name.clone();
     let emit: Emit = Arc::new(move |ev, payload| {
-        let _ = a.emit(ev, payload);
+        if ev == "automation-notify" {
+            notify(&a, &name, &payload, multi);
+        } else {
+            let _ = a.emit(ev, payload);
+        }
+    });
+    let a2 = app.clone();
+    let agent: AgentRunner = Arc::new(move |req, cancel, mut sink| {
+        let app = a2.clone();
+        Box::pin(async move { crate::providers::run_turn(&app, req, cancel, &mut *sink).await })
     });
     let app2 = app.clone();
     let name = auto.name.clone();
     let id2 = run_id.clone();
-    tauri::async_runtime::spawn(async move {
-        let status = execute(run.clone(), plans, steps, rx, emit.clone()).await;
-        let snapshot = run.lock().map(|r| r.clone());
-        if let Ok(r) = snapshot {
-            push_history(&app2, r);
+    let handle = tauri::async_runtime::spawn(async move {
+        let status = execute(run.clone(), plans, graph, rx, emit.clone(), agent).await;
+        let snapshot = run.lock().map(|r| r.clone()).unwrap_or_else(|e| e.into_inner().clone());
+        if !is_test {
+            push_history(&app2, snapshot.clone());
         }
         if let Ok(mut l) = live().lock() {
             l.remove(&id2);
         }
-        emit("automation-finished", json!({"run_id": id2, "status": status, "automation_name": name}));
+        if !is_test {
+            emit("automation-finished", json!({"run_id": id2, "status": status, "automation_name": name}));
+        }
+        snapshot
     });
-    Ok(run_id)
+    Ok((run_id, handle))
 }
 
-fn new_run(run_id: &str, auto: &Automation, trigger: &str, plans: &[HostPlan], steps: &[Step]) -> Run {
+/// System notification from a notify step; the host is added when the run has several.
+fn notify(app: &AppHandle, automation: &str, payload: &Value, multi: bool) {
+    use tauri_plugin_notification::NotificationExt;
+    let text = |k: &str| payload[k].as_str().unwrap_or_default().to_string();
+    let mut title = text("title");
+    if title.trim().is_empty() {
+        title = automation.to_string();
+    }
+    if multi {
+        title = format!("{title} · {}", text("host"));
+    }
+    let _ = app.notification().builder().title(title).body(text("body")).show();
+}
+
+/// Only `node_id` and what it needs: a one-step graph started from the trigger.
+fn single_node(mut auto: Automation, node_id: &str) -> Result<Automation, String> {
+    auto = migrate(auto);
+    auto.nodes.retain(|n| n.id == node_id);
+    if auto.nodes.is_empty() {
+        return Err(crate::i18n::tr("this step no longer exists", "ten krok już nie istnieje").into());
+    }
+    auto.edges = vec![Edge { from: "trigger".into(), to: node_id.into(), branch: None }];
+    Ok(auto)
+}
+
+fn new_run(run_id: &str, auto: &Automation, trigger: &str, plans: &[HostPlan], graph: &Graph) -> Run {
+    let order = graph.order();
     Run {
         id: run_id.to_string(),
         automation_id: auto.id.clone(),
@@ -444,16 +983,20 @@ fn new_run(run_id: &str, auto: &Automation, trigger: &str, plans: &[HostPlan], s
             .iter()
             .map(|p| HostRun {
                 target: p.label.clone(),
-                steps: steps
+                steps: order
                     .iter()
-                    .enumerate()
-                    .map(|(i, s)| StepRun {
-                        name: s.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("Krok {}", i + 1)),
-                        command: s.command.clone(),
-                        status: "pending".into(),
-                        exit_code: None,
-                        output: String::new(),
-                        duration_ms: 0,
+                    .map(|&i| {
+                        let n = &graph.nodes[i];
+                        StepRun {
+                            node_id: Some(n.id.clone()),
+                            name: node_label(n),
+                            command: node_summary(n),
+                            status: "pending".into(),
+                            exit_code: None,
+                            output: String::new(),
+                            duration_ms: 0,
+                            branch: None,
+                        }
                     })
                     .collect(),
             })
@@ -464,7 +1007,7 @@ fn new_run(run_id: &str, auto: &Automation, trigger: &str, plans: &[HostPlan], s
 fn all_runs(app: &AppHandle, limit: usize) -> Vec<Run> {
     let mut out: Vec<Run> = live()
         .lock()
-        .map(|l| l.values().filter_map(|x| x.run.lock().ok().map(|r| r.clone())).collect())
+        .map(|l| l.values().filter(|x| !x.test).filter_map(|x| x.run.lock().ok().map(|r| r.clone())).collect())
         .unwrap_or_default();
     out.sort_by(|a, b| b.started.cmp(&a.started));
     out.extend(load_history(app));
@@ -490,6 +1033,23 @@ pub fn automations_set(app: AppHandle, list: Vec<Automation>) -> Result<(), Stri
 pub fn automation_run(app: AppHandle, id: String, params: Option<HashMap<String, String>>) -> Result<String, String> {
     let auto = load_automations(&app).into_iter().find(|a| a.id == id).ok_or(crate::i18n::tr("automation not found", "nie znaleziono automatyzacji"))?;
     start_run(&app, &auto, "manual", &params.unwrap_or_default())
+}
+
+/// Editor test run of an unsaved draft (whole flow, or one step); resolves when it ends.
+#[tauri::command]
+pub async fn automation_test(
+    app: AppHandle,
+    draft: Automation,
+    node_id: Option<String>,
+    params: Option<HashMap<String, String>>,
+    run_id: String,
+) -> Result<Run, String> {
+    let auto = match node_id {
+        Some(id) => single_node(draft, &id)?,
+        None => draft,
+    };
+    let (_, handle) = launch(&app, &auto, "test", &params.unwrap_or_default(), Some(run_id))?;
+    handle.await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -669,24 +1229,241 @@ mod tests {
         Step { name: None, command: c.into(), continue_on_error: cont, timeout_secs: None }
     }
 
-    async fn run_local_auto(steps: Vec<Step>) -> Run {
-        let auto = Automation {
+    fn auto_with(steps: Vec<Step>, nodes: Vec<Node>, edges: Vec<Edge>) -> Automation {
+        Automation {
             id: "a".into(),
             name: "t".into(),
             description: None,
-            steps: steps.clone(),
+            steps,
+            nodes,
+            edges,
+            notes: vec![],
+            drawings: vec![],
             target: Target::Local { cwd: None },
             schedule: None,
             enabled: false,
             params: None,
-        };
+        }
+    }
+
+    /// Stand-in for the CLI: answers YES when the prompt mentions "hello", echoes other prompts.
+    fn fake_agent() -> AgentRunner {
+        Arc::new(|req: AgentReq, _cancel, mut sink: AgentSink| {
+            Box::pin(async move {
+                sink(AgentEvent::Account { id: "p1".into(), name: "Test".into() });
+                let result = if req.prompt.contains("YES or NO") {
+                    if req.prompt.contains("hello") { "YES" } else { "No." }.to_string()
+                } else {
+                    format!("got: {}", req.prompt)
+                };
+                sink(AgentEvent::Text { text: result.clone() });
+                sink(AgentEvent::Done { result, is_error: false, cost_usd: 0.0, duration_ms: 1 });
+                Ok(())
+            })
+        })
+    }
+
+    async fn run_auto(auto: Automation) -> Run {
+        let auto = migrate(auto);
+        let graph = Arc::new(fill_graph(&auto, &HashMap::new()));
         let plans = vec![HostPlan { label: "Lokalnie".into(), target: HostTarget::Local(None) }];
-        let run = Arc::new(Mutex::new(new_run("r", &auto, "manual", &plans, &steps)));
+        let run = Arc::new(Mutex::new(new_run("r", &auto, "manual", &plans, &graph)));
         let (_tx, rx) = watch::channel(false);
         let emit: Emit = Arc::new(|_, _| {});
-        execute(run.clone(), plans, steps, rx, emit).await;
+        execute(run.clone(), plans, graph, rx, emit, fake_agent()).await;
         let r = run.lock().unwrap().clone();
         r
+    }
+
+    /// v1 step list, run through the migration.
+    async fn run_local_auto(steps: Vec<Step>) -> Run {
+        run_auto(auto_with(steps, vec![], vec![])).await
+    }
+
+    fn cmd(id: &str, c: &str) -> Node {
+        Node { id: id.into(), name: None, x: 0.0, y: 0.0, kind: NodeKind::Command { command: c.into(), continue_on_error: false, timeout_secs: None } }
+    }
+
+    fn cond(id: &str, test: CondTest, value: &str) -> Node {
+        Node { id: id.into(), name: None, x: 0.0, y: 0.0, kind: NodeKind::Condition { test, value: value.into(), provider: None, agent_kind: None } }
+    }
+
+    fn edge(from: &str, to: &str, branch: Option<Branch>) -> Edge {
+        Edge { from: from.into(), to: to.into(), branch }
+    }
+
+    fn status_of<'a>(r: &'a Run, id: &str) -> &'a StepRun {
+        r.hosts[0].steps.iter().find(|s| s.node_id.as_deref() == Some(id)).unwrap()
+    }
+
+    #[test]
+    fn migrates_steps_to_a_chain() {
+        let a = migrate(auto_with(vec![step("echo a", false), step("echo b", true)], vec![], vec![]));
+        assert!(a.steps.is_empty());
+        assert_eq!(a.nodes.len(), 2);
+        assert_eq!(a.edges.len(), 2);
+        assert_eq!((a.edges[0].from.as_str(), a.edges[0].to.as_str()), ("trigger", "n1"));
+        assert_eq!((a.edges[1].from.as_str(), a.edges[1].to.as_str()), ("n1", "n2"));
+        assert!(matches!(&a.nodes[1].kind, NodeKind::Command { continue_on_error: true, .. }));
+        assert!(a.nodes[1].x > a.nodes[0].x);
+        // a v1 file parses and re-serializes as v2
+        let v1 = r#"[{"id":"x","name":"n","steps":[{"command":"ls","continue_on_error":false}],"target":{"kind":"local"},"enabled":false}]"#;
+        let list: Vec<Automation> = serde_json::from_str(v1).unwrap();
+        let v2 = serde_json::to_string(&migrate(list[0].clone())).unwrap();
+        assert!(v2.contains(r#""kind":"command""#) && !v2.contains("steps"));
+        let back: Automation = serde_json::from_str(&v2).unwrap();
+        assert_eq!(back.nodes.len(), 1);
+    }
+
+    #[test]
+    fn parses_what_the_editor_saves() {
+        // payload captured from the canvas editor
+        let json = r#"[{"id":"a1","name":"n","target":{"kind":"local"},"schedule":{"kind":"daily","time":"03:00"},"enabled":true,
+            "nodes":[{"id":"n1","name":"Usage","x":340,"y":3,"kind":"command","command":"docker system df","continue_on_error":true},
+                     {"id":"c","x":1020,"y":6.5,"kind":"condition","test":"exit_ok","value":""},
+                     {"id":"y","x":1360,"y":-57,"kind":"command","command":"echo yes","continue_on_error":false}],
+            "edges":[{"from":"trigger","to":"n1"},{"from":"n1","to":"c"},{"from":"c","to":"y","branch":"yes"}],
+            "drawings":[{"id":"d1","kind":"pen","x":10,"y":20,"w":30,"h":5,"points":[[0,0],[30,5]]},{"id":"d2","kind":"text","x":0,"y":0,"w":160,"h":32,"text":"hi"}]}]"#;
+        let list: Vec<Automation> = serde_json::from_str(json).unwrap();
+        // drawings survive a save untouched
+        let back = serde_json::to_value(&list[0]).unwrap();
+        assert_eq!(back["drawings"][0]["points"][1][0], 30);
+        assert_eq!(back["drawings"][1]["text"], "hi");
+        let g = fill_graph(&list[0], &HashMap::new());
+        assert_eq!(g.next("trigger", None), Some(0));
+        assert_eq!(g.next("c", Some(Branch::Yes)), Some(2));
+        assert_eq!(g.next("c", Some(Branch::No)), None);
+    }
+
+    #[tokio::test]
+    async fn condition_takes_a_branch() {
+        let nodes = vec![cmd("a", "echo hello"), cond("c", CondTest::OutputContains, "hell"), cmd("y", "echo yes"), cmd("n", "echo no")];
+        let edges = vec![edge("trigger", "a", None), edge("a", "c", None), edge("c", "y", Some(Branch::Yes)), edge("c", "n", Some(Branch::No))];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(status_of(&r, "c").branch.as_deref(), Some("yes"));
+        assert_eq!(status_of(&r, "y").status, "ok");
+        assert_eq!(status_of(&r, "n").status, "skipped");
+        assert_eq!(r.status, "ok");
+    }
+
+    #[tokio::test]
+    async fn notify_sends_and_continues() {
+        let note = Node { id: "m".into(), name: None, x: 0.0, y: 0.0, kind: NodeKind::Notify { title: "Done".into(), body: "all good".into() } };
+        let nodes = vec![cmd("a", "false"), note, cond("c", CondTest::ExitOk, ""), cmd("y", "echo yes"), cmd("n", "echo no")];
+        let edges = vec![
+            edge("trigger", "a", None),
+            edge("a", "m", Some(Branch::Fail)),
+            edge("m", "c", None),
+            edge("c", "y", Some(Branch::Yes)),
+            edge("c", "n", Some(Branch::No)),
+        ];
+        let auto = migrate(auto_with(vec![], nodes, edges));
+        let graph = Arc::new(fill_graph(&auto, &HashMap::new()));
+        let plans = vec![HostPlan { label: "Lokalnie".into(), target: HostTarget::Local(None) }];
+        let run = Arc::new(Mutex::new(new_run("r", &auto, "manual", &plans, &graph)));
+        let (_tx, rx) = watch::channel(false);
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sent2 = sent.clone();
+        let emit: Emit = Arc::new(move |ev, p| {
+            if ev == "automation-notify" {
+                sent2.lock().unwrap().push(p);
+            }
+        });
+        execute(run.clone(), plans, graph, rx, emit, fake_agent()).await;
+        let r = run.lock().unwrap().clone();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["title"], "Done");
+        assert_eq!(status_of(&r, "m").status, "ok");
+        // the condition still reads the failed command, not the notification
+        assert_eq!(status_of(&r, "n").status, "ok");
+        assert_eq!(status_of(&r, "y").status, "skipped");
+    }
+
+    fn agent(id: &str, prompt: &str) -> Node {
+        Node {
+            id: id.into(),
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            kind: NodeKind::Agent {
+                prompt: prompt.into(),
+                model: String::new(),
+                permission: "acceptEdits".into(),
+                timeout_secs: None,
+                provider: None,
+                agent_kind: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_reads_the_previous_output() {
+        let nodes = vec![cmd("a", "echo hello"), agent("g", "Summarize: {{prev.output}}")];
+        let edges = vec![edge("trigger", "a", None), edge("a", "g", None)];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        let g = status_of(&r, "g");
+        assert_eq!(g.status, "ok");
+        assert!(g.output.contains("got: Summarize: hello"), "{}", g.output);
+    }
+
+    #[tokio::test]
+    async fn agent_condition_takes_a_branch() {
+        let ask = |id: &str| Node {
+            id: id.into(),
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            kind: NodeKind::Condition { test: CondTest::Agent, value: "Did it greet?".into(), provider: None, agent_kind: None },
+        };
+        for (echo, taken, skipped) in [("echo hello", "y", "n"), ("echo bye", "n", "y")] {
+            let nodes = vec![cmd("a", echo), ask("c"), cmd("y", "echo yes"), cmd("n", "echo no")];
+            let edges = vec![edge("trigger", "a", None), edge("a", "c", None), edge("c", "y", Some(Branch::Yes)), edge("c", "n", Some(Branch::No))];
+            let r = run_auto(auto_with(vec![], nodes, edges)).await;
+            assert_eq!(status_of(&r, taken).status, "ok", "{echo}");
+            assert_eq!(status_of(&r, skipped).status, "skipped", "{echo}");
+        }
+    }
+
+    #[test]
+    fn reads_yes_or_no() {
+        assert_eq!(yes_no("YES"), Some(true));
+        assert_eq!(yes_no("No."), Some(false));
+        assert_eq!(yes_no("Tak"), Some(true));
+        assert_eq!(yes_no("After checking the log, the answer is NO"), Some(false));
+        assert_eq!(yes_no("maybe"), None);
+        assert_eq!(yes_no(""), None);
+    }
+
+    #[tokio::test]
+    async fn single_node_runs_alone() {
+        let nodes = vec![cmd("a", "echo first"), cmd("b", "echo second")];
+        let edges = vec![edge("trigger", "a", None), edge("a", "b", None)];
+        let only = single_node(auto_with(vec![], nodes, edges), "b").unwrap();
+        let r = run_auto(only).await;
+        assert_eq!(r.hosts[0].steps.len(), 1);
+        assert!(status_of(&r, "b").output.contains("second"));
+        assert!(single_node(auto_with(vec![], vec![], vec![]), "x").is_err());
+    }
+
+    #[tokio::test]
+    async fn fail_edge_handles_a_failure() {
+        let nodes = vec![cmd("a", "false"), cmd("ok", "echo next"), cmd("f", "echo recover"), cond("c", CondTest::ExitOk, "")];
+        let edges = vec![edge("trigger", "a", None), edge("a", "ok", None), edge("a", "f", Some(Branch::Fail))];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(status_of(&r, "a").status, "failed");
+        assert_eq!(status_of(&r, "f").status, "ok");
+        assert_eq!(status_of(&r, "ok").status, "skipped");
+        assert_eq!(status_of(&r, "c").status, "skipped"); // not connected
+        assert_eq!(r.status, "ok");
+    }
+
+    #[tokio::test]
+    async fn loop_is_stopped() {
+        let nodes = vec![cmd("a", "true"), cmd("b", "true")];
+        let edges = vec![edge("trigger", "a", None), edge("a", "b", None), edge("b", "a", None)];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(r.status, "failed");
     }
 
     #[tokio::test]

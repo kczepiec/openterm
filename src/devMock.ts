@@ -6,7 +6,7 @@ let mockVault: { id: string; name: string; kind: string; username?: string; note
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 
-type MockAsk = { request: string; agentId: string; chatId: string; tool: string; input: Record<string, unknown>; risk: { level: string; reasons: string[]; host: string | null }; suggest: string | null; cwd: string | null };
+type MockAsk = { request: string; agentId: string; chatId: string; tool: string; input: Record<string, unknown>; risk: { level: string; reasons: string[]; host: string | null }; suggest: string[] | null; cwd: string | null };
 const mockAsked = new Map<string, MockAsk>();
 const mockAudit: Record<string, unknown>[] = [];
 
@@ -19,11 +19,10 @@ function mockApproval(command: string, tool = "Bash", at?: { id: string; agentId
   const high = /(^|[;&| ])(rm|sudo|dd|reboot)\b|--force|reset --hard/.test(command);
   const host = /\bssh\s+(?:-\S+\s+)*(?:\S+@)?([\w.-]+)/.exec(command)?.[1] ?? null;
   const reasons = [...(/\brm\b/.test(command) ? ["deletes files"] : []), ...(host ? ["remote host"] : []), ...(/git push/.test(command) && !high ? ["pushes code"] : [])];
-  const first = command.trim().split(/\s+/);
   const ask: MockAsk = {
     request: crypto.randomUUID(), agentId: chat.agentId ?? "", chatId: chat.id, tool, input: tool === "Bash" ? { command } : { file_path: command, old_string: "a", new_string: "b" },
     risk: { level: high ? "high" : host || reasons.length ? "medium" : "low", reasons, host },
-    suggest: high || host || /[;&|]/.test(command) ? null : tool === "Bash" ? `Bash(${["git", "npm", "docker"].includes(first[0]) && first[1] ? first.slice(0, 2).join(" ") : first[0]}:*)` : tool,
+    suggest: high || host ? null : tool === "Bash" ? [...new Set(command.split(/\s*(?:&&|\|\||;|\|)\s*/).map((c) => c.trim().split(/\s+/)).map((w) => `Bash(${["git", "npm", "docker"].includes(w[0]) && w[1] ? w.slice(0, 2).join(" ") : w[0]}:*)`))] : [tool],
     cwd: "/Users/demo/Projects/openterm",
   };
   mockAsked.set(ask.request, ask);

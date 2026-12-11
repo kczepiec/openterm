@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, FilePen, Plug, ShieldAlert, ShieldCheck, ShieldQuestion, SquareTerminal, X } from "lucide-react";
+import { Check, FilePen, Pencil, Plug, ShieldAlert, ShieldCheck, ShieldQuestion, SquareTerminal, X } from "lucide-react";
 import { useT } from "../i18n";
 import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
-import { ASK_TOOL, enterAllows, isRefused } from "./approvalState";
+import { ASK_TOOL, enterAllows, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
 import { QuestionBox } from "./QuestionBox";
 import "./ApprovalBox.css";
 
@@ -55,7 +55,10 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
   const t = useT();
   const box = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<"ask" | "always" | "deny">("ask");
-  const [pattern, setPattern] = useState(item.suggest ?? "");
+  const offered = suggestList(item.suggest);
+  const [pattern, setPattern] = useState(offered.join(", "));
+  const edited = parsePatterns(pattern);
+  const editedOk = edited.length > 0 && !edited.some(isRefused);
   const [reason, setReason] = useState("");
   const open = item.state === "pending";
   const waitingSlot = open && isHeld(item.request);
@@ -71,7 +74,7 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
   if (!open) {
     const done = {
       allowed: [Check, t("agents.apvAllowed")],
-      always: [ShieldCheck, t("agents.apvAlways", { pattern: item.suggest ?? "" })],
+      always: [ShieldCheck, t("agents.apvAlways", { pattern: (item.saved ?? suggestList(item.suggest)).map(patternLabel).join(", ") })],
       denied: [X, item.reason ? t("agents.apvDeniedWhy", { reason: item.reason }) : t("agents.apvDenied")],
       stopped: [X, t("agents.apvStopped")],
     }[item.state as "allowed" | "always" | "denied" | "stopped"];
@@ -86,7 +89,7 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
 
   const allow = () => answerApproval(chatId, item.request, "allowed");
   const deny = () => answerApproval(chatId, item.request, "denied", { reason: reason.trim() || undefined });
-  const always = () => answerApproval(chatId, item.request, "always", { pattern: pattern.trim() });
+  const always = (patterns: string[]) => answerApproval(chatId, item.request, "always", { patterns });
   const RiskIcon = item.risk === "high" ? ShieldAlert : ShieldQuestion;
 
   return (
@@ -112,9 +115,9 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
         : mode === "always" ? (
           <div className="apv-row">
             <input className="apv-input mono" value={pattern} spellCheck={false} autoFocus onChange={(e) => setPattern(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && !isRefused(pattern.trim())) always(); if (e.key === "Escape") { e.stopPropagation(); setMode("ask"); } }} />
+              onKeyDown={(e) => { if (e.key === "Enter" && editedOk) always(edited); if (e.key === "Escape") { e.stopPropagation(); setMode("ask"); } }} />
             <button className="btn sm ghost" onClick={() => setMode("ask")}>{t("agents.apvBack")}</button>
-            <button className="btn sm primary" disabled={isRefused(pattern.trim())} onClick={always}>{t("agents.apvSave")}</button>
+            <button className="btn sm primary" disabled={!editedOk} onClick={() => always(edited)}>{t("agents.apvSave")}</button>
           </div>
         ) : mode === "deny" ? (
           <div className="apv-row">
@@ -126,9 +129,16 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
         ) : (
           <div className="apv-row">
             <button className="btn sm ghost" onClick={() => setMode("deny")} title="Esc">{t("agents.apvDeny")}</button>
-            <span className="grow" />
-            {item.suggest && <button className="btn sm ghost" onClick={() => setMode("always")}>{t("agents.apvAlwaysBtn")}</button>}
+            {offered.length > 0 && <button className="btn sm ghost apv-edit" onClick={() => setMode("always")} title={t("agents.apvEditTip")} aria-label={t("agents.apvEditTip")}><Pencil size={12} /></button>}
+            <span className="apv-acts">
+            {offered.length > 0 && <>
+              <button className="btn sm apv-always" onClick={() => always(offered)} title={t("agents.apvAlwaysTip", { patterns: offered.join(", ") })}>
+                <ShieldCheck size={13} />{t("agents.apvAlwaysBtn")}
+                {offered.map((p) => <code key={p}>{patternLabel(p)}</code>)}
+              </button>
+            </>}
             <button className="btn sm primary" onClick={allow} title={item.risk === "high" ? undefined : "Enter"}>{t("agents.apvOnce")}</button>
+            </span>
           </div>
         )}
     </div>

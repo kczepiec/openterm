@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ApprovalItem, Chat } from "./agentChat";
+import { patternLabel, parsePatterns, saveAllows, suggestList } from "./approvalState";
 import { applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
@@ -98,5 +99,41 @@ describe("agent questions", () => {
     const out = applyAnswer([chat("c", [ask])], "c", "r", "answered", undefined, { "Tea or coffee?": "Tea" });
     expect(out[0].items[0]).toMatchObject({ state: "answered", answers: { "Tea or coffee?": "Tea" } });
     expect((closeStale([chat("c", [ask])])[0].items[0] as ApprovalItem).state).toBe("stopped");
+  });
+});
+
+describe("always allow, several patterns", () => {
+  it("offers every pattern of a compound command, and old single strings", () => {
+    expect(suggestList(["Bash(cd:*)", "Bash(git pull:*)", "Bash(tail:*)", "Bash(cd:*)"])).toEqual(["Bash(cd:*)", "Bash(git pull:*)", "Bash(tail:*)"]);
+    expect(suggestList("Bash(git push:*)")).toEqual(["Bash(git push:*)"]);
+    expect(suggestList(undefined)).toEqual([]);
+    expect(suggestList(null)).toEqual([]);
+    // one refused pattern: nothing is offered
+    expect(suggestList(["Bash(ls:*)", "Bash(rm:*)"])).toEqual([]);
+    expect(suggestList(["Bash(ls:*)", "Bash(find:*)"])).toEqual([]);
+  });
+
+  it("shows Bash patterns by their command", () => {
+    expect(patternLabel("Bash(git pull:*)")).toBe("git pull");
+    expect(patternLabel("Edit")).toBe("Edit");
+    expect(patternLabel("mcp__a__b")).toBe("mcp__a__b");
+  });
+
+  it("reads the edited field back into patterns", () => {
+    expect(parsePatterns(" Bash(git pull:*), Bash(tail:*),, Bash(tail:*) ")).toEqual(["Bash(git pull:*)", "Bash(tail:*)"]);
+    expect(parsePatterns("")).toEqual([]);
+  });
+
+  it("saves all patterns on the agent, or none when one is refused", () => {
+    const r = saveAllows([agent("x")], [chat("c", [], "x")], "c", ["Bash(cd:*)", "Bash(git pull:*)"]);
+    expect(r!.agents[0].allow).toEqual(["Bash(cd:*)", "Bash(git pull:*)"]);
+    expect(saveAllows([agent("x")], [chat("c", [], "x")], "c", ["Bash(cd:*)", "Bash(rm:*)"])).toBeNull();
+    expect(saveAllows([agent("x")], [chat("c", [], "x")], "c", [])).toBeNull();
+    for (const p of ["Bash(nohup:*)", "Bash(timeout:*)", "Bash(watch:*)"]) expect(isRefused(p), p).toBe(true);
+  });
+
+  it("keeps the saved patterns on the answered question", () => {
+    const out = applyAnswer([chat("c", [q("a")])], "c", "a", "always", undefined, undefined, ["Bash(cd:*)", "Bash(tail:*)"]);
+    expect(out[0].items[0]).toMatchObject({ state: "always", saved: ["Bash(cd:*)", "Bash(tail:*)"] });
   });
 });

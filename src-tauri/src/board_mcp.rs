@@ -40,13 +40,13 @@ const TEAM_MAX_ASKS: u32 = 12;
 /// Longest reply handed back to the orchestrator, in characters.
 const ANSWER_MAX_CHARS: usize = 8_000;
 
-/// The user's answer to an approval question: decision, reason, the "Always allow" pattern saved,
+/// The user's answer to an approval question: decision, reason, the "Always allow" patterns saved,
 /// and for an `AskUserQuestion` the checked answers (question text -> answer).
 #[derive(Default)]
 struct Answer {
     decision: String,
     reason: Option<String>,
-    pattern: Option<String>,
+    patterns: Vec<String>,
     answers: Option<Map<String, Value>>,
 }
 
@@ -238,20 +238,35 @@ fn pattern_rule(p: &str) -> Option<Value> {
     })
 }
 
-/// The pattern sent with an answer, kept only when its rule is for the tool the question is about:
-/// an answer to a Write question can't add a Bash rule.
-fn pattern_for(tool: &str, pattern: Option<String>) -> Option<String> {
-    pattern.filter(|p| pattern_rule(p).is_some_and(|r| r["toolName"] == tool))
+/// Most patterns one answer may save: one per part of a compound command.
+const MAX_PATTERNS: usize = 16;
+
+/// The patterns sent with an answer, kept only when every one is valid and its rule is for the tool
+/// the question is about (an answer to a Write question can't add a Bash rule); otherwise none.
+fn patterns_for(tool: &str, patterns: Vec<String>) -> Vec<String> {
+    let fits = |p: &String| pattern_rule(p).is_some_and(|r| r["toolName"] == tool);
+    if patterns.len() > MAX_PATTERNS || !patterns.iter().all(fits) {
+        return vec![];
+    }
+    let mut out: Vec<String> = vec![];
+    for p in patterns {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// The prompt tool's answer as Claude reads it: one JSON text, the input passed back unchanged.
-/// "always" with a valid pattern also adds it as a session rule, so Claude's own matcher applies it
-/// for the rest of the turn (later turns get it through `--allowedTools`).
-fn approve_answer(decision: &str, input: &Value, reason: Option<&str>, pattern: Option<&str>) -> String {
+/// "always" with valid patterns also adds them as session rules, so Claude's own matcher applies them
+/// for the rest of the turn (later turns get them through `--allowedTools`). One invalid pattern and
+/// none is added: a plain allow.
+fn approve_answer(decision: &str, input: &Value, reason: Option<&str>, patterns: &[String]) -> String {
+    let rules: Option<Vec<Value>> = patterns.iter().map(|p| pattern_rule(p)).collect();
     let v = match decision {
-        "always" => match pattern.and_then(pattern_rule) {
-            Some(rule) => json!({ "behavior": "allow", "updatedInput": input, "updatedPermissions": [
-                { "type": "addRules", "rules": [rule], "behavior": "allow", "destination": "session" }
+        "always" => match rules.filter(|r| !r.is_empty()) {
+            Some(rules) => json!({ "behavior": "allow", "updatedInput": input, "updatedPermissions": [
+                { "type": "addRules", "rules": rules, "behavior": "allow", "destination": "session" }
             ] }),
             None => json!({ "behavior": "allow", "updatedInput": input }),
         },
@@ -295,14 +310,14 @@ fn ask_summary(answers: &Map<String, Value>) -> String {
     answers.iter().map(|(q, a)| format!("{} = {}", cut(q, 120), cut(a.as_str().unwrap_or(""), 200))).collect::<Vec<_>>().join("\n")
 }
 
-/// The user's answer to an `approval-request`: allowed, always, denied or answered. `pattern` is the
-/// "Always allow" pattern the page saved; it is checked again in `approve_answer`. `answers` only
-/// count for an `AskUserQuestion` request and are checked against its questions.
+/// The user's answer to an `approval-request`: allowed, always, denied or answered. `patterns` are the
+/// "Always allow" patterns the page saved; they are checked again here and in `approve_answer`.
+/// `answers` only count for an `AskUserQuestion` request and are checked against its questions.
 #[tauri::command]
-pub fn approval_reply(app: AppHandle, request: String, decision: String, reason: Option<String>, pattern: Option<String>, answers: Option<Value>) {
+pub fn approval_reply(app: AppHandle, request: String, decision: String, reason: Option<String>, patterns: Option<Vec<String>>, answers: Option<Value>) {
     if let Some(p) = app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&request) {
         let answers = if p.tool == ASK_TOOL { ask_answers(&p.input, answers) } else { None };
-        let _ = p.tx.send(Answer { decision, reason, pattern: pattern_for(&p.tool, pattern), answers });
+        let _ = p.tx.send(Answer { decision, reason, patterns: patterns_for(&p.tool, patterns.unwrap_or_default()), answers });
     }
 }
 
@@ -456,7 +471,7 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     let input = args.get("input").cloned().unwrap_or(json!({}));
     let risk = crate::approval::classify(&tool, &input);
     let ask = tool == ASK_TOOL;
-    let suggest = if ask { None } else { crate::approval::suggest_pattern(&tool, &input, &risk) };
+    let suggest = if ask { vec![] } else { crate::approval::suggest_patterns(&tool, &input, &risk) };
     let request = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
     app.state::<BoardMcpState>().approvals.lock().unwrap().insert(request.clone(), Pending { token: token.into(), chat_id: run.chat_id.clone(), tool: tool.clone(), input: input.clone(), tx });
@@ -496,7 +511,7 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     }
     *logged_reason.lock().unwrap() = a.reason.clone();
     log.finish(&a.decision);
-    approve_answer(&a.decision, &input, a.reason.as_deref(), a.pattern.as_deref())
+    approve_answer(&a.decision, &input, a.reason.as_deref(), &a.patterns)
 }
 
 /// An orchestrator's question to a team member: shown to the page, which runs the member and sends
@@ -623,15 +638,15 @@ mod tests {
     #[test]
     fn answers() {
         let input = json!({ "command": "ls", "n": 1 });
-        let a: Value = serde_json::from_str(&approve_answer("allowed", &input, None, None)).unwrap();
+        let a: Value = serde_json::from_str(&approve_answer("allowed", &input, None, &[])).unwrap();
         assert_eq!(a, json!({ "behavior": "allow", "updatedInput": input }));
-        let a: Value = serde_json::from_str(&approve_answer("always", &input, None, None)).unwrap();
+        let a: Value = serde_json::from_str(&approve_answer("always", &input, None, &[])).unwrap();
         assert_eq!(a["behavior"], "allow");
-        let d: Value = serde_json::from_str(&approve_answer("denied", &input, None, None)).unwrap();
+        let d: Value = serde_json::from_str(&approve_answer("denied", &input, None, &[])).unwrap();
         assert_eq!(d, json!({ "behavior": "deny", "message": "The user denied this." }));
-        let d: Value = serde_json::from_str(&approve_answer("denied", &input, Some("not on prod"), None)).unwrap();
+        let d: Value = serde_json::from_str(&approve_answer("denied", &input, Some("not on prod"), &[])).unwrap();
         assert_eq!(d["message"], "The user denied this: not on prod");
-        let s: Value = serde_json::from_str(&approve_answer("stopped", &input, None, None)).unwrap();
+        let s: Value = serde_json::from_str(&approve_answer("stopped", &input, None, &[])).unwrap();
         assert_eq!(s, json!({ "behavior": "deny", "message": "Stopped." }));
     }
 
@@ -648,35 +663,56 @@ mod tests {
         assert_eq!(pattern_rule(""), None);
     }
 
+    fn v(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
     fn the_pattern_must_fit_the_request() {
-        assert_eq!(pattern_for("Write", Some("Write".into())), Some("Write".into()));
-        assert_eq!(pattern_for("Bash", Some("Bash(npm test:*)".into())), Some("Bash(npm test:*)".into()));
-        assert_eq!(pattern_for("mcp__s__t", Some("mcp__s__t".into())), Some("mcp__s__t".into()));
+        assert_eq!(patterns_for("Write", v(&["Write"])), v(&["Write"]));
+        assert_eq!(patterns_for("Bash", v(&["Bash(npm test:*)"])), v(&["Bash(npm test:*)"]));
+        assert_eq!(patterns_for("mcp__s__t", v(&["mcp__s__t"])), v(&["mcp__s__t"]));
         // a Write question answered with a Bash rule, or another tool's rule: no session rule
-        assert_eq!(pattern_for("Write", Some("Bash(npm:*)".into())), None);
-        assert_eq!(pattern_for("Bash", Some("Write".into())), None);
-        assert_eq!(pattern_for("mcp__s__t", Some("mcp__s__other".into())), None);
-        assert_eq!(pattern_for("Write", Some("Bash(rm:*)".into())), None);
-        assert_eq!(pattern_for("Write", None), None);
+        assert!(patterns_for("Write", v(&["Bash(npm:*)"])).is_empty());
+        assert!(patterns_for("Bash", v(&["Write"])).is_empty());
+        assert!(patterns_for("mcp__s__t", v(&["mcp__s__other"])).is_empty());
+        assert!(patterns_for("Write", v(&["Bash(rm:*)"])).is_empty());
+        assert!(patterns_for("Write", vec![]).is_empty());
+    }
+
+    #[test]
+    fn several_patterns_all_or_none() {
+        assert_eq!(patterns_for("Bash", v(&["Bash(cd:*)", "Bash(git pull:*)", "Bash(tail:*)", "Bash(cd:*)"])), v(&["Bash(cd:*)", "Bash(git pull:*)", "Bash(tail:*)"]));
+        // one refused or foreign pattern drops them all
+        assert!(patterns_for("Bash", v(&["Bash(git pull:*)", "Bash(rm:*)"])).is_empty());
+        assert!(patterns_for("Bash", v(&["Bash(git pull:*)", "Write"])).is_empty());
+        assert!(patterns_for("Bash", v(&["Bash(ls:*)", "Bash(ls:*)\nBash(rm:*)"])).is_empty());
+        assert!(patterns_for("Bash", (0..17).map(|i| format!("Bash(c{i}:*)")).collect()).is_empty());
+        let input = json!({ "command": "cd x && git pull | tail -3" });
+        let a: Value = serde_json::from_str(&approve_answer("always", &input, None, &v(&["Bash(cd:*)", "Bash(git pull:*)", "Bash(tail:*)"]))).unwrap();
+        assert_eq!(a["updatedPermissions"], json!([{ "type": "addRules", "rules": [
+            { "toolName": "Bash", "ruleContent": "cd:*" }, { "toolName": "Bash", "ruleContent": "git pull:*" }, { "toolName": "Bash", "ruleContent": "tail:*" },
+        ], "behavior": "allow", "destination": "session" }]));
+        let a: Value = serde_json::from_str(&approve_answer("always", &input, None, &v(&["Bash(cd:*)", "Bash(sudo:*)"]))).unwrap();
+        assert_eq!(a, json!({ "behavior": "allow", "updatedInput": input }));
     }
 
     #[test]
     fn always_carries_the_session_rule() {
         let input = json!({ "file_path": "a.txt" });
-        let a: Value = serde_json::from_str(&approve_answer("always", &input, None, Some("Write"))).unwrap();
+        let a: Value = serde_json::from_str(&approve_answer("always", &input, None, &v(&["Write"]))).unwrap();
         assert_eq!(a, json!({ "behavior": "allow", "updatedInput": input, "updatedPermissions": [
             { "type": "addRules", "rules": [{ "toolName": "Write" }], "behavior": "allow", "destination": "session" }
         ] }));
         // an invalid or missing pattern never widens anything: a plain allow
-        for p in [None, Some("Bash(rm:*)"), Some("nonsense")] {
-            let a: Value = serde_json::from_str(&approve_answer("always", &input, None, p)).unwrap();
+        for p in [v(&[]), v(&["Bash(rm:*)"]), v(&["nonsense"])] {
+            let a: Value = serde_json::from_str(&approve_answer("always", &input, None, &p)).unwrap();
             assert_eq!(a, json!({ "behavior": "allow", "updatedInput": input }), "{p:?}");
         }
         // only "always" adds a rule
-        let a: Value = serde_json::from_str(&approve_answer("allowed", &input, None, Some("Write"))).unwrap();
+        let a: Value = serde_json::from_str(&approve_answer("allowed", &input, None, &v(&["Write"]))).unwrap();
         assert!(a.get("updatedPermissions").is_none());
-        let d: Value = serde_json::from_str(&approve_answer("denied", &input, None, Some("Write"))).unwrap();
+        let d: Value = serde_json::from_str(&approve_answer("denied", &input, None, &v(&["Write"]))).unwrap();
         assert_eq!(d["behavior"], "deny");
     }
 

@@ -13,9 +13,11 @@ export function closeStale(chats: Chat[]): Chat[] {
     : c));
 }
 
-export function applyAnswer(chats: Chat[], chatId: string, request: string, state: ApprovalItem["state"], reason?: string, answers?: Record<string, string>): Chat[] {
+/** `saved`: the "Always allow" patterns saved with the answer. */
+export function applyAnswer(chats: Chat[], chatId: string, request: string, state: ApprovalItem["state"], reason?: string, answers?: Record<string, string>, saved?: string[]): Chat[] {
   return chats.map((c) => (c.id !== chatId ? c : {
-    ...c, items: c.items.map((i) => (isQuestion(i) && i.request === request ? { ...i, state, ...(reason ? { reason } : {}), ...(answers ? { answers } : {}) } : i)),
+    ...c, items: c.items.map((i) => (isQuestion(i) && i.request === request
+      ? { ...i, state, ...(reason ? { reason } : {}), ...(answers ? { answers } : {}), ...(saved?.length ? { saved } : {}) } : i)),
   }));
 }
 
@@ -63,7 +65,8 @@ export function askAnswers(qs: AskQuestion[], picks: AskPick[]): Record<string, 
 }
 
 /** Words never saved as "Always allow": they would allow anything. Mirrors approval.rs. */
-const REFUSED = ["rm", "sudo", "doas", "su", "ssh", "scp", "sh", "bash", "zsh", "eval", "xargs", "env", "dd"];
+const REFUSED = ["rm", "sudo", "doas", "su", "ssh", "scp", "sh", "bash", "zsh", "eval", "xargs", "env", "dd",
+  "nohup", "timeout", "nice", "time", "command", "exec", "find", "stdbuf", "watch"];
 const NAME = /^[A-Za-z0-9_-]+$/;
 
 /** True for a pattern Claude must not be given: anything but `Bash(<cmd>:*)`, the edit tools or one MCP tool. */
@@ -90,6 +93,30 @@ export function saveAllow(agents: Agent[], chats: Chat[], chatId: string, patter
     return { agents: agents.map((a) => (a.id === chat.agentId ? { ...a, allow: add(a.allow) } : a)), chats };
   }
   return { agents, chats: chats.map((c) => (c.id === chatId ? { ...c, allow: add(c.allow) } : c)) };
+}
+
+/** Saves several patterns at once (one per part of a compound command); null when any is refused. */
+export function saveAllows(agents: Agent[], chats: Chat[], chatId: string, patterns: string[]): { agents: Agent[]; chats: Chat[] } | null {
+  if (!patterns.length || patterns.some(isRefused)) return null;
+  let out: { agents: Agent[]; chats: Chat[] } | null = { agents, chats };
+  for (const p of patterns) out = out && saveAllow(out.agents, out.chats, chatId, p);
+  return out;
+}
+
+/** The patterns a question offers for "Always allow": old items kept one string. None when any is refused. */
+export function suggestList(suggest: string | string[] | undefined | null): string[] {
+  const list = suggest == null ? [] : typeof suggest === "string" ? [suggest] : suggest;
+  return list.some(isRefused) ? [] : [...new Set(list)];
+}
+
+/** A pattern as the button shows it: `Bash(git pull:*)` reads `git pull`. */
+export function patternLabel(p: string): string {
+  return /^Bash\((.+):\*\)$/.exec(p)?.[1] ?? p;
+}
+
+/** The edit field's text back to patterns: comma separated, blanks dropped. */
+export function parsePatterns(text: string): string[] {
+  return [...new Set(text.split(",").map((p) => p.trim()).filter(Boolean))];
 }
 
 /** Threads with a question waiting for the user. */

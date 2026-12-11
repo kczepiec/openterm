@@ -50,6 +50,8 @@ fn segments(cmd: &str) -> Vec<(Vec<String>, bool)> {
                 }
             }
             (None, ' ' | '\t') => end_word(&mut words, &mut word),
+            // `2>&1`, `>&2` and `&>file` are redirects, not `&`
+            (None, '&') if word.ends_with('>') || chars.peek() == Some(&'>') => word.push(c),
             (None, ';' | '\n' | '&' | '|') => {
                 end_word(&mut words, &mut word);
                 let double = chars.peek() == Some(&c);
@@ -150,7 +152,9 @@ fn bash_risk(cmd: &str) -> Risk {
         // a redirect into an absolute path writes outside the project
         let mut ws = words.iter().peekable();
         while let Some(w) = ws.next() {
-            let target = if w == ">" || w == ">>" { ws.peek().map(|s| s.as_str()) } else { w.strip_prefix(">>").or_else(|| w.strip_prefix('>')) };
+            let target = if w == ">" || w == ">>" || w == "&>" || w == "&>>" { ws.peek().map(|s| s.as_str()) } else {
+                w.strip_prefix("&>>").or_else(|| w.strip_prefix("&>")).or_else(|| w.strip_prefix(">>")).or_else(|| w.strip_prefix('>'))
+            };
             if let Some(t) = target {
                 if t.starts_with('/') && t != "/dev/null" {
                     add(Level::High, "changes files", &mut level);
@@ -195,25 +199,71 @@ const REFUSED: &[&str] = &[
 /// OpenTerm MCP tools that run or write anything: "always" for them would equal `Bash(*)`.
 const SHELL_LIKE: &[&str] = &["exec", "terminal_run", "terminal_send", "files_write"];
 
-pub fn suggest_pattern(tool: &str, input: &Value, risk: &Risk) -> Option<String> {
-    if risk.level == Level::High || risk.host.is_some() {
+/// Shell words that start a loop or a condition: a pattern for them would allow what follows.
+const SHELL_WORDS: &[&str] = &["for", "while", "until", "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "select", "function", "coproc", "{", "}", "!", "[[", "[", "test"];
+
+/// The pattern for one simple command: its first word, or two for `TWO_WORD` commands. None when no
+/// valid pattern fits it.
+fn segment_pattern(words: &[String]) -> Option<String> {
+    // redirects (`2>&1`, `> out`) are not the command's words
+    let mut plain: Vec<String> = vec![];
+    let mut it = words.iter();
+    while let Some(w) = it.next() {
+        if w.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&').trim_end_matches(['>', '<']).is_empty() && w.contains(['>', '<']) {
+            it.next();
+        } else if !w.contains(['>', '<']) {
+            plain.push(w.clone());
+        }
+    }
+    let words = plain;
+    if words.is_empty() {
         return None;
     }
-    let p = if tool == "Bash" {
-        let segs = segments(input.get("command")?.as_str()?);
-        let [(words, _)] = segs.as_slice() else { return None };
-        let first = base_name(&words[0]);
-        let head = match words.get(1) {
-            // `git -C repo push` would become `Bash(git:*)`, which allows every git command
-            Some(second) if TWO_WORD.contains(&first) && second.starts_with('-') => return None,
-            Some(second) if TWO_WORD.contains(&first) => format!("{first} {second}"),
-            _ => first.to_string(),
-        };
-        format!("Bash({head}:*)")
-    } else {
-        tool.to_string()
+    let first = base_name(&words[0]);
+    if SHELL_WORDS.contains(&first) {
+        return None;
+    }
+    let head = match words.get(1) {
+        // `git -C repo push` would become `Bash(git:*)`, which allows every git command
+        Some(second) if TWO_WORD.contains(&first) && second.starts_with('-') => return None,
+        Some(second) if TWO_WORD.contains(&first) => format!("{first} {second}"),
+        _ => first.to_string(),
     };
+    let p = format!("Bash({head}:*)");
     valid_pattern(&p).then_some(p)
+}
+
+/// The one "Always allow" pattern for a request, or None (high risk, a host, more than one command).
+/// Kept for the tests that pin single-command suggestions; the app uses `suggest_patterns`.
+#[cfg(test)]
+pub fn suggest_pattern(tool: &str, input: &Value, risk: &Risk) -> Option<String> {
+    let [p] = suggest_patterns(tool, input, risk).try_into().ok()?;
+    if tool == "Bash" && segments(input.get("command")?.as_str()?).len() != 1 {
+        return None;
+    }
+    Some(p)
+}
+
+/// The "Always allow" patterns for a request: for a Bash command one per simple command, so the set
+/// covers every part Claude's matcher checks; empty when any part has no valid pattern, for high
+/// risk, and for a remote host.
+pub fn suggest_patterns(tool: &str, input: &Value, risk: &Risk) -> Vec<String> {
+    if risk.level == Level::High || risk.host.is_some() {
+        return vec![];
+    }
+    if tool != "Bash" {
+        return if valid_pattern(tool) { vec![tool.to_string()] } else { vec![] };
+    }
+    let Some(cmd) = input.get("command").and_then(|v| v.as_str()) else { return vec![] };
+    let mut out: Vec<String> = vec![];
+    for (words, _) in segments(cmd) {
+        match segment_pattern(&words) {
+            Some(p) if !out.contains(&p) => out.push(p),
+            Some(_) => {}
+            None => return vec![],
+        }
+    }
+    out
 }
 
 pub fn valid_pattern(p: &str) -> bool {
@@ -423,6 +473,56 @@ mod tests {
         for p in ["mcp__auri__exec", "mcp__x__terminal_run", "mcp__x__terminal_send", "mcp__x__files_write", "Bash(nohup:*)", "Bash(timeout:*)", "Bash(find:*)", "Bash(command:*)", "Bash(exec:*)"] {
             assert!(!valid_pattern(p), "{p}");
         }
+    }
+
+    fn pats(c: &str) -> Vec<String> {
+        let i = json!({ "command": c });
+        suggest_patterns("Bash", &i, &classify("Bash", &i))
+    }
+
+    #[test]
+    fn compound_commands_get_one_pattern_per_part() {
+        assert_eq!(pats("ls a; ls b"), ["Bash(ls:*)"]);
+        assert_eq!(pats("cd x && git pull origin main 2>&1 | tail -3"), ["Bash(cd:*)", "Bash(git pull:*)", "Bash(tail:*)"]);
+        assert_eq!(pats("npm run build || npm test"), ["Bash(npm run:*)", "Bash(npm test:*)"]);
+        assert_eq!(pats("cargo test 2>&1"), ["Bash(cargo test:*)"]);
+        assert_eq!(pats("FOO=1 make check"), ["Bash(make check:*)"]);
+        assert_eq!(pats("git status"), ["Bash(git status:*)"]);
+    }
+
+    #[test]
+    fn no_patterns_when_any_part_has_none() {
+        for c in [
+            "for f in *.ts; do echo $f; done", "while true; do ls; done", "if true; then ls; fi", "ls; rm -rf x", "ls && sudo ls",
+            "ls | xargs cat", "ls; env", "ls; bash x.sh", "git -C repo pull && ls", "$CMD arg", "ls; $(whoami)", "(cd x && ls)",
+            "ls && find . -name x", "ls; ssh h uptime", "git push --force; ls", "ls; nohup make",
+        ] {
+            assert!(pats(c).is_empty(), "{c}");
+        }
+        let ls = json!({ "command": "ls; ls" });
+        assert!(suggest_patterns("Bash", &ls, &Risk { level: Level::High, reasons: vec![], host: None }).is_empty());
+        assert!(suggest_patterns("Bash", &ls, &Risk { level: Level::Low, reasons: vec![], host: Some("h".into()) }).is_empty());
+        assert!(suggest_patterns("mcp__a__exec", &json!({ "command": "ls" }), &low()).is_empty());
+        assert_eq!(suggest_patterns("Edit", &json!({}), &low()), ["Edit"]);
+    }
+
+    #[test]
+    fn redirects_are_not_separators() {
+        assert_eq!(segments("ls 2>&1 | tail").len(), 2);
+        assert_eq!(segments("ls &> out; ls >&2").len(), 2);
+        assert_eq!(bash("ls &>/etc/x").level, Level::High);
+        assert_eq!(bash("ls &> /etc/x").level, Level::High);
+        assert_eq!(bash("make 2>&1").level, Level::Low);
+        // a lone `&` still ends a command
+        assert_eq!(segments("sleep 1 & rm x").len(), 2);
+    }
+
+    #[test]
+    fn one_pattern_only_for_one_command() {
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "ls; ls" }), &low()), None);
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "make 2>&1" }), &low()).as_deref(), Some("Bash(make:*)"));
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "make > out.txt" }), &low()).as_deref(), Some("Bash(make:*)"));
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "npm 2> e run build" }), &low()).as_deref(), Some("Bash(npm run:*)"));
     }
 
     #[test]

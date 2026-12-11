@@ -91,3 +91,12 @@
 .ask-answer { color: var(--text); overflow-wrap: anywhere; }
 .ask-answer.skipped { color: var(--text-faint); }
 @media (prefers-reduced-motion: reduce) { .ask { animation: none; } }
+
+/* one-click "Always allow": the patterns it saves ride along as quiet chips */
+.apv-acts { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.apv-always { max-width: 100%; min-width: 0; height: auto; min-height: 30px; padding: 4px 10px; flex-wrap: wrap; row-gap: 4px;
+  border-color: transparent; background: var(--s-sunken); color: var(--text); }
+.apv-always:hover { background: color-mix(in srgb, var(--text) 7%, var(--s-sunken)); }
+.apv-always > svg { flex: none; color: var(--text-dim); }
+.apv-always code { flex: none; padding: 1px 6px; border-radius: 5px; font-size: 11px; color: var(--text-soft, var(--text-dim)); background: color-mix(in srgb, var(--text) 7%, transparent); }
+.apv-row .btn.apv-edit { width: 28px; padding: 0; justify-content: center; }

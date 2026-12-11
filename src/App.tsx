@@ -26,7 +26,7 @@ import ProxmoxView from "./components/ProxmoxView";
 import AutomationsView from "./components/AutomationsView";
 import AgentsView from "./components/AgentsView";
 import BoardView from "./components/BoardView";
-import { getCards, setBoardWs, startApprovals, startBoardTools, startTeams } from "./components/agentChat";
+import { getCards, setBoardWs, startApprovals, startBoardTools, startFlows, startTeams } from "./components/agentChat";
 import { startJiraSync, syncJira } from "./components/jiraSync";
 import AiPanel from "./components/AiPanel";
 import VaultView from "./components/VaultView";
@@ -139,6 +139,7 @@ export default function App() {
   useEffect(() => startBoardTools(), []);
   useEffect(() => startApprovals(), []);
   useEffect(() => startTeams(), []);
+  useEffect(() => startFlows(), []);
   useEffect(() => { setBoardWs(currentWs); void syncJira(currentWs); }, [currentWs]);
   const [fullscreen, setFullscreen] = useState(false);
   // Settings open as a dialog over the current view, never as a page.
@@ -228,8 +229,9 @@ export default function App() {
       listen("ssh-conns-changed", loadConns),
       listen<{ name: string; level: string; message: string }>("monitor-alert", (e) =>
         notify(`${e.payload.level === "ok" ? "✓" : "⚠"} ${e.payload.name}`, e.payload.message)),
-      listen<{ status: string; automation_name: string }>("automation-finished", (e) => {
-        if (!document.hasFocus()) notify(tr("app.notifAutomation", { name: e.payload.automation_name }), e.payload.status === "ok" ? tr("app.notifAutomationOk") : tr("app.notifStatus", { status: e.payload.status }));
+      listen<{ status: string; automation_name: string; trigger?: string }>("automation-finished", (e) => {
+        // a run from an agent's thread ends in that thread
+        if (e.payload.trigger !== "chat" && !document.hasFocus()) notify(tr("app.notifAutomation", { name: e.payload.automation_name }), e.payload.status === "ok" ? tr("app.notifAutomationOk") : tr("app.notifStatus", { status: e.payload.status }));
       }),
       listen<{ request: string; cwd?: string; command?: string; title?: string }>("mcp-open-tab", (e) =>
         openTab({ cwd: e.payload.cwd ?? undefined, command: e.payload.command ?? undefined, title: e.payload.title ?? undefined, mcpRequest: e.payload.request })),

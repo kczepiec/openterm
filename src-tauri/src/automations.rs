@@ -1272,6 +1272,7 @@ fn launch(
     let app2 = app.clone();
     let name = auto.name.clone();
     let id2 = run_id.clone();
+    let trigger = trigger.to_string();
     let handle = tauri::async_runtime::spawn(async move {
         let status = execute(run.clone(), plans, graph, rx, emit.clone(), env).await;
         let snapshot = run.lock().map(|r| r.clone()).unwrap_or_else(|e| e.into_inner().clone());
@@ -1282,7 +1283,7 @@ fn launch(
             l.remove(&id2);
         }
         if !is_test {
-            emit("automation-finished", json!({"run_id": id2, "status": status, "automation_name": name}));
+            emit("automation-finished", json!({"run_id": id2, "status": status, "automation_name": name, "trigger": trigger}));
         }
         snapshot
     });

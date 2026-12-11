@@ -643,10 +643,12 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 
 /* raised controls */
 .btn { background: var(--s-raised); box-shadow: var(--sh-1); }
-.btn:hover { background: color-mix(in srgb, var(--s-raised), #fff 4%); box-shadow: var(--sh-2); }
-.app.light .btn:hover { background: #fff; }
+/* hover changes the tone only; the shadow stays put */
+.btn:hover { background: color-mix(in srgb, var(--s-raised), #fff 5%); box-shadow: var(--sh-1); }
+.app.light .btn:not(.primary):hover { background: color-mix(in srgb, #fff, var(--text) 4%); }
 .btn.primary, .btn.primary:hover { background: var(--accent); color: var(--on-accent, #fff); box-shadow: inset 0 1px 0 rgba(255,255,255,.25), 0 1px 2px rgba(0,0,0,.3), 0 4px 10px -4px rgba(0,0,0,.5); }
 .btn.primary:hover { filter: brightness(1.08); }
+.app.light .btn.primary, .app.light .btn.primary:hover { box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 1px 2px rgba(20,20,40,.14); }
 .btn.primary:disabled { filter: none; opacity: .45; box-shadow: none; }
 .tab.active, .icon-btn.on, .chip.on, .seg button.on, .workspace { background: var(--s-raised); box-shadow: var(--sh-1); }
 .nav li.active { background: transparent; box-shadow: none; }

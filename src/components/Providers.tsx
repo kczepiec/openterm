@@ -73,7 +73,7 @@ export function runAgent(
   opts: {
     providerId?: string; kind?: Kind; prompt: string; model?: string; cwd?: string; permissionMode?: PermissionMode;
     /** Conversation id; `resume` continues it instead of starting it. */
-    sessionId?: string; resume?: boolean;
+    sessionId?: string; resume?: boolean; system?: string;
   },
   onEvent: (e: AgentEvent) => void,
 ) {
@@ -86,7 +86,7 @@ export function runAgent(
   const done = invoke<void>("agent_run", {
     runId, providerId: opts.providerId ?? null, kind: opts.kind ?? null, prompt: opts.prompt, model: opts.model ?? null,
     cwd: opts.cwd ?? null, permissionMode: opts.permissionMode ?? null,
-    sessionId: opts.sessionId ?? null, resume: opts.resume ?? false, onEvent: channel,
+    sessionId: opts.sessionId ?? null, resume: opts.resume ?? false, system: opts.system ?? null, onEvent: channel,
   }).finally(changed);
   return { runId, done, cancel: () => invoke("agent_cancel", { runId }) };
 }

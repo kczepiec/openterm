@@ -599,6 +599,9 @@ pub(crate) struct AgentReq {
     /// Conversation id: Claude starts it with this id, or resumes it; Codex resumes it.
     pub session_id: Option<String>,
     pub resume: bool,
+    /// Extra system instructions (an agent's role and memory). Claude gets them on every turn as an
+    /// appended system prompt; Codex has no such flag, so they lead the prompt of the first turn.
+    pub system: Option<String>,
 }
 
 /// Runs one agent turn and streams its events. Give `provider_id` for a fixed account, or
@@ -616,11 +619,12 @@ pub async fn agent_run(
     permission_mode: Option<String>,
     session_id: Option<String>,
     resume: Option<bool>,
+    system: Option<String>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false) };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -638,7 +642,9 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system } = req;
+    let system = system.filter(|s| !s.trim().is_empty());
+    let mut prompt = prompt;
     let mode = permission_mode.unwrap_or_else(|| "default".into());
     if !PERMISSION_MODES.contains(&mode.as_str()) {
         return Err(format!("unknown permission mode: {mode}"));
@@ -664,8 +670,14 @@ pub(crate) async fn run_turn(
             if let Some(s) = &session {
                 cmd.args([if resume { "--resume" } else { "--session-id" }, s.as_str()]);
             }
+            if let Some(sys) = &system {
+                cmd.args(["--append-system-prompt", sys.as_str()]);
+            }
         }
         Kind::Codex => {
+            if let (Some(sys), false) = (&system, resume) {
+                prompt = format!("<agent_context>\n{}\n</agent_context>\n\n{prompt}", sys.trim());
+            }
             match session.as_deref().filter(|_| resume) {
                 // `exec resume` has no --sandbox flag; the same setting goes in as config
                 Some(s) => {

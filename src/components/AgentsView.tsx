@@ -1,249 +1,394 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { ChevronRight, CircleCheck, CircleDashed, CircleSlash, CircleX, Folder, ListTodo, Loader2, Plus, RotateCcw, ShieldCheck, Square, SquareTerminal, Trash2, User, Wrench, X } from "lucide-react";
-import { useT } from "../i18n";
+import { Archive, ArchiveRestore, ArrowLeft, Brain, CalendarClock, Inbox, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
+  Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu } from "lucide-react";
+import { locale, useT } from "../i18n";
 import { basename } from "../api";
-import { KINDS, useProviders, type Kind } from "./Providers";
-import AgentsChat, { Message, Pill } from "./AgentsChat";
+import { KINDS, useProviders } from "./Providers";
+import { AgentAvatar, ago, MODELS, MODES, Pill, ThreadView } from "./AgentsChat";
+import {
+  addMemory, archiveChat, blankAgent, COLORS, importQueueTasks, mainThread, MEMORY_TEXT, nextRun, patchAgent, removeAgent, removeChat,
+  removeMemory, runRoutine, saveAgent, startTask, stopChat, TASK_LIMIT,
+  threadStatus, useAgents, type Agent, type Chat, type Frequency, type Routine,
+} from "./agentChat";
 import "./AgentsView.css";
 
-type Status = "queued" | "running" | "done" | "failed" | "cancelled" | "interrupted";
-type LogItem = { kind: "text" | "tool"; text: string };
-export type AgentTask = {
-  id: string; prompt: string; cwd: string; kind: Kind | null; provider_id: string | null; model: string | null;
-  permission_mode: string; status: Status; created: number; started: number | null; finished: number | null;
-  account: string | null; result: string; error: string; log: LogItem[]; cost_usd: number; duration_ms: number;
-};
+type Tab = "chat" | "tasks" | "routines" | "memory" | "profile";
+type Props = { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void };
 
-const MODES = [
-  { id: "acceptEdits", label: "agents.edit" },
-  { id: "plan", label: "agents.readOnly" },
-  { id: "bypassPermissions", label: "agents.full" },
-];
+const STATUS_ICON = { running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
 
-const ICON: Record<Status, typeof CircleCheck> = {
-  queued: CircleDashed, running: Loader2, done: CircleCheck, failed: CircleX, cancelled: CircleSlash, interrupted: CircleSlash,
-};
-
-/** Live list of background tasks, kept current by the backend's `agent-task` events. */
-export function useAgentTasks() {
-  const [tasks, setTasks] = useState<AgentTask[]>([]);
-  useEffect(() => {
-    const load = () => invoke<AgentTask[]>("agent_tasks_list").then(setTasks, () => {});
-    load();
-    const offs = [
-      listen<AgentTask>("agent-task", (e) => setTasks((l) => {
-        const i = l.findIndex((t) => t.id === e.payload.id);
-        if (i < 0) return [...l, e.payload];
-        const n = l.slice(); n[i] = e.payload; return n;
-      })),
-      listen("agent-tasks-reload", load),
-    ];
-    return () => { offs.forEach((p) => p.then((off) => off()).catch(() => {})); };
-  }, []);
-  return tasks;
+function accountLabel(pick: string, accounts: ReturnType<typeof useProviders>["list"], t: ReturnType<typeof useT>) {
+  if (!pick) return t("agents.anyDefault");
+  if (pick.startsWith("kind:")) return t("agents.anyKind", { name: KINDS.find((k) => k.id === pick.slice(5))?.label ?? pick.slice(5) });
+  return (accounts ?? []).find((a) => a.id === pick.slice(3))?.name ?? t("agents.anyDefault");
 }
 
-function ago(ts: number | null, t: ReturnType<typeof useT>) {
-  if (!ts) return "";
-  const s = Math.max(0, Date.now() / 1000 - ts);
-  if (s < 60) return t("agents.ago_now");
-  if (s < 3600) return t("agents.agoMinutes", { count: Math.floor(s / 60) });
-  if (s < 86400) return t("agents.agoHours", { count: Math.floor(s / 3600) });
-  return t("agents.agoDays", { count: Math.floor(s / 86400) });
-}
-
-function TasksPane({ projects, onOpenTerminal, onOpenProviders }: {
-  projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void;
-}) {
+export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }: Props) {
   const t = useT();
-  const tasks = useAgentTasks();
+  const { agents, chats, isRunning } = useAgents();
   const { list: accounts } = useProviders();
-  const [prompt, setPrompt] = useState("");
-  const [cwd, setCwd] = useState(() => localStorage.getItem("openterm.agents.cwd") ?? "");
-  const [account, setAccount] = useState(() => localStorage.getItem("openterm.agents.account") ?? "");
-  const [mode, setMode] = useState("acceptEdits");
-  const [error, setError] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
-  const [, tick] = useState(0);
-  const area = useRef<HTMLTextAreaElement>(null);
+  const [sel, setSel] = useState(() => localStorage.getItem("openterm.agents.sel") ?? "");
+  const [tab, setTab] = useState<Tab>("chat");
+  const agent = agents.find((a) => a.id === sel) ?? agents[0];
 
-  // relative times stay fresh
-  useEffect(() => { const i = window.setInterval(() => tick((n) => n + 1), 30000); return () => window.clearInterval(i); }, []);
+  // the old background queue becomes task threads of the first agent, once
+  useEffect(() => { invoke<Parameters<typeof importQueueTasks>[0]>("agent_tasks_list").then(importQueueTasks, () => {}); }, []);
 
-  const project = projects.includes(cwd) ? cwd : projects[0] ?? "";
+  const pick = (id: string, next: Tab = "chat") => { setSel(id); setTab(next); localStorage.setItem("openterm.agents.sel", id); };
+  const create = () => {
+    const a = blankAgent(t("agents.newAgentName", { n: agents.length + 1 }), projects[0] ?? "", COLORS[agents.length % COLORS.length]);
+    saveAgent(a);
+    pick(a.id, "profile");
+  };
   const signed = (accounts ?? []).filter((a) => a.auth.logged_in);
-  const kindsUsed = KINDS.filter((k) => (accounts ?? []).some((a) => a.kind === k.id));
-  const markFor = (x: AgentTask) => {
-    const kind = (accounts ?? []).find((a) => a.name === x.account)?.kind ?? x.kind ?? "claude";
-    return { kind, Mark: KINDS.find((k) => k.id === kind)!.icon };
-  };
-
-  const add = async () => {
-    if (!prompt.trim() || !project) return;
-    const [type, val] = account.split(":");
-    try {
-      await invoke("agent_task_add", {
-        prompt, cwd: project, permissionMode: mode,
-        kind: type === "kind" ? val : null, providerId: type === "id" ? val : null, model: null,
-      });
-      setPrompt(""); setError("");
-      localStorage.setItem("openterm.agents.cwd", project);
-      localStorage.setItem("openterm.agents.account", account);
-      area.current?.focus();
-    } catch (e) { setError(String(e)); }
-  };
-
-  const groups = useMemo(() => {
-    const by = (s: Status[]) => tasks.filter((x) => s.includes(x.status));
-    return {
-      running: by(["running"]),
-      queued: by(["queued"]),
-      finished: by(["done", "failed", "cancelled", "interrupted"]).sort((a, b) => (b.finished ?? 0) - (a.finished ?? 0)),
-    };
-  }, [tasks]);
-
-  const row = (x: AgentTask) => {
-    const Icon = ICON[x.status];
-    const expanded = open === x.id;
-    const when = x.status === "queued" ? x.created : x.status === "running" ? x.started : x.finished;
-    const lastText = [...x.log].reverse().find((l) => l.kind === "text")?.text;
-    const sub = x.status === "running" && lastText ? lastText.split("\n")[0]
-      : x.status === "failed" && x.error ? x.error.split("\n")[0]
-      : x.status === "done" && x.result ? x.result.split("\n")[0]
-      : t(`agents.st_${x.status}`);
-    const { kind, Mark } = markFor(x);
-    const finished = !["queued", "running"].includes(x.status);
-    // consecutive tool calls read as one line
-    const log: { kind: "text" | "tools"; text: string }[] = [];
-    for (const l of x.log) {
-      const prev = log[log.length - 1];
-      if (l.kind === "tool" && prev?.kind === "tools") prev.text += ` · ${l.text}`;
-      else log.push({ kind: l.kind === "tool" ? "tools" : "text", text: l.text });
-    }
-    return (
-      <li key={x.id} className={`ag-task ${x.status}${expanded ? " open" : ""}`}>
-        <div className="ag-row" role="button" tabIndex={0} aria-expanded={expanded}
-          onClick={() => setOpen(expanded ? null : x.id)}
-          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(expanded ? null : x.id); } }}>
-          <span className={`ag-state ${x.status}`} title={t(`agents.st_${x.status}`)}><Icon size={15} /></span>
-          <span className="ag-main">
-            <span className="ag-title">{x.prompt.split("\n")[0]}</span>
-            <span className="ag-sub">{sub}</span>
-          </span>
-          <span className="ag-meta">
-            <span className="ag-chip"><Folder size={11} />{basename(x.cwd)}</span>
-            {x.account && <span className="ag-chip"><Mark size={11} className={`pk-mark ${kind}`} />{x.account}</span>}
-            <span className="ag-when">{ago(when, t)}</span>
-          </span>
-          <span className="ag-quick">
-            {x.status === "running" && <button className="icon-btn sm ghost" title={t("agents.stop")} aria-label={t("agents.stop")} onClick={(e) => { e.stopPropagation(); invoke("agent_task_cancel", { id: x.id }); }}><Square size={12} /></button>}
-            {x.status === "queued" && <button className="icon-btn sm ghost" title={t("agents.cancel")} aria-label={t("agents.cancel")} onClick={(e) => { e.stopPropagation(); invoke("agent_task_cancel", { id: x.id }); }}><X size={14} /></button>}
-            {finished && <button className="icon-btn sm ghost" title={t("agents.retry")} aria-label={t("agents.retry")} onClick={(e) => { e.stopPropagation(); invoke("agent_task_retry", { id: x.id }).catch((er) => setError(String(er))); }}><RotateCcw size={13} /></button>}
-          </span>
-          <ChevronRight size={15} className="ag-chev" />
-        </div>
-        {expanded && (
-          <div className="ag-detail">
-            {x.prompt.trim().includes("\n") && <div className="ag-prompt"><Message text={x.prompt} /></div>}
-            {(x.result || x.error) && (
-              <div className={`ag-result${x.status === "failed" ? " err" : ""}`}>
-                <div className="ag-result-head"><span className={`ac-avatar pk-mark ${kind}`}><Mark size={12} /></span>{x.account ?? t("agents.result")}
-                  {x.duration_ms > 0 && <span className="ag-dim">{x.duration_ms < 60000 ? `${Math.max(1, Math.round(x.duration_ms / 1000))} s` : `${Math.round(x.duration_ms / 60000)} min`}</span>}</div>
-                <div className="ac-msg agent"><Message text={x.result || x.error} /></div>
-              </div>
-            )}
-            <div className="ag-log-wrap">
-              <h4>{t("agents.activity")}</h4>
-              {log.length
-                ? <div className="ag-log">{log.map((l, i) => l.kind === "tools"
-                    ? <div key={i} className="ac-tools"><Wrench size={11} /> {l.text}</div>
-                    : <div key={i} className="ag-log-text">{l.text}</div>)}</div>
-                : <p className="ag-none">{t("agents.noActivity")}</p>}
-            </div>
-            <div className="ag-actions">
-              <button className="btn sm" onClick={() => onOpenTerminal(x.cwd)}><SquareTerminal size={13} /> {t("agents.openTerminal")}</button>
-              <span className="spacer" />
-              {finished && <button className="btn sm ghost-danger" onClick={() => invoke("agent_tasks_remove", { id: x.id })}><Trash2 size={13} /> {t("agents.remove")}</button>}
-            </div>
-          </div>
-        )}
-      </li>
-    );
-  };
-
-  const section = (title: string, items: AgentTask[], extra?: React.ReactNode) => items.length > 0 && (
-    <section className="ag-group">
-      <header><h3>{title}<span className="ag-count">{items.length}</span></h3>{extra}</header>
-      <ul className="ag-list">{items.map(row)}</ul>
-    </section>
-  );
 
   return (
-    <div className="ag-tasks">
-      <div className="ac-compose ag-compose">
-        <textarea ref={area} value={prompt} rows={2} placeholder={t("agents.placeholder")} spellCheck={false}
-          onChange={(e) => setPrompt(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); add(); } }} />
-        <div className="ac-compose-bar">
-          <Pill icon={Folder} label={t("agents.project")} value={project} onChange={setCwd} disabled={!projects.length}>
-            {projects.length ? projects.map((p) => <option key={p} value={p}>{basename(p)}</option>) : <option>{t("agents.noProjects")}</option>}
-          </Pill>
-          <Pill icon={User} label={t("agents.account")} value={account} onChange={setAccount}>
-            <option value="">{t("agents.anyDefault")}</option>
-            {kindsUsed.map((k) => <option key={k.id} value={`kind:${k.id}`}>{t("agents.anyKind", { name: k.label })}</option>)}
-            {signed.map((a) => <option key={a.id} value={`id:${a.id}`}>{a.name}</option>)}
-          </Pill>
-          <Pill icon={ShieldCheck} label={t("agents.access")} value={mode} onChange={setMode}>
-            {MODES.map((m) => <option key={m.id} value={m.id}>{t(m.label)}</option>)}
-          </Pill>
-          <span className="spacer" />
-          <span className="ac-hint">{t("agents.shortcut")}</span>
-          <button className="btn primary sm ag-add" disabled={!prompt.trim() || !project} onClick={add}><Plus size={14} /> {t("agents.add")}</button>
-        </div>
-        {mode === "bypassPermissions" && <p className="ag-warn">{t("agents.fullWarn")}</p>}
-        {error && <p className="ag-error">{error}</p>}
+    <div className="view ag-view chat">
+      <div className="view-head">
+        <div><h1>{t("app.nav_agents")}</h1><p>{t("agents.subtitle")}</p></div>
       </div>
-
       {accounts && signed.length === 0 && (
         <div className="ag-notice"><span>{t("agents.noAccounts")}</span><button className="btn sm" onClick={onOpenProviders}>{t("agents.openProviders")}</button></div>
       )}
+      <div className="ac agv">
+        <aside className="ac-list">
+          <button className="ac-new" onClick={create}><Plus size={15} /> {t("agents.newAgent")}</button>
+          <ul>
+            {agents.map((a) => {
+              const mine = chats.filter((c) => c.agentId === a.id);
+              const working = mine.filter((c) => isRunning(c.id)).length;
+              return (
+                <li key={a.id} className={a.id === agent?.id ? "on" : ""}>
+                  <button className="ac-item agv-item" onClick={() => pick(a.id)}>
+                    <AgentAvatar agent={a} size={30} />
+                    <span className="agv-item-text">
+                      <span className="ac-item-title">{a.name}</span>
+                      <span className="ac-item-sub">
+                        <span>{working ? t("agents.working", { count: working }) : basename(a.cwd) || t("agents.noProject")}</span>
+                        {working > 0 && <i className="ac-live" />}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </aside>
 
-      {tasks.length === 0
-        ? <div className="ac-empty ag-empty">
-            <span className="ac-empty-icon"><ListTodo size={20} /></span>
-            <h3>{t("agents.tasksEmptyTitle")}</h3>
-            <p>{t("agents.empty")}</p>
-          </div>
-        : <div className="ag-groups">
-            {section(t("agents.running"), groups.running)}
-            {section(t("agents.queued"), groups.queued)}
-            {section(t("agents.finished"), groups.finished,
-              <button className="btn sm ghost" onClick={() => invoke("agent_tasks_remove", { id: null })}>{t("agents.clear")}</button>)}
-          </div>}
+        {agent ? (
+          <section className="ac-main">
+            <header className="ac-head agv-head">
+              <AgentAvatar agent={agent} size={38} />
+              <div className="ac-head-text">
+                <span className="ac-head-title">{agent.name}</span>
+                <span className="ac-head-sub">
+                  {basename(agent.cwd) || t("agents.noProject")} · {accountLabel(agent.pick, accounts, t)}{agent.model && ` · ${agent.model}`} · {t(MODES.find((m) => m.id === agent.mode)?.label ?? "agents.edit")}
+                </span>
+              </div>
+              {agent.cwd && <button className="icon-btn ghost" title={t("agents.openTerminal")} aria-label={t("agents.openTerminal")} onClick={() => onOpenTerminal(agent.cwd)}><SquareTerminal size={16} /></button>}
+            </header>
+            <nav className="agv-tabs" role="tablist">
+              {([
+                ["chat", MessageSquare, t("agents.tabChat"), 0],
+                ["tasks", ListTodo, t("agents.tabTasks"), chats.filter((c) => c.agentId === agent.id && c.task && isRunning(c.id)).length],
+                ["routines", CalendarClock, t("agents.tabRoutines"), agent.routines.filter((r) => r.enabled).length],
+                ["memory", Brain, t("agents.tabMemory"), 0],
+                ["profile", Settings2, t("agents.tabProfile"), 0],
+              ] as const).map(([id, Icon, label, n]) => (
+                <button key={id} role="tab" aria-selected={tab === id} className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
+                  <Icon size={14} /> {label}{n > 0 && <span className="ag-count">{n}</span>}
+                </button>
+              ))}
+            </nav>
+            {tab === "chat" && <ChatTab agent={agent} chats={chats} isRunning={isRunning} />}
+            {tab === "tasks" && <TasksTab agent={agent} chats={chats} isRunning={isRunning} />}
+            {tab === "routines" && <RoutinesTab agent={agent} />}
+            {tab === "memory" && <MemoryTab key={agent.id} agent={agent} />}
+            {tab === "profile" && <ProfileTab key={agent.id} agent={agent} projects={projects} onDeleted={() => pick(agents.find((a) => a.id !== agent.id)?.id ?? "")} />}
+          </section>
+        ) : (
+          <section className="ac-main">
+            <div className="ac-scroll"><div className="ac-empty">
+              <span className="ac-empty-icon"><User size={20} /></span>
+              <h3>{t("agents.noAgentsTitle")}</h3><p>{t("agents.noAgents")}</p>
+              <button className="btn primary sm" onClick={create}><Plus size={14} /> {t("agents.newAgent")}</button>
+            </div></div>
+          </section>
+        )}
+      </div>
     </div>
   );
 }
 
-export default function AgentsView(props: { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void }) {
+type ThreadProps = { agent: Agent; chats: Chat[]; isRunning: (id: string) => boolean };
+
+function ChatTab({ agent, chats, isRunning }: ThreadProps) {
   const t = useT();
-  const tasks = useAgentTasks();
-  const [tab, setTab] = useState<"chat" | "tasks">(() => (localStorage.getItem("openterm.agents.tab") === "tasks" ? "tasks" : "chat"));
-  const pick = (v: "chat" | "tasks") => { setTab(v); localStorage.setItem("openterm.agents.tab", v); };
-  const active = tasks.filter((x) => x.status === "running" || x.status === "queued").length;
+  const chat = chats.find((c) => c.agentId === agent.id && !c.task);
+  useEffect(() => { if (!chat) mainThread(agent.id); }, [chat, agent.id]);
+  if (!chat) return null;
+  return <ThreadView chat={chat} agent={agent} busy={isRunning(chat.id)} empty={
+    <div className="ac-empty">
+      <AgentAvatar agent={agent} size={44} />
+      <h3>{t("agents.chatEmptyTitle", { name: agent.name })}</h3>
+      <p>{agent.instructions.trim() ? agent.instructions.trim().split("\n")[0] : t("agents.chatEmpty")}</p>
+    </div>
+  } />;
+}
+
+function TasksTab({ agent, chats, isRunning }: ThreadProps) {
+  const t = useT();
+  const [text, setText] = useState("");
+  const [open, setOpen] = useState<string | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const [, tick] = useState(0);
+  useEffect(() => { const i = window.setInterval(() => tick((n) => n + 1), 30000); return () => window.clearInterval(i); }, []);
+  const all = chats.filter((c) => c.agentId === agent.id && c.task);
+  const archivedCount = all.filter((c) => c.archived).length;
+  const tasks = all.filter((c) => !!c.archived === showArchived);
+  const thread = all.find((c) => c.id === open);
+  const active = all.filter((c) => isRunning(c.id)).length;
+
+  if (thread) return (
+    <>
+      <div className="agv-sub">
+        <button className="prov-back" onClick={() => setOpen(null)}><ArrowLeft size={14} /> {t("agents.allTasks")}</button>
+        <span className="agv-sub-title">{thread.title}</span>
+        {thread.pending !== undefined && <button className="btn sm" onClick={() => stopChat(thread.id)}>{t("agents.cancel")}</button>}
+        <button className="icon-btn sm ghost" title={t(thread.archived ? "agents.unarchive" : "agents.archive")} aria-label={t(thread.archived ? "agents.unarchive" : "agents.archive")}
+          onClick={() => { archiveChat(thread.id, !thread.archived); setOpen(null); }}>{thread.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}</button>
+        <button className="icon-btn sm ghost" title={t("agents.remove")} aria-label={t("agents.remove")} onClick={() => { removeChat(thread.id); setOpen(null); }}><Trash2 size={13} /></button>
+      </div>
+      <ThreadView chat={thread} agent={agent} busy={isRunning(thread.id)} />
+    </>
+  );
+
+  const start = () => { if (!text.trim()) return; setOpen(startTask(agent.id, text)); setText(""); };
   return (
-    <div className={`view ag-view ${tab}`}>
-      <div className="view-head">
-        <div><h1>{t("app.nav_agents")}</h1><p>{tab === "chat" ? t("agents.chatSubtitle") : t("agents.subtitle")}</p></div>
-        <div className="seg ag-tabs" role="tablist">
-          <button role="tab" aria-selected={tab === "chat"} className={tab === "chat" ? "on" : ""} onClick={() => pick("chat")}>{t("agents.tabChat")}</button>
-          <button role="tab" aria-selected={tab === "tasks"} className={tab === "tasks" ? "on" : ""} onClick={() => pick("tasks")}>
-            {t("agents.tabTasks")}{active > 0 && <span className="ag-tab-count">{active}</span>}
-          </button>
+    <div className="agv-pane">
+      <div className="ac-compose agv-task-compose">
+        <textarea rows={2} value={text} spellCheck={false} placeholder={t("agents.taskPlaceholder", { name: agent.name })}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); start(); } }} />
+        <div className="ac-compose-bar">
+          <span className="ac-hint">{t("agents.taskHint")} · {t("agents.slots", { busy: active, max: TASK_LIMIT })}</span>
+          <span className="spacer" />
+          <button className="btn primary sm ag-add" disabled={!text.trim()} onClick={start}><Play size={13} /> {t("agents.startTask")}</button>
         </div>
       </div>
-      {tab === "chat" ? <AgentsChat projects={props.projects} onOpenTerminal={props.onOpenTerminal} /> : <TasksPane {...props} />}
+      {archivedCount > 0 && (
+        <div className="agv-filter">
+          <button className={!showArchived ? "on" : ""} onClick={() => setShowArchived(false)}><Inbox size={13} /> {t("agents.activeTasks")}</button>
+          <button className={showArchived ? "on" : ""} onClick={() => setShowArchived(true)}><Archive size={13} /> {t("agents.archived")} <span className="ag-count">{archivedCount}</span></button>
+        </div>
+      )}
+      {tasks.length === 0
+        ? <div className="ac-empty ag-empty"><span className="ac-empty-icon"><ListTodo size={20} /></span><h3>{t("agents.tasksEmptyTitle")}</h3><p>{t("agents.tasksEmpty", { max: TASK_LIMIT })}</p></div>
+        : <ul className="ag-list">
+            {tasks.map((c) => {
+              const st = threadStatus(c);
+              const Icon = STATUS_ICON[st];
+              const last = [...c.items].reverse().find((i) => i.role === "agent" || i.role === "error");
+              return (
+                <li key={c.id} className={`ag-task ${st}`}>
+                  <div className="ag-row" role="button" tabIndex={0} onClick={() => setOpen(c.id)}
+                    onKeyDown={(e) => { if (e.key === "Enter") setOpen(c.id); }}>
+                    <span className={`ag-state ${st === "idle" ? "queued" : st}`}><Icon size={15} /></span>
+                    <span className="ag-main">
+                      <span className="ag-title">{c.title || t("agents.untitled")}</span>
+                      <span className="ag-sub">{last && "text" in last ? last.text.split("\n")[0] : t(`agents.st_${st}`)}</span>
+                    </span>
+                    <span className="ag-meta">
+                      {c.routine && <span className="ag-chip"><CalendarClock size={11} />{t("agents.fromRoutine")}</span>}
+                      {c.accountName && <span className="ag-chip"><User size={11} />{c.accountName}</span>}
+                      <span className="ag-when">{ago(c.updated, t)}</span>
+                    </span>
+                    {st !== "running" && st !== "queued" && (
+                      <span className="ag-quick">
+                        <button className="icon-btn sm ghost" title={t(c.archived ? "agents.unarchive" : "agents.archive")} aria-label={t(c.archived ? "agents.unarchive" : "agents.archive")}
+                          onClick={(e) => { e.stopPropagation(); archiveChat(c.id, !c.archived); }}>{c.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}</button>
+                      </span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>}
+    </div>
+  );
+}
+
+const FREQS: Frequency[] = ["hour", "day", "weekday", "week"];
+
+function RoutinesTab({ agent }: { agent: Agent }) {
+  const t = useT();
+  const [prompt, setPrompt] = useState("");
+  const [every, setEvery] = useState<Frequency>("day");
+  const [at, setAt] = useState("09:00");
+  const [day, setDay] = useState(1);
+  const [runIn, setRunIn] = useState<"thread" | "chat">("thread");
+  const [missed, setMissed] = useState<"once" | "skip">("once");
+  const days = useMemo(() => Array.from({ length: 7 }, (_, i) =>
+    new Date(2024, 0, 7 + i).toLocaleDateString(locale(), { weekday: "long" })), []);
+  const fmt = (ms: number) => new Date(ms).toLocaleString(locale(), { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  const set = (routines: Routine[]) => patchAgent(agent.id, { routines });
+  const add = () => {
+    if (!prompt.trim()) return;
+    set([...agent.routines, { id: crypto.randomUUID(), prompt: prompt.trim(), every, at, day, enabled: true, created: Date.now(), lastRun: null, runIn, missed }]);
+    setPrompt("");
+  };
+  const when = (r: Routine) => r.every === "hour" ? t("agents.everyHourAt", { m: r.at.split(":")[1] ?? "00" })
+    : r.every === "week" ? t("agents.everyWeekAt", { day: days[r.day], at: r.at }) : t(`agents.every_${r.every}At`, { at: r.at });
+
+  return (
+    <div className="agv-pane">
+      <div className="ac-compose agv-task-compose">
+        <textarea rows={2} value={prompt} spellCheck={false} placeholder={t("agents.routinePlaceholder")} onChange={(e) => setPrompt(e.target.value)} />
+        <div className="ac-compose-bar">
+          <Pill icon={CalendarClock} label={t("agents.every")} value={every} onChange={(v) => setEvery(v as Frequency)}>
+            {FREQS.map((f) => <option key={f} value={f}>{t(`agents.freq_${f}`)}</option>)}
+          </Pill>
+          {every === "week" && (
+            <Pill icon={CalendarClock} label={t("agents.day")} value={String(day)} onChange={(v) => setDay(Number(v))}>
+              {days.map((d, i) => <option key={i} value={i}>{d}</option>)}
+            </Pill>
+          )}
+          <label className="ac-pill agv-time" title={t("agents.at")}>
+            <input type="time" value={every === "hour" ? `00:${at.split(":")[1]}` : at} onChange={(e) => setAt(e.target.value || "09:00")} aria-label={t("agents.at")} />
+          </label>
+          <Pill icon={MessageSquare} label={t("agents.runIn")} value={runIn} onChange={(v) => setRunIn(v as "thread" | "chat")}>
+            <option value="thread">{t("agents.runIn_thread")}</option>
+            <option value="chat">{t("agents.runIn_chat")}</option>
+          </Pill>
+          <Pill icon={Repeat} label={t("agents.missed")} value={missed} onChange={(v) => setMissed(v as "once" | "skip")}>
+            <option value="once">{t("agents.missed_once")}</option>
+            <option value="skip">{t("agents.missed_skip")}</option>
+          </Pill>
+          <span className="spacer" />
+          <button className="btn primary sm ag-add" disabled={!prompt.trim()} onClick={add}><Plus size={14} /> {t("agents.addRoutine")}</button>
+        </div>
+      </div>
+      {agent.routines.length === 0
+        ? <div className="ac-empty ag-empty"><span className="ac-empty-icon"><CalendarClock size={20} /></span><h3>{t("agents.routinesEmptyTitle")}</h3><p>{t("agents.routinesEmpty")}</p></div>
+        : <ul className="ag-list">
+            {agent.routines.map((r) => (
+              <li key={r.id} className="ag-task">
+                <div className="ag-row agv-routine">
+                  <label className="switch" title={t("agents.enabled")}>
+                    <input type="checkbox" checked={r.enabled} onChange={(e) => set(agent.routines.map((x) => (x.id === r.id ? { ...x, enabled: e.target.checked } : x)))} />
+                    <span />
+                  </label>
+                  <span className="ag-main">
+                    <span className="ag-title">{r.prompt.split("\n")[0]}</span>
+                    <span className="ag-sub">{when(r)} · {r.enabled ? t("agents.nextRun", { when: fmt(nextRun(r, Math.max(Date.now(), r.lastRun ?? 0))) }) : t("agents.paused")}
+                      {r.lastRun && ` · ${t("agents.lastRun", { when: fmt(r.lastRun) })}`}
+                      {` · ${t(`agents.runIn_${r.runIn ?? "thread"}`)}`}{r.missed === "skip" && ` · ${t("agents.missed_skip")}`}</span>
+                  </span>
+                  <button className="btn sm" onClick={() => runRoutine(agent.id, r.id)}><Play size={12} /> {t("agents.runNow")}</button>
+                  <button className="icon-btn sm ghost" title={t("agents.remove")} aria-label={t("agents.remove")} onClick={() => set(agent.routines.filter((x) => x.id !== r.id))}><Trash2 size={13} /></button>
+                </div>
+              </li>
+            ))}
+          </ul>}
+    </div>
+  );
+}
+
+function MemoryTab({ agent }: { agent: Agent }) {
+  const t = useT();
+  const [text, setText] = useState("");
+  const add = () => { addMemory(agent.id, text); setText(""); };
+  const list = [...agent.memories].sort((p, q) => q.created - p.created);
+  return (
+    <div className="agv-pane agv-form">
+      <label className="agv-check">
+        <span className="switch"><input type="checkbox" checked={agent.memoryOn} onChange={(e) => patchAgent(agent.id, { memoryOn: e.target.checked })} /><span /></span>
+        <span><strong>{t("agents.memoryOn")}</strong><small>{t("agents.memoryHint")}</small></span>
+      </label>
+      <div className="ac-compose agv-task-compose agv-mem-add">
+        <input className="agv-mem-input" value={text} maxLength={MEMORY_TEXT} placeholder={t("agents.memoryAdd")} spellCheck={false}
+          onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") add(); }} />
+        <button className="btn primary sm ag-add" disabled={!text.trim()} onClick={add}><Plus size={14} /> {t("agents.memorySave")}</button>
+      </div>
+      {list.length === 0
+        ? <div className="ac-empty ag-empty"><span className="ac-empty-icon"><Brain size={20} /></span><h3>{t("agents.memoryEmptyTitle")}</h3><p>{t("agents.memoryEmpty")}</p></div>
+        : <>
+            <ul className="agv-mems">
+              {list.map((m) => (
+                <li key={m.id}>
+                  <span className="agv-mem-text">{m.text}</span>
+                  <span className="agv-mem-meta">{t(m.by === "agent" ? "agents.memByAgent" : "agents.memByYou")} · {ago(m.created, t)}</span>
+                  <button className="icon-btn sm ghost" title={t("agents.forget")} aria-label={t("agents.forget")} onClick={() => removeMemory(agent.id, m.id)}><Trash2 size={13} /></button>
+                </li>
+              ))}
+            </ul>
+            <div className="ag-actions">
+              <span className="ac-hint">{t("agents.memoryCount", { count: list.length })}</span>
+              <span className="spacer" />
+              <button className="btn sm ghost-danger" onClick={() => patchAgent(agent.id, { memories: [] })}><Trash2 size={13} /> {t("agents.clearMemory")}</button>
+            </div>
+          </>}
+    </div>
+  );
+}
+
+function ProfileTab({ agent, projects, onDeleted }: { agent: Agent; projects: string[]; onDeleted: () => void }) {
+  const t = useT();
+  const { list: accounts } = useProviders();
+  const [d, setD] = useState(agent);
+  const [confirm, setConfirm] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const signed = (accounts ?? []).filter((a) => a.auth.logged_in);
+  const kindsUsed = KINDS.filter((k) => (accounts ?? []).some((a) => a.kind === k.id));
+  const kind = d.pick.startsWith("kind:") ? d.pick.slice(5) : (accounts ?? []).find((a) => a.id === d.pick.slice(3))?.kind ?? "claude";
+  const EDITABLE = ["name", "color", "instructions", "cwd", "pick", "model", "mode"] as const;
+  const dirty = EDITABLE.some((k) => d[k] !== agent[k]);
+  const save = () => { saveAgent({ ...agent, ...d, routines: agent.routines, memories: agent.memories, memoryOn: agent.memoryOn, name: d.name.trim() || agent.name }); setSaved(true); window.setTimeout(() => setSaved(false), 1600); };
+  const allProjects = d.cwd && !projects.includes(d.cwd) ? [d.cwd, ...projects] : projects;
+
+  return (
+    <div className="agv-pane agv-form">
+      <div className="agv-row">
+        <label className="agv-field grow"><span>{t("agents.name")}</span>
+          <input className="agv-input" value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} /></label>
+        <div className="agv-field"><span>{t("agents.color")}</span>
+          <div className="agv-colors">{COLORS.map((c) => (
+            <button key={c} className={`agv-color${d.color === c ? " on" : ""}`} style={{ background: c }} aria-label={c} onClick={() => setD({ ...d, color: c })} />
+          ))}</div></div>
+      </div>
+      <label className="agv-field"><span>{t("agents.instructions")}</span>
+        <textarea className="agv-area" rows={7} value={d.instructions} spellCheck={false} placeholder={t("agents.instructionsHint")}
+          onChange={(e) => setD({ ...d, instructions: e.target.value })} /></label>
+      <div className="ac-compose-bar agv-pills">
+        <Pill icon={Folder} label={t("agents.project")} value={d.cwd} onChange={(v) => setD({ ...d, cwd: v })} disabled={!allProjects.length}>
+          {allProjects.length ? allProjects.map((p) => <option key={p} value={p}>{basename(p)}</option>) : <option value="">{t("agents.noProjects")}</option>}
+        </Pill>
+        <Pill icon={User} label={t("agents.account")} value={d.pick} onChange={(v) => setD({ ...d, pick: v })}>
+          <option value="">{t("agents.anyDefault")}</option>
+          {kindsUsed.map((k) => <option key={k.id} value={`kind:${k.id}`}>{t("agents.anyKind", { name: k.label })}</option>)}
+          {signed.map((a) => <option key={a.id} value={`id:${a.id}`}>{a.name}</option>)}
+        </Pill>
+        <Pill icon={Cpu} label={t("agents.model")} value={d.model} onChange={(v) => setD({ ...d, model: v })}>
+          <option value="">{t("agents.modelDefault")}</option>
+          {(MODELS[kind] ?? []).map((m) => <option key={m} value={m}>{m}</option>)}
+        </Pill>
+        <Pill icon={ShieldCheck} label={t("agents.access")} value={d.mode} onChange={(v) => setD({ ...d, mode: v as Agent["mode"] })}>
+          {MODES.map((m) => <option key={m.id} value={m.id}>{t(m.label)}</option>)}
+        </Pill>
+      </div>
+      {d.mode === "bypassPermissions" && <p className="ag-warn">{t("agents.fullWarn")}</p>}
+      <p className="ac-hint">{t("agents.profileHint")}</p>
+      <div className="ag-actions">
+        {confirm
+          ? <><span className="ag-warn">{t("agents.deleteConfirm", { name: agent.name })}</span>
+              <button className="btn sm agv-danger" onClick={() => { removeAgent(agent.id); onDeleted(); }}>{t("agents.deleteAgent")}</button>
+              <button className="btn sm ghost" onClick={() => setConfirm(false)}>{t("agents.cancel")}</button></>
+          : <button className="btn sm ghost-danger" onClick={() => setConfirm(true)}><Trash2 size={13} /> {t("agents.deleteAgent")}</button>}
+        <span className="spacer" />
+        {saved && <span className="ac-hint">{t("agents.saved")}</span>}
+        <button className="btn primary sm" disabled={!dirty} onClick={save}>{t("agents.save")}</button>
+      </div>
     </div>
   );
 }

@@ -257,7 +257,7 @@ fn start(app: &AppHandle, id: &str, acc_id: String, acc_name: String) {
             cwd: Some(t.cwd.clone()),
             permission_mode: Some(t.permission_mode.clone()),
             session_id: None,
-            resume: false,
+            resume: false, system: None,
         };
         let t = t.clone();
         st.reserved.insert(acc_id.clone());

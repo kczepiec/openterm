@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ChevronLeft, ChevronRight, LogIn, MoreHorizontal, Pencil, Trash2, UserPlus } from "lucide-react";
+import { ChevronsUpDown, ChevronLeft, ChevronRight, LogIn, MoreHorizontal, Pencil, Trash2, UserPlus } from "lucide-react";
 import { useT } from "../i18n";
 import { Switch } from "./Views";
 import "./Providers.css";
@@ -215,6 +215,7 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
             <select className="select" value={settings.default_kind} onChange={(e) => update({ ...settings, default_kind: e.target.value as Kind })}>
               {KINDS.map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}
             </select>
+            <ChevronsUpDown size={14} className="prov-select-caret" />
           </div>
         </div>
       </div>

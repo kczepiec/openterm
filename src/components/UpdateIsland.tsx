@@ -19,8 +19,9 @@ const FOCUS_MIN_GAP_MS = 60 * 1000;
  * cause an extra request for latest.json.
  */
 const RELEASE_FEED = "https://ntfy.sh/openterm-releases/sse";
-/** latest.json can lag the release on GitHub's CDN for a little while: check again after these delays. */
-const PUSH_RETRIES_MS = [0, 20_000, 60_000, 180_000];
+/** latest.json can lag the release on GitHub's CDN by several minutes: keep checking until it names
+ *  the new version (each check is one small request; they stop once an update is found). */
+const PUSH_RETRIES_MS = [0, 15_000, 30_000, 60_000, 90_000, 120_000, 180_000, 240_000, 360_000, 480_000, 720_000];
 const PUSH_MIN_GAP_MS = 30_000;
 
 /** Uses the Tauri updater plugin when it is configured; otherwise stays hidden. */

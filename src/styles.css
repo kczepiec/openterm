@@ -807,3 +807,15 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
   transition: transform .28s cubic-bezier(.32, .72, 0, 1), opacity .18s ease; }
 .rp-shell.open > .right-panel { transform: none; opacity: 1; }
 @media (prefers-reduced-motion: reduce) { .rp-shell, .rp-shell > .right-panel { transition: none; } }
+
+/* pinned sidebar views: a pin button on hover, a divider under the pinned group */
+.nav li { position: relative; }
+.nav li .nav-pin { flex: none; width: 22px; height: 22px; margin-right: -4px; display: grid; place-items: center; border-radius: 6px;
+  color: var(--text-faint); background: transparent; opacity: 0; transition: opacity .12s ease, background-color .12s ease, color .12s ease; }
+.nav li:hover .nav-pin, .nav li .nav-pin:focus-visible { opacity: 1; }
+.nav li .nav-pin:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+.nav li:hover kbd { display: none; }
+.nav li.pin-end { margin-bottom: 9px; }
+.nav li.pin-end::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -5px; height: 1px; background: color-mix(in srgb, var(--text) 8%, transparent); pointer-events: none; }
+.sidebar.slim .nav li .nav-pin { display: none; }
+.sidebar.slim .nav li.pin-end::after { left: 6px; right: 6px; }

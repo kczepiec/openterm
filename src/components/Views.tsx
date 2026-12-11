@@ -252,9 +252,11 @@ export interface Settings {
   cursorStyle: "bar" | "block" | "underline";
   /** Sidebar views the user switched off (chosen in the first-run wizard or in the Appearance tab). */
   hiddenNav: string[];
+  /** Sidebar views pinned to the top, in pin order. */
+  pinnedNav: string[];
 }
 
-export const DEFAULT_SETTINGS: Settings = { fontSize: 14, showRightPanel: true, themeId: "charcoal", opacity: 1, blur: true, cursorStyle: "bar", hiddenNav: [] };
+export const DEFAULT_SETTINGS: Settings = { fontSize: 14, showRightPanel: true, themeId: "charcoal", opacity: 1, blur: true, cursorStyle: "bar", hiddenNav: [], pinnedNav: [] };
 
 /** iOS-style on/off switch (native checkbox underneath for keyboard + a11y). */
 export function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label?: string }) {

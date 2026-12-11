@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Boxes, ChevronDown, ChevronRight, ChevronUp, Cog, Folder, ListTree, Network, Plus, ScrollText,
-  Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, PanelLeft, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot,
+  Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, PanelLeft, Pin, PinOff, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -146,7 +146,10 @@ export default function App() {
   const [broadcastOn, setBroadcastOn] = useState(false);
   const [aiSeed, setAiSeed] = useState<{ prompt: string; nonce: number } | undefined>();
   const [settings, setSettingsState] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, ...load<Partial<Settings>>("settings", {}) }));
-  const visibleNav = NAV.filter((n) => n.id === "terminal" || n.id === "settings" || !settings.hiddenNav.includes(n.id));
+  // pinned views come first, in the order they were pinned
+  const shownNav = NAV.filter((n) => n.id === "terminal" || n.id === "settings" || !settings.hiddenNav.includes(n.id));
+  const pinned = settings.pinnedNav.map((id) => shownNav.find((n) => n.id === id)).filter((n): n is (typeof shownNav)[number] => !!n);
+  const visibleNav = [...pinned, ...shownNav.filter((n) => !settings.pinnedNav.includes(n.id))];
   const [snippets, setSnippetsState] = useState<Snippet[]>(() => load<Snippet[]>("snippets", []));
   const [projects, setProjectsState] = useState<string[] | null>(() => load<string[] | null>("projects", null));
   const [favSnippets, setFavSnippetsState] = useState<string[]>(() => load("snippetFavorites", []));
@@ -561,10 +564,15 @@ export default function App() {
           <ul className="nav" ref={navRef}>
             {navInd && <span className="nav-indicator" style={{ transform: `translateY(${navInd.y}px)`, height: navInd.h }} />}
             {visibleNav.map((n, i) => (
-              <li key={n.id} className={(n.id === "settings" ? settingsOpen : view === n.id) ? "active" : ""} onClick={() => setView(n.id)}
+              <li key={n.id} className={`${(n.id === "settings" ? settingsOpen : view === n.id) ? "active" : ""}${i === pinned.length - 1 && i < visibleNav.length - 1 ? " pin-end" : ""}`} onClick={() => setView(n.id)}
                 title={slim ? (i < 9 ? `${n.label} (${modKey}${i + 1})` : n.label) : undefined}>
                 <n.icon size={17} />
                 <span>{n.label}</span>
+                <button className={`nav-pin${settings.pinnedNav.includes(n.id) ? " on" : ""}`}
+                  title={t(settings.pinnedNav.includes(n.id) ? "app.unpin" : "app.pin")} aria-label={t(settings.pinnedNav.includes(n.id) ? "app.unpin" : "app.pin")}
+                  onClick={(e) => { e.stopPropagation(); patchSettings({ pinnedNav: settings.pinnedNav.includes(n.id) ? settings.pinnedNav.filter((x) => x !== n.id) : [...settings.pinnedNav, n.id] }); }}>
+                  {settings.pinnedNav.includes(n.id) ? <PinOff size={13} /> : <Pin size={13} />}
+                </button>
                 {i < 9 && <kbd>{modKey}{i + 1}</kbd>}
               </li>
             ))}

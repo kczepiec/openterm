@@ -568,7 +568,7 @@ const PERMISSION_MODES: [&str; 4] = ["default", "acceptEdits", "plan", "bypassPe
 
 /// Codex has no "default with prompts", so a group reader gets the read-only sandbox explicitly.
 fn codex_sandbox(mode: &str, team_role: Option<&str>) -> &'static str {
-    if team_role == Some("reader") {
+    if matches!(team_role, Some("reader" | "orchestrator")) {
         return "read-only";
     }
     match mode {
@@ -579,12 +579,12 @@ fn codex_sandbox(mode: &str, team_role: Option<&str>) -> &'static str {
 }
 
 /// The effective permission mode of a group member: an editor edits but asks for the rest, a
-/// reader asks and cannot edit, the orchestrator only plans.
+/// reader asks and cannot edit, the orchestrator runs like a reader and may call `team_ask`.
 fn group_mode(mode: &str, team_role: Option<&str>) -> String {
     match team_role {
         Some("editor") => "acceptEdits",
         Some("reader") => "default",
-        Some("orchestrator") => "plan",
+        Some("orchestrator") => "default",
         _ => mode,
     }
     .to_string()
@@ -662,7 +662,7 @@ pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String
         out.push("--allowedTools".into());
         out.extend(allowed);
     }
-    if team_role == Some("reader") {
+    if matches!(team_role, Some("reader" | "orchestrator")) {
         out.push("--disallowedTools".into());
         out.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"].map(String::from));
     }
@@ -918,15 +918,19 @@ mod tests {
     fn group_roles_set_modes_and_tools() {
         assert_eq!(group_mode("bypassPermissions", Some("editor")), "acceptEdits");
         assert_eq!(group_mode("acceptEdits", Some("reader")), "default");
-        assert_eq!(group_mode("acceptEdits", Some("orchestrator")), "plan");
+        assert_eq!(group_mode("acceptEdits", Some("orchestrator")), "default");
         assert_eq!(group_mode("bypassPermissions", None), "bypassPermissions");
         let r = claude_permission_args("default", true, &[], &["Bash(npm test:*)".into(), "Bash(rm:*)".into()], Some("reader"));
         let i = r.iter().position(|x| x == "--disallowedTools").expect("readers can't edit");
         assert_eq!(&r[i + 1..i + 5], ["Edit", "Write", "MultiEdit", "NotebookEdit"]);
         assert!(r.contains(&"Bash(npm test:*)".to_string()) && !r.contains(&"Bash(rm:*)".to_string()));
         assert!(r.contains(&"--permission-prompt-tool".to_string()));
-        let o = claude_permission_args("plan", true, &[], &[], Some("orchestrator"));
+        let o = claude_permission_args("default", true, &[], &["Bash(npm test:*)".into()], Some("orchestrator"));
         assert!(o.contains(&"mcp__openterm_board__team_ask".to_string()));
+        assert!(o.contains(&"--permission-prompt-tool".to_string()) && o.contains(&"Bash(npm test:*)".to_string()));
+        let i = o.iter().position(|x| x == "--disallowedTools").expect("orchestrators can't edit");
+        assert_eq!(&o[i + 1..i + 5], ["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+        assert_eq!(codex_sandbox("default", Some("orchestrator")), "read-only");
         assert!(!claude_permission_args("default", true, &[], &[], Some("reader")).iter().any(|x| x.ends_with("team_ask")));
     }
 

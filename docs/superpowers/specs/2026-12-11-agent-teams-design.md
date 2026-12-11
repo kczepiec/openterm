@@ -67,7 +67,7 @@ Group { id, name, orchestratorId, members: [{ agentId, role, edits: boolean }], 
   - the group's own allow list, `Group.allow`, e.g. `Bash(npm test:*)` and `Bash(cargo test:*)`.
 - Any other command a non-editor runs goes to the user as an approval in the group thread (the user picked option C).
 - `Group.allow` patterns pass the same `valid_pattern` / `isRefused` checks as saved approvals, so `Bash(rm:*)` and similar can't be added.
-- The orchestrator runs in `plan` with the board server, so it only reads and delegates.
+- The orchestrator runs like a reader (default mode, no edits, approvals) with the board server and may call `team_ask`. Plan mode refuses MCP tools not marked read-only, and `team_ask` makes members change files, so it can't be marked so (found with the real CLI).
 - An agent can be in several groups.
 - The model comes from the agent (`agent.model`). That is how cheap and expensive models are picked.
 
@@ -115,7 +115,7 @@ The group thread is a `Chat` with:
 ### Approvals
 
 - Member turns use `claude_permission_args` as any turn does.
-- The orchestrator runs in `plan` mode with the board server, so it only reads and delegates.
+- The orchestrator runs like a reader (default mode, no edits, approvals) with the board server and may call `team_ask`. Plan mode refuses MCP tools not marked read-only, and `team_ask` makes members change files, so it can't be marked so (found with the real CLI).
 - `team_ask` is added to the orchestrator's `--allowedTools`. Calling it is not risky: what members do is checked in their own turns.
 
 ## Builder's calls (after the builder check)

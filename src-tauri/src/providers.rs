@@ -764,9 +764,10 @@ pub(crate) async fn run_turn(
                 let f = crate::agent_mcp::write_claude_config(app, &servers, board_ep.as_ref())?;
                 cmd.arg("--mcp-config").arg(&f.0);
                 _mcp_file = Some(f);
-                let ids: Vec<(String, String)> = servers.iter().map(|s| (s.id.clone(), s.url.clone())).collect();
-                cmd.args(claude_permission_args(&mode, board_ep.is_some(), &ids, &allow, team_role.as_deref()));
             }
+            // outside the MCP block: a reader's edit ban must hold even when the board failed to start
+            let ids: Vec<(String, String)> = servers.iter().map(|s| (s.id.clone(), s.url.clone())).collect();
+            cmd.args(claude_permission_args(&mode, board_ep.is_some(), &ids, &allow, team_role.as_deref()));
         }
         Kind::Codex => {
             let (mut overrides, mut env) = crate::agent_mcp::codex_overrides(&servers);
@@ -927,6 +928,13 @@ mod tests {
         let o = claude_permission_args("plan", true, &[], &[], Some("orchestrator"));
         assert!(o.contains(&"mcp__openterm_board__team_ask".to_string()));
         assert!(!claude_permission_args("default", true, &[], &[], Some("reader")).iter().any(|x| x.ends_with("team_ask")));
+    }
+
+    #[test]
+    fn readers_cannot_edit_without_board_or_servers() {
+        let r = claude_permission_args("default", false, &[], &[], Some("reader"));
+        assert_eq!(r, ["--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit"]);
+        assert!(claude_permission_args("default", false, &[], &[], None).is_empty());
     }
 
     #[test]

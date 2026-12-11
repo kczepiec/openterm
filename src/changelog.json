@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.5",
+    "changes": [
+      { "type": "added", "en": "Providers: connect several Claude Code and ChatGPT (Codex) accounts. Agents can spread work across them by remaining usage.", "pl": "Dostawcy: podłącz kilka kont Claude Code i ChatGPT (Codex). Agenci mogą rozkładać pracę według pozostałego limitu." },
+      { "type": "added", "en": "Account usage rings in the sidebar, with 5-hour and weekly limits on hover.", "pl": "Pierścienie zużycia kont na pasku bocznym, z limitem 5-godzinnym i tygodniowym po najechaniu." },
+      { "type": "added", "en": "Automations: a drag-and-drop canvas with a diagram mode, agent steps, an ask-an-agent condition and drawing tools.", "pl": "Automatyzacje: kanwa drag & drop z trybem diagramu, krokami agenta, warunkiem „zapytaj agenta” i narzędziami do rysowania." }
+    ]
+  },
+  {
     "version": "0.2.4",
     "changes": [
       { "type": "improved", "en": "New versions show up within seconds of their release.", "pl": "Nowe wersje pojawiają się kilka sekund po wydaniu." }

@@ -708,9 +708,10 @@ export default function App() {
           </footer>
         </main>
 
-        {settings.showRightPanel && (
+        {/* stays mounted so it can slide in and out instead of popping */}
+        <div className={`rp-shell${settings.showRightPanel ? " open" : ""}`} inert={!settings.showRightPanel} aria-hidden={!settings.showRightPanel}>
           <RightPanel stats={stats} cpuHistory={cpuHistory} containers={containers} ports={ports} git={git} onRefreshContainers={refreshContainers} />
-        )}
+        </div>
       </div>
 
       {pendingRun && <SnippetRunDialog snippet={pendingRun.snippet} enter={pendingRun.enter} onRun={sendToTerminal} onClose={() => setPendingRun(null)} />}

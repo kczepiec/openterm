@@ -693,7 +693,7 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 
 /* grids and lists cascade item by item */
 @keyframes item-in { from { opacity: 0; transform: translateY(8px) scale(.98); } }
-.pxm-grid > *, .ssh-grid > *, .list > *, .snip-list > *, .auto-list > * , .right-panel > * { animation: item-in .45s var(--spring) backwards; }
+.pxm-grid > *, .ssh-grid > *, .list > *, .snip-list > *, .auto-list > * { animation: item-in .45s var(--spring) backwards; }
 .pxm-grid > :nth-child(1), .list > :nth-child(1), .right-panel > :nth-child(1) { animation-delay: 60ms; }
 .pxm-grid > :nth-child(2), .list > :nth-child(2), .right-panel > :nth-child(2) { animation-delay: 95ms; }
 .pxm-grid > :nth-child(3), .list > :nth-child(3), .right-panel > :nth-child(3) { animation-delay: 130ms; }
@@ -771,20 +771,39 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 .ot-tip.on { opacity: 1; transform: none; }
 @media (prefers-reduced-motion: reduce) { .ot-tip { transition: none; } }
 
-/* collapsed sidebar: a narrow rail of icons, labels move to tooltips */
+/* collapsed sidebar: a narrow rail of icons, labels move to tooltips. Icons keep their x position
+   while the rail animates; only the labels fade, so nothing jumps. */
 .side-toggle { margin-left: 4px; color: var(--text-dim); }
 .side-toggle:hover { color: var(--text); }
-.sidebar { transition: width .2s var(--ease-out, ease), padding .2s var(--ease-out, ease); }
-.sidebar.slim { width: 64px; padding-left: 6px; padding-right: 6px; overflow-x: hidden; }
-.sidebar.slim .side-label > span, .sidebar.slim > .side-label, .sidebar.slim .side-empty, .sidebar.slim .side-count,
+.sidebar { --rail-ease: cubic-bezier(.32, .72, 0, 1); transition: width .28s var(--rail-ease); overflow-x: hidden; }
+.sidebar .nav li, .sidebar .side-list li, .sidebar .workspace, .sidebar .side-label { white-space: nowrap; overflow: hidden; }
+.sidebar .nav li span, .sidebar .side-list li > span:last-of-type, .sidebar .workspace > span, .sidebar .workspace > .dim,
+.sidebar .side-label > span, .sidebar .side-count, .sidebar > .side-label, .sidebar .upd {
+  transition: opacity .16s ease .08s; }
+.sidebar .side-label { transition: padding .28s var(--rail-ease); }
+.sidebar .side-label > span { min-width: 0; overflow: hidden; text-overflow: clip; }
+.sidebar .nav li > svg, .sidebar .side-list li > svg, .sidebar .side-list li > .dot, .sidebar .workspace > svg:first-child, .sidebar .side-label > button { flex-shrink: 0; }
+.sidebar .nav li span, .sidebar .workspace > span { min-width: 0; }
+.sidebar .side-empty { max-height: 4.5em; overflow: hidden; transition: max-height .28s var(--rail-ease), opacity .16s ease .08s; }
+
+.sidebar.slim { width: 60px; }
 .sidebar.slim .nav li span, .sidebar.slim .nav li kbd, .sidebar.slim .side-list li > span:last-of-type,
-.sidebar.slim .side-remove, .sidebar.slim .workspace > span, .sidebar.slim .workspace > .dim { display: none !important; }
-.sidebar.slim .workspace { justify-content: center; padding-left: 0; padding-right: 0; height: 36px; }
+.sidebar.slim .workspace > span, .sidebar.slim .workspace > .dim, .sidebar.slim .side-label > span, .sidebar.slim .side-count,
+.sidebar.slim > .side-label, .sidebar.slim .upd { opacity: 0; transition-delay: 0s; transition-duration: .1s; pointer-events: none; }
+.sidebar.slim .side-empty { max-height: 0; opacity: 0; }
+.sidebar.slim .side-label { padding-right: 9px; }
+.sidebar.slim .side-remove { display: none !important; }
 .sidebar.slim .ws-menu { right: auto; width: 240px; }
-.sidebar.slim .nav li { justify-content: center; padding: 0; }
-.sidebar.slim .side-section { margin-top: 10px; padding-top: 10px; }
-.sidebar.slim .side-label { justify-content: center; padding: 0; margin-bottom: 4px; }
-.sidebar.slim .side-list li { justify-content: center; padding-left: 0; padding-right: 0; position: relative; }
-.sidebar.slim .side-list li .dot { position: absolute; top: 6px; right: 10px; }
-.sidebar.slim .side-rings { grid-template-columns: 52px; padding: 0; justify-content: center; }
-.sidebar.slim .upd { display: none; }
+.sidebar .side-ring { transition: background-color .12s ease, transform .28s var(--rail-ease); transform-origin: left center; }
+.sidebar.slim .side-ring { transform: scale(.77); }
+.sidebar.slim .side-ring:active { transform: scale(.72); }
+@media (prefers-reduced-motion: reduce) { .sidebar, .sidebar * { transition-duration: 0s !important; transition-delay: 0s !important; } }
+
+/* right panel slides in like the sidebar rail */
+.rp-shell { width: 0; flex-shrink: 0; overflow: hidden; display: flex; justify-content: flex-start;
+  transition: width .28s cubic-bezier(.32, .72, 0, 1); }
+.rp-shell.open { width: 360px; }
+.rp-shell > .right-panel { flex: none; width: 360px; transform: translateX(24px); opacity: 0;
+  transition: transform .28s cubic-bezier(.32, .72, 0, 1), opacity .18s ease; }
+.rp-shell.open > .right-panel { transform: none; opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .rp-shell, .rp-shell > .right-panel { transition: none; } }

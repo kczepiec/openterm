@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import OpenTermLogo from "./Logo";
+import { beam } from "../beam";
 import changelog from "../changelog.json";
 import { useLang, useT } from "../i18n";
 import "./WhatsNew.css";
@@ -25,11 +26,17 @@ export default function WhatsNew({ entries, onClose }: { entries: Entry[]; onClo
   const lang = useLang();
   const [latest, ...older] = entries;
   const [showOlder, setShowOlder] = useState(false);
+  const logo = useRef<HTMLDivElement>(null);
+  // Same iridescent beam as the update tile, landing on the logo once the sheet has settled.
+  useEffect(() => {
+    const id = setTimeout(() => { if (logo.current) void beam(logo.current, "in", 900); }, 250);
+    return () => clearTimeout(id);
+  }, []);
   return (
     <div className="overlay wn-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="wn-sheet" role="dialog" aria-labelledby="wn-title">
         <header className="wn-head">
-          <div className="wn-logo"><OpenTermLogo size={40} /></div>
+          <div className="wn-logo" ref={logo}><OpenTermLogo size={40} /></div>
           <span className="wn-pill">{t("whatsNew.updated", { version: latest.version })}</span>
           <h2 id="wn-title">{t("whatsNew.heading")}</h2>
         </header>

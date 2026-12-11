@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.8",
+    "changes": [
+      { "type": "improved", "en": "After a release, open apps keep checking for the update for longer, so the notice shows up even when GitHub is slow to publish it.", "pl": "Po wydaniu otwarte aplikacje dłużej sprawdzają aktualizację, więc powiadomienie pojawia się nawet gdy GitHub publikuje ją z opóźnieniem." },
+      { "type": "fixed", "en": "The default provider picker in Settings no longer draws its icon over the name.", "pl": "Wybór domyślnego dostawcy w Ustawieniach nie rysuje już ikony na nazwie." }
+    ]
+  },
+  {
     "version": "0.2.7",
     "changes": [
       { "type": "added", "en": "Agents replace chats: each agent has a mascot, its own instructions, project, account and model, a main conversation and background task threads.", "pl": "Agenci zamiast czatów: każdy ma maskotkę, własne instrukcje, projekt, konto i model, główną rozmowę oraz wątki zadań w tle." },

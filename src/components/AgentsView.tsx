@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ConnectorsTab, useConnectors } from "./AgentConnectors";
-import { Archive, ArchiveRestore, Dices, Plug, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
+import { Archive, ArchiveRestore, Dices, Plug, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Lock, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
   Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu, X } from "lucide-react";
 import { locale, useT } from "../i18n";
 import { basename } from "../api";
@@ -26,6 +26,14 @@ function accountLabel(pick: string, accounts: ReturnType<typeof useProviders>["l
   if (!pick) return t("agents.anyDefault");
   if (pick.startsWith("kind:")) return t("agents.anyKind", { name: KINDS.find((k) => k.id === pick.slice(5))?.label ?? pick.slice(5) });
   return (accounts ?? []).find((a) => a.id === pick.slice(3))?.name ?? t("agents.anyDefault");
+}
+
+/** Time of day for today, a short date before that. */
+function clock(ms: number) {
+  const d = new Date(ms);
+  return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString(locale(), { day: "numeric", month: "short" });
 }
 
 export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }: Props) {
@@ -72,15 +80,29 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
             {agents.map((a) => {
               const mine = chats.filter((c) => c.agentId === a.id);
               const working = mine.filter((c) => isRunning(c.id)).length;
+              const open = mine.filter((c) => c.task && !c.archived && (isRunning(c.id) || c.pending !== undefined)).length;
+              const latest = mine.reduce<Chat | undefined>((p, c) => (c.items.length && (!p || c.updated > p.updated) ? c : p), undefined);
+              // the agent's own last words, from whichever of its threads answered most recently
+              const last = [...mine].sort((p, q) => q.updated - p.updated)
+                .map((c) => [...c.items].reverse().find((i) => i.role === "agent" || i.role === "error")).find(Boolean);
+              const role = a.instructions.trim().split("\n")[0];
               return (
                 <li key={a.id} className={a.id === agent?.id ? "on" : ""}>
                   <button className="ac-item agv-item" onClick={() => pick(a.id)}>
-                    <AgentAvatar agent={a} size={30} mood={agentMood(a.id, chats)} />
+                    <span className="agv-item-face">
+                      <AgentAvatar agent={a} size={46} mood={agentMood(a.id, chats)} />
+                      {open > 0 && <span className="agv-item-badge" title={t("agents.openTasks", { count: open })}>{open > 99 ? "99+" : open}</span>}
+                    </span>
                     <span className="agv-item-text">
-                      <span className="ac-item-title">{a.name}</span>
-                      <span className="ac-item-sub">
-                        <span>{working ? t("agents.working", { count: working }) : basename(a.cwd) || t("agents.noProject")}</span>
+                      <span className="agv-item-top">
+                        <span className="agv-item-name">{a.name}</span>
+                        {a.mode === "plan" && <Lock className="agv-item-lock" size={12} aria-label={t("agents.readOnly")} />}
+                        {role && <span className="agv-item-role">{role}</span>}
+                        {latest && <span className="agv-item-when">{clock(latest.updated)}</span>}
+                      </span>
+                      <span className="agv-item-last">
                         {working > 0 && <i className="ac-live" />}
+                        <span>{last && "text" in last ? last.text.replace(/\s+/g, " ") : basename(a.cwd) || t("agents.noMessages")}</span>
                       </span>
                     </span>
                   </button>

@@ -391,7 +391,7 @@ function drain(agentId: string) {
   for (const h of held.filter((x) => chats.find((c) => c.id === x.chatId)?.agentId === agentId)) {
     if (busyTasks(agentId) >= TASK_LIMIT) return;
     held = held.filter((x) => x !== h);
-    sendAnswer(h.chatId, h.request, h.decision, h.reason);
+    sendAnswer(h.chatId, h.request, h.decision, h.reason, h.pattern);
   }
   const waiting = chats.filter((c) => c.agentId === agentId && c.pending !== undefined).sort((a, b) => a.updated - b.updated);
   for (const c of waiting) {
@@ -581,20 +581,22 @@ function applyBoard(agentId: string | undefined, text: string, project?: string,
 // Claude asks before anything off its allow list (board_mcp.rs `approve`); the question shows in the
 // thread and the user's answer goes back with approval_reply.
 
-type Held = { chatId: string; request: string; decision: Decision; reason?: string };
+type Held = { chatId: string; request: string; decision: Decision; reason?: string; pattern?: string };
 /** Answers to task threads that found no free slot; drain() sends them when one frees. */
 let held: Held[] = [];
 
-function sendAnswer(chatId: string, request: string, decision: Decision, reason?: string) {
-  void invoke("approval_reply", { request, decision, reason: reason ?? null });
+/** `pattern`: the "Always allow" pattern just saved; Claude applies it for the rest of the turn too. */
+function sendAnswer(chatId: string, request: string, decision: Decision, reason?: string, pattern?: string) {
+  void invoke("approval_reply", { request, decision, reason: reason ?? null, pattern: pattern ?? null });
   chats = applyAnswer(chats, chatId, request, decision, reason);
   commit();
 }
 
 /** The user answers a question; "always" also saves `pattern` (on the agent, or the chat). */
 export function answerApproval(chatId: string, request: string, decision: Decision, opts: { reason?: string; pattern?: string } = {}) {
-  if (decision === "always" && opts.pattern) {
-    const saved = saveAllow(agents, chats, chatId, opts.pattern);
+  const pattern = decision === "always" ? opts.pattern : undefined;
+  if (pattern) {
+    const saved = saveAllow(agents, chats, chatId, pattern);
     if (!saved) return;
     agents = saved.agents;
     chats = saved.chats;
@@ -602,11 +604,11 @@ export function answerApproval(chatId: string, request: string, decision: Decisi
   const chat = chats.find((c) => c.id === chatId);
   // a task thread that gave its slot away while waiting takes one back before it goes on
   if (chat?.task && chat.agentId && decision !== "denied" && busyTasks(chat.agentId) >= TASK_LIMIT) {
-    held = [...held.filter((h) => h.request !== request), { chatId, request, decision, reason: opts.reason }];
+    held = [...held.filter((h) => h.request !== request), { chatId, request, decision, reason: opts.reason, pattern }];
     commit();
     return;
   }
-  sendAnswer(chatId, request, decision, opts.reason);
+  sendAnswer(chatId, request, decision, opts.reason, pattern);
 }
 
 /** Whether an answer waits for a free slot. */

@@ -25,7 +25,7 @@ import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
-import { applyFlowEvent, staleFlows, type FlowEvent } from "./flowState";
+import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -793,8 +793,10 @@ const flows = new Map<string, FlowRun>();
 /** Runs the agent's loop rules (automation `loop`) as this turn; a missing automation runs a plain turn. */
 function runFlow(id: string, loop: string, text: string, files: string[]) {
   const chat = chats.find((c) => c.id === id);
-  const agent = agents.find((a) => a.id === chat?.agentId);
-  if (!chat || !agent) return;
+  if (!chat) return;
+  const agent = agents.find((a) => a.id === chat.agentId);
+  // the agent was removed meanwhile: a plain turn answers the way it does for a thread with no agent
+  if (!agent) { run(id, text, files); return; }
   const fr: FlowRun = { runId: null, early: [] };
   let stopped = false;
   flows.set(id, fr);
@@ -809,7 +811,15 @@ function runFlow(id: string, loop: string, text: string, files: string[]) {
     commit();
   };
   void (async () => {
-    const autos = await invoke<{ id: string }[]>("automations_get").catch(() => []);
+    let autos: { id: string }[];
+    try {
+      autos = await invoke<{ id: string }[]>("automations_get");
+    } catch (err) {
+      push(id, { role: "error", text: tr("agents.flowNoList", { error: String(err) }) });
+      end();
+      return;
+    }
+    // the automation was deleted: the agent answers with a plain turn
     if (!autos.some((a) => a.id === loop)) {
       end();
       if (!stopped) run(id, text, files);
@@ -827,7 +837,7 @@ function runFlow(id: string, loop: string, text: string, files: string[]) {
       providerId: chat.account ?? (type === "id" ? val : undefined),
       kind: chat.account ? undefined : type === "kind" ? (val as Kind) : undefined,
       model: agent.model || undefined,
-      message: text.trim(),
+      message: turnPrompt(text, files),
       nodeSessions: chat.flowSessions ?? {},
     };
     let runId: string;
@@ -855,7 +865,8 @@ function flowEvent(chatId: string, agentId: string, ev: FlowEvent) {
     return;
   }
   if (ev.kind === "answer") {
-    // cards the agent proposes or moves apply now; memory tags are hidden and applied once, at the end
+    // cards the agent proposes or moves apply now; memory tags are hidden: <remember> in an answer that is
+    // not the last one is dropped on purpose, since memory is written once, from the final answer
     const { text, items } = applyBoard(agentId, ev.text, chats.find((c) => c.id === chatId)?.cwd || undefined, true);
     update(chatId, (c) => ({ ...c, items: [...applyFlowEvent(c.items, { ...ev, text: text.replace(REMEMBER, "").replace(FORGET, "").trim() }), ...items].slice(-MAX_ITEMS), updated: Date.now() }));
     return;
@@ -879,9 +890,11 @@ export function startFlows() {
   void invoke("automation_reset_chat_runs").catch(() => {});
   const un = listen<FlowEvent>("flow-event", ({ payload: e }) => {
     const fr = flows.get(e.chatId);
-    const chat = chats.find((c) => c.id === e.chatId);
     // a run this page did not start (one from before a reload)
-    if (!fr || !chat?.agentId) return;
+    if (!fr) return;
+    const chat = chats.find((c) => c.id === e.chatId);
+    // the thread was removed mid-run (its stop already went out): forget the run
+    if (!chat?.agentId) { flows.delete(e.chatId); running.delete(e.chatId); commit(); return; }
     if (fr.runId === null) { fr.early.push(e); return; }
     if (e.runId === fr.runId) flowEvent(e.chatId, chat.agentId, e);
   });
@@ -905,9 +918,7 @@ function run(id: string, text: string, files: string[] = []) {
     if (dropped.length) push(id, { role: "memory", text: `− ${dropped.join("; ")}` });
   };
   const handle = runAgent({
-    prompt: files.length
-      ? `${text.trim()}\n\nAttached files (read them as needed):\n${files.map((f) => `- ${f}`).join("\n")}`.trim()
-      : text.trim(),
+    prompt: turnPrompt(text, files),
     files,
     system: agent ? systemPrompt(agent) : undefined,
     skills: agent ? attached(agent).length > 0 : false,

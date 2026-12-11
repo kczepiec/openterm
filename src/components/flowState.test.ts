@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatItem, FlowItem } from "./agentChat";
-import { applyFlowEvent, stageLine, staleFlows, type FlowEvent } from "./flowState";
+import { applyFlowEvent, stageLine, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
 
 const base = { runId: "r1", chatId: "c1" };
 const stage = (nodeId: string, name: string, runNo: number, status: string, limit = 3): FlowEvent =>
@@ -81,4 +81,12 @@ describe("staleFlows", () => {
     const items = [user, flow({ status: "ok" })];
     expect(staleFlows(items)).toBe(items);
   });
+});
+
+describe("turnPrompt", () => {
+  it("is the trimmed text when nothing is attached", () => expect(turnPrompt("  review this \n", [])).toBe("review this"));
+  it("names the attached files after the text", () =>
+    expect(turnPrompt("review this", ["/a/x.ts", "/b/y.md"])).toBe("review this\n\nAttached files (read them as needed):\n- /a/x.ts\n- /b/y.md"));
+  it("names the files when the message has no text", () =>
+    expect(turnPrompt(" ", ["/a/x.ts"])).toBe("Attached files (read them as needed):\n- /a/x.ts"));
 });

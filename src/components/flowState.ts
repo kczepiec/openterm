@@ -45,3 +45,10 @@ export function staleFlows(items: ChatItem[]): ChatItem[] {
     ? { ...it, status: "stopped", stages: it.stages.map((s) => (s.status === "running" ? { ...s, status: "cancelled" } : s)) }
     : it));
 }
+
+/** What the agent reads for a message: its text, then the attached files by path (plain turns and flows). */
+export function turnPrompt(text: string, files: string[]): string {
+  return files.length
+    ? `${text.trim()}\n\nAttached files (read them as needed):\n${files.map((f) => `- ${f}`).join("\n")}`.trim()
+    : text.trim();
+}

@@ -96,26 +96,23 @@ export default function VaultView() {
           {KINDS.filter((k) => byKind(k.id).length).map((k) => (
             <section key={k.id} className="vault-group">
               <div className="vault-group-title"><k.icon size={12} /> {t(k.label)} <span>{byKind(k.id).length}</span></div>
-              <div className="vault-grid">
+              <ul className="vault-list">
                 {byKind(k.id).map((it) => (
-                  <article key={it.id} className="vault-card">
-                    <div className="vault-card-top">
-                      <span className={`vault-card-icon k-${it.kind}`}><k.icon size={15} /></span>
-                      <div className="vault-card-actions">
-                        <button className="icon-btn sm ghost" title={t("common.edit")} onClick={() => { setForm({ id: it.id, name: it.name, kind: it.kind, username: it.username ?? "", note: it.note ?? "", secret: "" }); setError(""); }}><Pencil size={13} /></button>
-                        <button className={`icon-btn sm ghost${confirmDel === it.id ? " danger" : ""}`} title={confirmDel === it.id ? t("common.confirmDelete") : t("common.delete")} onClick={() => void del(it.id)}><Trash2 size={13} /></button>
-                      </div>
+                  <li key={it.id} className="vault-row">
+                    <span className="vault-row-icon"><k.icon size={14} /></span>
+                    <div className="vault-row-main">
+                      <code className="vault-row-name">${it.name}</code>
+                      <span className="vault-row-note">{confirmDel === it.id ? <b>{t("vault.confirmHint")}</b> : it.note || <i>{t("vault.noNote")}</i>}</span>
                     </div>
-                    <code className="vault-card-name">${it.name}</code>
-                    <div className="vault-card-note">{it.note || <i>{t("vault.noNote")}</i>}</div>
-                    <div className="vault-card-secret">
-                      {it.username && <span className="vault-user"><User size={11} /> {it.username}</span>}
-                      <span className="vault-mask">{"•".repeat(12)}</span>
-                      {confirmDel === it.id && <span className="vault-del-hint">{t("vault.confirmHint")}</span>}
+                    {it.username && <span className="vault-user"><User size={11} /> {it.username}</span>}
+                    <span className="vault-mask">{"•".repeat(8)}</span>
+                    <div className="vault-row-actions">
+                      <button className="icon-btn sm ghost" title={t("common.edit")} onClick={() => { setForm({ id: it.id, name: it.name, kind: it.kind, username: it.username ?? "", note: it.note ?? "", secret: "" }); setError(""); }}><Pencil size={13} /></button>
+                      <button className={`icon-btn sm ghost${confirmDel === it.id ? " danger" : ""}`} title={confirmDel === it.id ? t("common.confirmDelete") : t("common.delete")} onClick={() => void del(it.id)}><Trash2 size={13} /></button>
                     </div>
-                  </article>
+                  </li>
                 ))}
-              </div>
+              </ul>
             </section>
           ))}
           {error && !form && <div className="mcp-error">{error}</div>}

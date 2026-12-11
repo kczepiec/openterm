@@ -2,7 +2,7 @@
   {
     "version": "0.2.18",
     "changes": [
-      { "type": "improved", "en": "Vault now looks like the rest of the app: a regular view header with the Add button, a quieter \"How it works\" card, plain icons, and the add and edit form laid out in cards like Settings.", "pl": "Vault wygląda teraz jak reszta aplikacji: zwykły nagłówek widoku z przyciskiem Dodaj, spokojniejsza karta „Jak to działa”, jednobarwne ikony, a formularz dodawania i edycji ułożony w kartach jak w Ustawieniach." },
+      { "type": "improved", "en": "Vault now looks like the rest of the app: a regular view header with the Add button, a quieter \"How it works\" note, secrets as compact rows grouped in cards, plain icons, and the add and edit form laid out in cards like Settings.", "pl": "Vault wygląda teraz jak reszta aplikacji: zwykły nagłówek widoku z przyciskiem Dodaj, spokojniejsza notka „Jak to działa”, sekrety jako zwarte wiersze w kartach, jednobarwne ikony, a formularz dodawania i edycji ułożony w kartach jak w Ustawieniach." },
       { "type": "improved", "en": "Dialogs share one surface: What's new, onboarding, the tour, snippet and Proxmox dialogs use the same tones, corners and shadow as Settings, in light and dark themes and with a see-through window.", "pl": "Okna dialogowe mają jedną wspólną powierzchnię: Co nowego, wprowadzenie, przewodnik oraz okna snippetów i Proxmoksa używają tych samych tonów, zaokrągleń i cienia co Ustawienia, w jasnym i ciemnym motywie oraz przy przezroczystym oknie." }
     ]
   },

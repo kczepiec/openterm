@@ -35,7 +35,16 @@ pub fn run() {
             // Data from the pre-rename identifier must be in place before the WebView opens.
             migrate::run(app.handle());
             let main = app.config().app.windows.first().cloned().ok_or("no window in tauri.conf.json")?;
-            tauri::WebviewWindowBuilder::from_config(app.handle(), &main)?.build()?;
+            // The window starts hidden: it is transparent, so until the page paints only the traffic
+            // lights would show. The page shows it after its first frame; this is the fallback if it can't.
+            let win = tauri::WebviewWindowBuilder::from_config(app.handle(), &main)?.build()?;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                if !win.is_visible().unwrap_or(true) {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            });
             mcp::init(app.handle());
             automations::init(app.handle());
             monitor::init(app.handle());

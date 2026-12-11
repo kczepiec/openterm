@@ -12,6 +12,8 @@
     "opener:allow-open-url",
     "dialog:default",
     "core:window:allow-set-effects",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
     "notification:default",
     "updater:default",
     "process:allow-restart"

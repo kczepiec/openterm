@@ -118,6 +118,20 @@ export default function App() {
   // Unlock the secret vault once at launch, so the OS asks for keychain access here and nowhere later.
   useEffect(() => { if (!onboarding) invoke("vault_unlock").catch(() => {}); }, [onboarding]);
   const startTour = useCallback(() => { setSettingsOpen(false); setPalette(false); setViewRaw("terminal"); setTimeout(() => setTourOn(true), 80); }, []);
+  // The window starts hidden (tauri.conf.json) so a transparent, empty window with only the traffic
+  // lights never shows. Show it once the first render is in the DOM. Not by animation frame: a hidden
+  // WebView may not run frames at all.
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    const id = setTimeout(() => {
+      import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
+        const w = getCurrentWindow();
+        await w.show();
+        await w.setFocus();
+      }).catch(() => {});
+    }, 0);
+    return () => clearTimeout(id);
+  }, []);
   const [fullscreen, setFullscreen] = useState(false);
   // Settings open as a dialog over the current view, never as a page.
   useEffect(() => {

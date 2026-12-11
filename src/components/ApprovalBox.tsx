@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Check, FilePen, Plug, ShieldAlert, ShieldCheck, ShieldQuestion, SquareTerminal, X } from "lucide-react";
 import { useT } from "../i18n";
 import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
-import { enterAllows, isRefused } from "./approvalState";
+import { ASK_TOOL, enterAllows, isRefused } from "./approvalState";
+import { QuestionBox } from "./QuestionBox";
 import "./ApprovalBox.css";
 
 const EDITS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
@@ -43,8 +44,14 @@ function title(item: ApprovalItem, t: ReturnType<typeof useT>) {
   return { Icon: Plug, text: t("agents.apvTool", { server, tool }) };
 }
 
-/** An agent's question in its thread: allow once, always allow a pattern, or deny with a reason. */
+/** An agent's question in its thread: allow once, always allow a pattern, or deny with a reason.
+ *  An AskUserQuestion gets the question card instead. */
 export function ApprovalBox({ item, chatId }: { item: ApprovalItem; chatId: string }) {
+  if (item.tool === ASK_TOOL) return <QuestionBox item={item} chatId={chatId} />;
+  return <Approval item={item} chatId={chatId} />;
+}
+
+function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
   const t = useT();
   const box = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<"ask" | "always" | "deny">("ask");

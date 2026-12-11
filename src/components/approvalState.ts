@@ -2,7 +2,7 @@
 // agentChat.ts so they can be tested without the Tauri runtime.
 import type { Agent, ApprovalItem, Chat } from "./agentChat";
 
-export type Decision = "allowed" | "always" | "denied";
+export type Decision = "allowed" | "always" | "denied" | "answered";
 
 const isQuestion = (i: Chat["items"][number]): i is ApprovalItem => i.role === "approval";
 
@@ -13,10 +13,53 @@ export function closeStale(chats: Chat[]): Chat[] {
     : c));
 }
 
-export function applyAnswer(chats: Chat[], chatId: string, request: string, state: ApprovalItem["state"], reason?: string): Chat[] {
+export function applyAnswer(chats: Chat[], chatId: string, request: string, state: ApprovalItem["state"], reason?: string, answers?: Record<string, string>): Chat[] {
   return chats.map((c) => (c.id !== chatId ? c : {
-    ...c, items: c.items.map((i) => (isQuestion(i) && i.request === request ? { ...i, state, ...(reason ? { reason } : {}) } : i)),
+    ...c, items: c.items.map((i) => (isQuestion(i) && i.request === request ? { ...i, state, ...(reason ? { reason } : {}), ...(answers ? { answers } : {}) } : i)),
   }));
+}
+
+// ---------- AskUserQuestion ----------
+// Claude's question tool reaches the permission prompt; its answer is the user's choices (board_mcp.rs `ask_answers`).
+
+export const ASK_TOOL = "AskUserQuestion";
+export type AskQuestion = { question: string; header: string; options: { label: string; description: string }[]; multiSelect: boolean };
+/** What the agent reads for a skipped question. */
+export const SKIPPED = "The user skipped this question";
+/** Longest answer to one question; the backend refuses longer ones. */
+export const ASK_MAX = 2000;
+
+/** The questions of an AskUserQuestion input; malformed parts are dropped. */
+export function askQuestions(input: Record<string, unknown>): AskQuestion[] {
+  const qs = Array.isArray(input.questions) ? input.questions : [];
+  const s = (v: unknown) => (typeof v === "string" ? v : "");
+  return qs.flatMap((q: Record<string, unknown>) => (q && typeof q.question === "string" && q.question ? [{
+    question: q.question, header: s(q.header), multiSelect: q.multiSelect === true,
+    options: (Array.isArray(q.options) ? q.options : []).flatMap((o: Record<string, unknown>) => (o && typeof o.label === "string" && o.label ? [{ label: o.label, description: s(o.description) }] : [])),
+  }] : []));
+}
+
+/** One question's state on screen: the labels picked, the user's own words, or skipped. */
+export type AskPick = { picked: string[]; other: string; skipped: boolean };
+export const emptyPick = (): AskPick => ({ picked: [], other: "", skipped: false });
+
+/** The answer the agent gets for one question, or null while it has none. Several labels are joined with ", ". */
+export function askAnswer(q: AskQuestion, p: AskPick): string | null {
+  if (p.skipped) return SKIPPED;
+  const own = p.other.trim();
+  const parts = q.multiSelect ? [...p.picked, ...(own ? [own] : [])] : own ? [own] : p.picked.slice(0, 1);
+  return parts.length ? parts.join(", ").slice(0, ASK_MAX) : null;
+}
+
+/** All answers keyed by question text, or null while any question has none. */
+export function askAnswers(qs: AskQuestion[], picks: AskPick[]): Record<string, string> | null {
+  const out: Record<string, string> = {};
+  for (const [i, q] of qs.entries()) {
+    const a = askAnswer(q, picks[i] ?? emptyPick());
+    if (a === null) return null;
+    out[q.question] = a;
+  }
+  return qs.length ? out : null;
 }
 
 /** Words never saved as "Always allow": they would allow anything. Mirrors approval.rs. */

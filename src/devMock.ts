@@ -166,6 +166,50 @@ function mockPlainRun(a: Record<string, unknown>) {
   });
 }
 
+/** Preview only: answers to AskUserQuestion requests, by request id. */
+const mockAnswers = new Map<string, Record<string, string>>();
+
+/** Preview only: a turn whose message mentions a question: the agent asks with AskUserQuestion (two
+ *  questions, one multi-select), waits for the card's answer and replies with it. */
+function mockAskRun(a: Record<string, unknown>) {
+  const ch = a.onEvent as Cb;
+  let idx = 0;
+  const send = (m: unknown) => (window as any).__TAURI_INTERNALS__.runCallback(ch.id, { message: m, index: idx++ });
+  const board = a.board as { chatId: string; agentId: string } | null;
+  const multi = /\bquestions\b/i.test(String(a.prompt ?? ""));
+  const questions = [
+    { question: "Which database should the new service use?", header: "Database", multiSelect: false, options: [
+      { label: "PostgreSQL", description: "Relational, already runs on the prod host" },
+      { label: "SQLite", description: "One file, no server; fine for a single node" },
+      { label: "Redis", description: "In memory; fast, but data needs snapshots" },
+    ] },
+    ...(multi ? [{ question: "Which checks should run before deploy?", header: "Checks", multiSelect: true, options: [
+      { label: "Unit tests", description: "npm test" }, { label: "Type check", description: "tsc --noEmit" }, { label: "Lint", description: "eslint" },
+    ] }] : []),
+  ];
+  const request = crypto.randomUUID();
+  let over = false;
+  return new Promise<null>((done) => {
+    const end = (m: unknown) => { if (over) return; over = true; mockRuns.delete(a.runId as string); send(m); done(null); };
+    mockRuns.set(a.runId as string, () => {
+      if (mockAsked.delete(request)) void emit("approval-closed", { request, chatId: board?.chatId });
+      end({ type: "error", message: "Stopped" });
+    });
+    window.setTimeout(async () => {
+      if (!board || over) return end({ type: "done", result: "", is_error: false, cost_usd: 0, duration_ms: 400 });
+      send({ type: "text", text: "A couple of choices before I start." });
+      const ask: MockAsk = { request, agentId: board.agentId, chatId: board.chatId, tool: "AskUserQuestion", input: { questions }, risk: { level: "low", reasons: [], host: null }, suggest: null, cwd: null };
+      mockAsked.set(request, ask);
+      await emit("approval-request", ask);
+      while (!over && mockAsked.has(request)) await new Promise((r) => setTimeout(r, 250));
+      if (over) return;
+      const got = mockAnswers.get(request);
+      send({ type: "text", text: got ? Object.entries(got).map(([q, v]) => `${q} **${v}**`).join("\n") : "No answer; I'll stop here." });
+      end({ type: "done", result: "", is_error: false, cost_usd: 0, duration_ms: 1200 });
+    }, 700);
+  });
+}
+
 export function installDevMock() {
   (window as unknown as { __agentPropose: typeof mockAgentPropose }).__agentPropose = mockAgentPropose;
   (window as unknown as { __approval: typeof mockApproval }).__approval = mockApproval;
@@ -320,12 +364,13 @@ case "providers_list": return [
       case "approval_reply": {
         const q = mockAsked.get(a.request as string);
         mockAsked.delete(a.request as string);
+        if (a.answers) mockAnswers.set(a.request as string, a.answers as Record<string, string>);
         if (q) mockAudit.unshift({ at: Math.floor(Date.now() / 1000), agent_id: q.agentId, agent: "", chat_id: q.chatId, tool: q.tool, input: q.input, risk: q.risk.level, decision: a.decision, reason: a.reason ?? null });
         return null;
       }
       case "team_reset": mockTeamAsks.clear(); return null;
       case "team_reply": mockTeamAsks.delete(a.request as string); return null;
-      case "agent_run": return a.teamRole ? mockTeamRun(a) : /\bagent/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockPlainRun(a) : null;
+      case "agent_run": return a.teamRole ? mockTeamRun(a) : /\b(question|pytani)/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockAskRun(a) : /\bagent/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockPlainRun(a) : null;
       case "board_tool_reply": return null;
       case "agent_cancel": mockRuns.get(a.runId as string)?.(); return null;
       case "agent_audit_read": return mockAudit.filter((e) => !a.agentId || e.agent_id === a.agentId);

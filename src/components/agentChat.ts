@@ -23,7 +23,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
-import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
+import { applyAnswer, ASK_TOOL, askQuestions, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
 import { boardUpdate, memoryBlock, searchMemories, WORK_RULES } from "./agentPrompt";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
@@ -70,8 +70,10 @@ export type ApprovalItem = {
   /** The "Always allow" pattern to offer; absent for high risk and ssh. */
   suggest?: string;
   cwd?: string;
-  state: "pending" | "allowed" | "always" | "denied" | "stopped";
+  state: "pending" | "allowed" | "always" | "denied" | "answered" | "stopped";
   reason?: string;
+  /** An AskUserQuestion's answers, by question text. */
+  answers?: Record<string, string>;
 };
 
 /** A board card in the chat. "propose" waits for the user: with `state` it was added or skipped. */
@@ -395,7 +397,7 @@ function drain(agentId: string) {
   for (const h of held.filter((x) => chats.find((c) => c.id === x.chatId)?.agentId === agentId)) {
     if (busyTasks(agentId) >= TASK_LIMIT) return;
     held = held.filter((x) => x !== h);
-    sendAnswer(h.chatId, h.request, h.decision, h.reason, h.pattern);
+    sendAnswer(h.chatId, h.request, h.decision, h.reason, h.pattern, h.answers);
   }
   const waiting = chats.filter((c) => c.agentId === agentId && c.pending !== undefined).sort((a, b) => a.updated - b.updated);
   for (const c of waiting) {
@@ -585,19 +587,21 @@ function applyBoard(agentId: string | undefined, text: string, project?: string,
 // Claude asks before anything off its allow list (board_mcp.rs `approve`); the question shows in the
 // thread and the user's answer goes back with approval_reply.
 
-type Held = { chatId: string; request: string; decision: Decision; reason?: string; pattern?: string };
+type Held = { chatId: string; request: string; decision: Decision; reason?: string; pattern?: string; answers?: Record<string, string> };
 /** Answers to task threads that found no free slot; drain() sends them when one frees. */
 let held: Held[] = [];
 
 /** `pattern`: the "Always allow" pattern just saved; Claude applies it for the rest of the turn too. */
-function sendAnswer(chatId: string, request: string, decision: Decision, reason?: string, pattern?: string) {
-  void invoke("approval_reply", { request, decision, reason: reason ?? null, pattern: pattern ?? null });
-  chats = applyAnswer(chats, chatId, request, decision, reason);
+/** `answers`: an AskUserQuestion's answers by question text. */
+function sendAnswer(chatId: string, request: string, decision: Decision, reason?: string, pattern?: string, answers?: Record<string, string>) {
+  void invoke("approval_reply", { request, decision, reason: reason ?? null, pattern: pattern ?? null, answers: answers ?? null });
+  chats = applyAnswer(chats, chatId, request, decision, reason, answers);
   commit();
 }
 
-/** The user answers a question; "always" also saves `pattern` (on the agent, or the chat). */
-export function answerApproval(chatId: string, request: string, decision: Decision, opts: { reason?: string; pattern?: string } = {}) {
+/** The user answers a question; "always" also saves `pattern` (on the agent, or the chat); "answered"
+ *  sends an AskUserQuestion's `answers`. */
+export function answerApproval(chatId: string, request: string, decision: Decision, opts: { reason?: string; pattern?: string; answers?: Record<string, string> } = {}) {
   const pattern = decision === "always" ? opts.pattern : undefined;
   if (pattern) {
     const saved = saveAllow(agents, chats, chatId, pattern);
@@ -608,11 +612,11 @@ export function answerApproval(chatId: string, request: string, decision: Decisi
   const chat = chats.find((c) => c.id === chatId);
   // a task thread that gave its slot away while waiting takes one back before it goes on
   if (chat?.task && chat.agentId && decision !== "denied" && busyTasks(chat.agentId) >= TASK_LIMIT) {
-    held = [...held.filter((h) => h.request !== request), { chatId, request, decision, reason: opts.reason, pattern }];
+    held = [...held.filter((h) => h.request !== request), { chatId, request, decision, reason: opts.reason, pattern, answers: opts.answers }];
     commit();
     return;
   }
-  sendAnswer(chatId, request, decision, opts.reason, pattern);
+  sendAnswer(chatId, request, decision, opts.reason, pattern, opts.answers);
 }
 
 /** Whether an answer waits for a free slot. */
@@ -638,12 +642,13 @@ export function startApprovals() {
     listen<ApprovalEvent>("approval-request", ({ payload: e }) => {
       if (!chats.some((c) => c.id === e.chatId)) { void invoke("approval_reply", { request: e.request, decision: "denied", reason: "The thread is gone." }); return; }
       push(e.chatId, {
-        role: "approval", request: e.request, tool: e.tool, input: storedInput(e.input ?? {}), risk: e.risk.level, reasons: e.risk.reasons,
+        // a question is kept whole: its texts are the keys of the answers
+        role: "approval", request: e.request, tool: e.tool, input: e.tool === ASK_TOOL ? e.input ?? {} : storedInput(e.input ?? {}), risk: e.risk.level, reasons: e.risk.reasons,
         host: e.risk.host ?? undefined, suggest: e.suggest ?? undefined, cwd: e.cwd ?? undefined, state: "pending",
       });
       if (!document.hasFocus()) {
         const who = agents.find((a) => a.id === e.agentId)?.name ?? tr("agents.approvalChat");
-        const what = typeof e.input?.command === "string" ? e.input.command : e.tool;
+        const what = typeof e.input?.command === "string" ? e.input.command : e.tool === ASK_TOOL ? askQuestions(e.input ?? {})[0]?.question ?? e.tool : e.tool;
         void notify(tr("agents.approvalNotify", { name: who }), what.slice(0, 120));
       }
     }),
@@ -787,10 +792,14 @@ function systemPrompt(a: Agent, team = false, remember = !team): string {
   }
   parts.push(boardPrompt(team));
   parts.push(AGENT_PROPOSE_RULE);
+  parts.push(ASK_RULE);
   return parts.join("\n\n");
 }
 
 export const AGENT_PROPOSE_RULE = "To create OpenTerm agents, propose each one with the agent_propose tool; the user adds it from this chat. Do not write .claude/agents files for that: those are Claude Code subagents, not OpenTerm agents.";
+
+/** Codex turns get it too but have no AskUserQuestion tool, hence "if you have it": they write the options as before. */
+export const ASK_RULE = "When you offer the user a choice between options, ask with the AskUserQuestion tool (if you have it) instead of writing the options as text.";
 
 const REMEMBER = /<remember>([\s\S]*?)<\/remember>/g;
 const FORGET = /<forget>([\s\S]*?)<\/forget>/g;

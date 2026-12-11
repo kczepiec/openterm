@@ -6,7 +6,7 @@
 
 use axum::{extract::State, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::post, Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -40,8 +40,26 @@ const TEAM_MAX_ASKS: u32 = 12;
 /// Longest reply handed back to the orchestrator, in characters.
 const ANSWER_MAX_CHARS: usize = 8_000;
 
-/// The user's answer to an approval question: decision, reason, and the "Always allow" pattern saved.
-type Answer = (String, Option<String>, Option<String>);
+/// The user's answer to an approval question: decision, reason, the "Always allow" pattern saved,
+/// and for an `AskUserQuestion` the checked answers (question text -> answer).
+#[derive(Default)]
+struct Answer {
+    decision: String,
+    reason: Option<String>,
+    pattern: Option<String>,
+    answers: Option<Map<String, Value>>,
+}
+
+impl Answer {
+    fn stopped() -> Self {
+        Answer { decision: "stopped".into(), ..Default::default() }
+    }
+}
+
+/// Claude Code's built-in question tool: it reaches the permission prompt, which answers it.
+const ASK_TOOL: &str = "AskUserQuestion";
+/// Longest answer to one question, in characters.
+const ASK_ANSWER_MAX: usize = 2_000;
 
 /// An approval question waiting for the user; `tx` gets the answer.
 pub struct Pending {
@@ -49,6 +67,8 @@ pub struct Pending {
     chat_id: String,
     /// The tool the question is about: a saved pattern only becomes a session rule for this tool.
     tool: String,
+    /// The request's input: an `AskUserQuestion`'s answers are checked against its questions.
+    input: Value,
     tx: oneshot::Sender<Answer>,
 }
 
@@ -132,7 +152,7 @@ fn drop_pending_for(token: &str, map: &mut HashMap<String, Pending>) -> Vec<Stri
     let ids: Vec<String> = map.iter().filter(|(_, p)| p.token == token).map(|(r, _)| r.clone()).collect();
     for id in &ids {
         if let Some(p) = map.remove(id) {
-            let _ = p.tx.send(("stopped".into(), None, None));
+            let _ = p.tx.send(Answer::stopped());
         }
     }
     ids
@@ -143,7 +163,7 @@ fn drop_all(map: &mut HashMap<String, Pending>) -> Vec<String> {
     let ids: Vec<String> = map.keys().cloned().collect();
     for id in &ids {
         if let Some(p) = map.remove(id) {
-            let _ = p.tx.send(("stopped".into(), None, None));
+            let _ = p.tx.send(Answer::stopped());
         }
     }
     ids
@@ -245,12 +265,44 @@ fn approve_answer(decision: &str, input: &Value, reason: Option<&str>, pattern: 
     v.to_string()
 }
 
-/// The user's answer to an `approval-request`: allowed, always or denied. `pattern` is the
-/// "Always allow" pattern the page saved; it is checked again in `approve_answer`.
+/// The answers to an `AskUserQuestion`, kept only when they answer exactly its questions (keys are
+/// the question texts) with strings of at most `ASK_ANSWER_MAX` characters.
+fn ask_answers(input: &Value, answers: Option<Value>) -> Option<Map<String, Value>> {
+    let Value::Object(answers) = answers? else { return None };
+    let questions: std::collections::HashSet<&str> = input.get("questions")?.as_array()?.iter().map(|q| q.get("question").and_then(|v| v.as_str())).collect::<Option<_>>()?;
+    let keys: std::collections::HashSet<&str> = answers.keys().map(String::as_str).collect();
+    let fits = |v: &Value| v.as_str().is_some_and(|s| s.chars().count() <= ASK_ANSWER_MAX);
+    (!questions.is_empty() && keys == questions && answers.values().all(fits)).then_some(answers)
+}
+
+/// The prompt tool's answer to an `AskUserQuestion`: allow with the user's answers added to the
+/// input, or deny when there are none (stopped, or nothing valid came back).
+fn ask_answer(input: &Value, answers: Option<&Map<String, Value>>, stopped: bool) -> String {
+    let v = match (answers, input) {
+        (Some(a), Value::Object(o)) if !stopped => {
+            let mut o = o.clone();
+            o.insert("answers".into(), Value::Object(a.clone()));
+            json!({ "behavior": "allow", "updatedInput": o })
+        }
+        _ => json!({ "behavior": "deny", "message": if stopped { "Stopped." } else { "No answer." } }),
+    };
+    v.to_string()
+}
+
+/// The answers as the audit log keeps them: one line per question, long text cut.
+fn ask_summary(answers: &Map<String, Value>) -> String {
+    let cut = |s: &str, n: usize| if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s.to_string() };
+    answers.iter().map(|(q, a)| format!("{} = {}", cut(q, 120), cut(a.as_str().unwrap_or(""), 200))).collect::<Vec<_>>().join("\n")
+}
+
+/// The user's answer to an `approval-request`: allowed, always, denied or answered. `pattern` is the
+/// "Always allow" pattern the page saved; it is checked again in `approve_answer`. `answers` only
+/// count for an `AskUserQuestion` request and are checked against its questions.
 #[tauri::command]
-pub fn approval_reply(app: AppHandle, request: String, decision: String, reason: Option<String>, pattern: Option<String>) {
+pub fn approval_reply(app: AppHandle, request: String, decision: String, reason: Option<String>, pattern: Option<String>, answers: Option<Value>) {
     if let Some(p) = app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&request) {
-        let _ = p.tx.send((decision, reason, pattern_for(&p.tool, pattern)));
+        let answers = if p.tool == ASK_TOOL { ask_answers(&p.input, answers) } else { None };
+        let _ = p.tx.send(Answer { decision, reason, pattern: pattern_for(&p.tool, pattern), answers });
     }
 }
 
@@ -403,10 +455,11 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     let tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let input = args.get("input").cloned().unwrap_or(json!({}));
     let risk = crate::approval::classify(&tool, &input);
-    let suggest = crate::approval::suggest_pattern(&tool, &input, &risk);
+    let ask = tool == ASK_TOOL;
+    let suggest = if ask { None } else { crate::approval::suggest_pattern(&tool, &input, &risk) };
     let request = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
-    app.state::<BoardMcpState>().approvals.lock().unwrap().insert(request.clone(), Pending { token: token.into(), chat_id: run.chat_id.clone(), tool: tool.clone(), tx });
+    app.state::<BoardMcpState>().approvals.lock().unwrap().insert(request.clone(), Pending { token: token.into(), chat_id: run.chat_id.clone(), tool: tool.clone(), input: input.clone(), tx });
     let sent = app.emit("approval-request", json!({
         "request": request, "agentId": run.agent_id, "chatId": run.chat_id, "tool": tool, "input": input,
         "risk": risk, "suggest": suggest, "cwd": run.cwd,
@@ -430,13 +483,20 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
             });
         })
     };
-    let (decision, reason, pattern) = match sent {
-        Ok(()) => rx.await.unwrap_or(("stopped".into(), None, None)),
-        Err(_) => ("stopped".into(), None, None),
+    let a = match sent {
+        Ok(()) => rx.await.unwrap_or_else(|_| Answer::stopped()),
+        Err(_) => Answer::stopped(),
     };
-    *logged_reason.lock().unwrap() = reason.clone();
-    log.finish(&decision);
-    approve_answer(&decision, &input, reason.as_deref(), pattern.as_deref())
+    if ask {
+        // a question is answered with the user's choices, never with a plain allow
+        let stopped = a.decision == "stopped";
+        *logged_reason.lock().unwrap() = a.answers.as_ref().map(ask_summary);
+        log.finish(if stopped { "stopped" } else if a.answers.is_some() { "answered" } else { "denied" });
+        return ask_answer(&input, a.answers.as_ref(), stopped);
+    }
+    *logged_reason.lock().unwrap() = a.reason.clone();
+    log.finish(&a.decision);
+    approve_answer(&a.decision, &input, a.reason.as_deref(), a.pattern.as_deref())
 }
 
 /// An orchestrator's question to a team member: shown to the page, which runs the member and sends
@@ -624,10 +684,10 @@ mod tests {
     fn startup_answers_every_open_question() {
         let mut map = HashMap::new();
         let (tx, mut rx) = oneshot::channel();
-        map.insert("r".to_string(), Pending { token: "t".into(), chat_id: "c".into(), tool: "Bash".into(), tx });
+        map.insert("r".to_string(), Pending { token: "t".into(), chat_id: "c".into(), tool: "Bash".into(), input: json!({}), tx });
         assert_eq!(drop_all(&mut map), vec!["r".to_string()]);
         assert!(map.is_empty());
-        assert_eq!(rx.try_recv().unwrap().0, "stopped");
+        assert_eq!(rx.try_recv().unwrap().decision, "stopped");
     }
 
     #[test]
@@ -654,13 +714,63 @@ mod tests {
         for (req, tok) in [("r1", "t1"), ("r2", "t2"), ("r3", "t1")] {
             let (tx, rx) = oneshot::channel();
             rxs.push(rx);
-            map.insert(req.to_string(), Pending { token: tok.into(), chat_id: "c".into(), tool: "Bash".into(), tx });
+            map.insert(req.to_string(), Pending { token: tok.into(), chat_id: "c".into(), tool: "Bash".into(), input: json!({}), tx });
         }
         let mut gone = drop_pending_for("t1", &mut map);
         gone.sort();
         assert_eq!(gone, vec!["r1".to_string(), "r3".to_string()]);
         assert!(map.contains_key("r2"));
-        assert_eq!(rxs.remove(0).try_recv().unwrap().0, "stopped");
+        assert_eq!(rxs.remove(0).try_recv().unwrap().decision, "stopped");
+    }
+
+    fn ask_input() -> Value {
+        json!({ "questions": [
+            { "question": "Tea or coffee?", "header": "Drink", "options": [{ "label": "Tea", "description": "" }, { "label": "Coffee", "description": "" }], "multiSelect": false },
+            { "question": "Which sides?", "header": "Sides", "options": [{ "label": "Milk", "description": "" }, { "label": "Sugar", "description": "" }], "multiSelect": true },
+        ] })
+    }
+
+    #[test]
+    fn questions_are_answered_with_the_users_choices() {
+        let input = ask_input();
+        let a = ask_answers(&input, Some(json!({ "Tea or coffee?": "Tea", "Which sides?": "Milk, Sugar" }))).expect("valid");
+        let out: Value = serde_json::from_str(&ask_answer(&input, Some(&a), false)).unwrap();
+        assert_eq!(out["behavior"], "allow");
+        assert_eq!(out["updatedInput"]["questions"], input["questions"]);
+        assert_eq!(out["updatedInput"]["answers"], json!({ "Tea or coffee?": "Tea", "Which sides?": "Milk, Sugar" }));
+        // the user's own words count as an answer
+        assert!(ask_answers(&input, Some(json!({ "Tea or coffee?": "Water, please", "Which sides?": "The user skipped this question" }))).is_some());
+    }
+
+    #[test]
+    fn answers_must_fit_the_questions() {
+        let input = ask_input();
+        for bad in [
+            json!({ "Tea or coffee?": "Tea" }),
+            json!({ "Tea or coffee?": "Tea", "Which sides?": "Milk", "Extra?": "x" }),
+            json!({ "Tea or coffee?": "Tea", "Which sides": "Milk" }),
+            json!({ "Tea or coffee?": 1, "Which sides?": "Milk" }),
+            json!({ "Tea or coffee?": "x".repeat(2_001), "Which sides?": "Milk" }),
+            json!(["Tea"]),
+        ] {
+            assert!(ask_answers(&input, Some(bad.clone())).is_none(), "{bad}");
+        }
+        assert!(ask_answers(&input, None).is_none());
+        assert!(ask_answers(&json!({}), Some(json!({}))).is_none());
+        assert!(ask_answers(&input, Some(json!({ "Tea or coffee?": "ż".repeat(2_000), "Which sides?": "" }))).is_some());
+        // no answer: a deny, never a plain allow with the unchanged input
+        let d: Value = serde_json::from_str(&ask_answer(&input, None, false)).unwrap();
+        assert_eq!(d, json!({ "behavior": "deny", "message": "No answer." }));
+        let s: Value = serde_json::from_str(&ask_answer(&input, None, true)).unwrap();
+        assert_eq!(s, json!({ "behavior": "deny", "message": "Stopped." }));
+    }
+
+    #[test]
+    fn the_log_keeps_short_answers() {
+        let mut m = Map::new();
+        m.insert("Q?".into(), json!("x".repeat(500)));
+        let s = ask_summary(&m);
+        assert!(s.starts_with("Q? = xxx") && s.chars().count() < 220, "{s}");
     }
 
     #[test]

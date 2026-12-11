@@ -403,7 +403,11 @@ fn parse_claude(line: &str) -> Vec<AgentEvent> {
             }
         }
         Some("result") => vec![AgentEvent::Done {
-            result: v.get("result").and_then(Value::as_str).unwrap_or_default().into(),
+            // a run that failed to start has no result, only its errors
+            result: match v.get("result").and_then(Value::as_str) {
+                Some(r) => r.into(),
+                None => v.get("errors").and_then(Value::as_array).map(|e| e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default(),
+            },
             is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
             cost_usd: v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
             duration_ms: v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
@@ -554,6 +558,12 @@ async fn choose(app: &AppHandle, provider_id: Option<String>, kind: Option<Kind>
     pick(&candidates, st.settings.pooled.contains(&kind))
         .cloned()
         .ok_or_else(|| format!("No signed-in {} account", kind.label()))
+}
+
+/// Every saved account's kind, and the kind used when none is named (for the automation runner).
+pub(crate) fn account_kinds(app: &AppHandle) -> (std::collections::HashMap<String, Kind>, Kind) {
+    let st = load(app);
+    (st.accounts.into_iter().map(|e| (e.id, e.kind)).collect(), st.settings.default_kind)
 }
 
 /// For the background task queue: a signed-in account that runs nothing right now and isn't in
@@ -1035,6 +1045,14 @@ mod tests {
         assert_eq!(parse_claude(l), vec![AgentEvent::Done { result: "ok".into(), is_error: false, cost_usd: 0.01, duration_ms: 5 }]);
         assert!(parse_claude(r#"{"type":"system","subtype":"init"}"#).is_empty());
         assert!(parse_claude("not json").is_empty());
+    }
+
+    #[test]
+    fn failed_start_reports_its_errors() {
+        // what `claude -p --resume <unknown id>` prints
+        let l = r#"{"type":"result","subtype":"error_during_execution","duration_ms":0,"is_error":true,"total_cost_usd":0,"errors":["No conversation found with session ID: 00000000-0000-4000-8000-000000000000"],"startup_failure_reason":"resume_target_not_found"}"#;
+        let msg = "No conversation found with session ID: 00000000-0000-4000-8000-000000000000";
+        assert_eq!(parse_claude(l), vec![AgentEvent::Done { result: msg.into(), is_error: true, cost_usd: 0.0, duration_ms: 0 }]);
     }
 
     #[test]

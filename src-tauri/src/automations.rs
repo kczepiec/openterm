@@ -25,6 +25,7 @@ const DEFAULT_STEP_TIMEOUT: u64 = 1800;
 /// How much of the previous step's output `{{prev.output}}` carries (its end).
 const PREV_OUTPUT_MAX: usize = 16 * 1024;
 const PREV_OUTPUT: &str = "{{prev.output}}";
+const MESSAGE: &str = "{{message}}";
 
 /// v1 step: only read to migrate old automations into nodes.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -87,6 +88,12 @@ pub enum NodeKind {
         provider: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_kind: Option<Kind>,
+        /// resume the session of the latest earlier Agent node in this run on the same account and kind
+        #[serde(default)]
+        r#continue: bool,
+        /// in a thread: start a new session on every message instead of resuming this node's last one
+        #[serde(default)]
+        fresh: bool,
     },
     Notify {
         #[serde(default)]
@@ -255,6 +262,28 @@ pub struct Run {
     /// running | ok | failed | cancelled
     pub status: String,
     pub hosts: Vec<HostRun>,
+    /// sessions the Agent nodes ended with, in the order they ran
+    #[serde(skip)]
+    pub sessions: Vec<(String, NodeSession)>,
+}
+
+/// A CLI conversation an Agent node can resume: it lives in that account's config folder.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeSession {
+    pub account: String,
+    pub kind: Kind,
+    pub id: String,
+}
+
+/// A run started from an agent's thread: the user's message and each Agent node's last session there.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowCtx {
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub node_sessions: HashMap<String, NodeSession>,
 }
 
 // ---------- storage ----------
@@ -303,6 +332,20 @@ type AgentSink = Box<dyn FnMut(AgentEvent) + Send>;
 /// Runs one agent turn (the providers' runner; a fake in tests).
 type AgentRunner =
     Arc<dyn Fn(AgentReq, watch::Receiver<bool>, AgentSink) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+/// Saved accounts at the start of a run: each one's kind, and the kind used when a node names none.
+#[derive(Clone, Default)]
+struct Accounts {
+    kinds: HashMap<String, Kind>,
+    default_kind: Kind,
+}
+
+/// What a run needs besides the graph. `ctx` is set only for a run from a thread.
+struct Env {
+    agent: AgentRunner,
+    accounts: Accounts,
+    ctx: Option<FlowCtx>,
+}
 
 struct Live {
     cancel: watch::Sender<bool>,
@@ -360,7 +403,8 @@ fn substitute(cmd: &str, params: &HashMap<String, String>) -> String {
     s
 }
 
-fn shell_command(cmd: &str, cwd: Option<&str>) -> Command {
+/// `message`: the thread's message, given to the command as `OPENTERM_MESSAGE` (never in its text).
+fn shell_command(cmd: &str, cwd: Option<&str>, message: Option<&str>) -> Command {
     #[cfg(windows)]
     let mut c = {
         let mut c = Command::new("powershell");
@@ -381,6 +425,10 @@ fn shell_command(cmd: &str, cwd: Option<&str>) -> Command {
         };
         c.current_dir(d);
     }
+    match message {
+        Some(m) => c.env("OPENTERM_MESSAGE", m),
+        None => c.env_remove("OPENTERM_MESSAGE"),
+    };
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     c
 }
@@ -389,11 +437,12 @@ fn shell_command(cmd: &str, cwd: Option<&str>) -> Command {
 async fn run_local(
     cmd: &str,
     cwd: Option<&str>,
+    message: Option<&str>,
     timeout: Duration,
     cancel: &mut watch::Receiver<bool>,
     sink: &mut (dyn FnMut(&str) + Send),
 ) -> Result<i32, String> {
-    let mut child = shell_command(cmd, cwd).spawn().map_err(|e| crate::t!("cannot start: {e}", "nie można uruchomić: {e}"))?;
+    let mut child = shell_command(cmd, cwd, message).spawn().map_err(|e| crate::t!("cannot start: {e}", "nie można uruchomić: {e}"))?;
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(mut r: R, tx: mpsc::UnboundedSender<String>) {
         tokio::spawn(async move {
@@ -522,14 +571,24 @@ fn condition_prompt(question: &str, prev: &str) -> String {
     p
 }
 
+/// An agent's final answer, and the session it can be resumed with (when its account is known).
+struct AgentAnswer {
+    text: String,
+    session: Option<NodeSession>,
+}
+
 /// Runs one agent turn: `on` gets readable progress, the result is the agent's final answer.
 async fn ask_agent(
     agent: &AgentRunner,
+    accounts: &Accounts,
     req: AgentReq,
     cancel: watch::Receiver<bool>,
     timeout: Duration,
     on: &mut (dyn FnMut(&str) + Send),
-) -> Result<String, String> {
+) -> Result<AgentAnswer, String> {
+    // Claude keeps the id it was started with; Codex reports its own
+    let mut session_id = req.session_id.clone();
+    let mut account: Option<String> = None;
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
     let fut = agent(req, cancel, Box::new(move |ev| {
         let _ = tx.send(ev);
@@ -542,10 +601,14 @@ async fn ask_agent(
     loop {
         tokio::select! {
             ev = rx.recv() => match ev {
-                Some(AgentEvent::Account { name, .. }) => on(&format!("{}\n", crate::t!("account: {name}", "konto: {name}"))),
+                Some(AgentEvent::Account { id, name }) => {
+                    account = Some(id);
+                    on(&format!("{}\n", crate::t!("account: {name}", "konto: {name}")));
+                }
+                Some(AgentEvent::Session { id }) => session_id = Some(id),
                 Some(AgentEvent::Text { text }) => on(&format!("{}\n", text.trim_end())),
                 Some(AgentEvent::Tool { name }) => on(&format!("▸ {name}\n")),
-                Some(AgentEvent::Usage { .. } | AgentEvent::Session { .. }) => {}
+                Some(AgentEvent::Usage { .. }) => {}
                 Some(AgentEvent::Done { result, is_error, .. }) => {
                     outcome.get_or_insert(if is_error { Err(result) } else { Ok(result) });
                 }
@@ -565,7 +628,32 @@ async fn ask_agent(
             _ = &mut deadline => return Err(crate::t!("timed out ({} s)", "przekroczono limit czasu ({} s)", timeout.as_secs())),
         }
     }
-    outcome.unwrap_or_else(|| Err(crate::i18n::tr("the agent ended without an answer", "agent zakończył bez odpowiedzi").into()))
+    let text = outcome.unwrap_or_else(|| Err(crate::i18n::tr("the agent ended without an answer", "agent zakończył bez odpowiedzi").into()))?;
+    let session = match (account, session_id) {
+        (Some(account), Some(id)) => accounts.kinds.get(&account).map(|&kind| NodeSession { account, kind, id }),
+        _ => None,
+    };
+    Ok(AgentAnswer { text, session })
+}
+
+/// The session an Agent node resumes, if any: with `continue`, the latest earlier session in this run
+/// on the node's account and kind; else, unless `fresh`, the node's own last session in the thread.
+/// `kind`: the kind the node runs on (its account's, its own, or the default).
+fn pick_session(node: &Node, kind: Kind, ran: &[(String, NodeSession)], stored: &HashMap<String, NodeSession>) -> Option<NodeSession> {
+    let NodeKind::Agent { provider, r#continue, fresh, .. } = &node.kind else { return None };
+    let fits = |s: &NodeSession| s.kind == kind && provider.as_ref().filter(|p| !p.is_empty()).is_none_or(|p| *p == s.account);
+    if let Some((_, s)) = ran.iter().rev().find(|(_, s)| fits(s)).filter(|_| *r#continue) {
+        return Some(s.clone());
+    }
+    if *fresh {
+        return None;
+    }
+    stored.get(&node.id).filter(|s| fits(s)).cloned()
+}
+
+/// What `claude --resume` answers for a session it does not have.
+fn session_missing(err: &str) -> bool {
+    err.to_lowercase().contains("no conversation found")
 }
 
 /// How many times a node may run in one flow: default 3, 1..=10.
@@ -598,15 +686,17 @@ fn node_summary(n: &Node) -> String {
     }
 }
 
+/// `message` reaches local commands only; SSH commands never get it.
 async fn exec_command(
     target: &HostTarget,
     cmd: &str,
+    message: Option<&str>,
     timeout: Duration,
     cancel: &mut watch::Receiver<bool>,
     sink: &mut (dyn FnMut(&str) + Send),
 ) -> Result<i32, String> {
     match target {
-        HostTarget::Local(cwd) => run_local(cmd, cwd.as_deref(), timeout, cancel, sink).await,
+        HostTarget::Local(cwd) => run_local(cmd, cwd.as_deref(), message, timeout, cancel, sink).await,
         HostTarget::Ssh(c) => {
             tokio::select! {
                 r = crate::remote::exec(c, cmd, timeout) => r.map(|o| {
@@ -635,8 +725,13 @@ async fn run_host(
     run: Arc<Mutex<Run>>,
     mut cancel: watch::Receiver<bool>,
     emit: Emit,
-    agent: AgentRunner,
+    env: Arc<Env>,
 ) -> bool {
+    let message = env.ctx.as_ref().map(|c| c.message.as_str());
+    let no_sessions = HashMap::new();
+    let stored = env.ctx.as_ref().map_or(&no_sessions, |c| &c.node_sessions);
+    // sessions of the Agent nodes that ran here, oldest first
+    let mut ran: Vec<(String, NodeSession)> = Vec::new();
     let order = graph.order();
     let mut slot = vec![0usize; graph.nodes.len()];
     for (si, ni) in order.iter().enumerate() {
@@ -750,7 +845,7 @@ async fn run_host(
                     upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
                     progress("running", Some(chunk));
                 };
-                let res = exec_command(&plan.target, command, timeout, &mut cancel, &mut sink).await;
+                let res = exec_command(&plan.target, command, message, timeout, &mut cancel, &mut sink).await;
                 let ms = start.elapsed().as_millis() as u64;
                 let (code, ok) = match res {
                     Ok(c) => (Some(c), c == 0),
@@ -803,7 +898,7 @@ async fn run_host(
                             progress("running", Some(chunk));
                         };
                         let timeout = Duration::from_secs(DEFAULT_STEP_TIMEOUT);
-                        match ask_agent(&agent, req, cancel.clone(), timeout, &mut sink).await.map(|a| (yes_no(&a), a)) {
+                        match ask_agent(&env.agent, &env.accounts, req, cancel.clone(), timeout, &mut sink).await.map(|a| (yes_no(&a.text), a.text)) {
                             Ok((Some(y), a)) => {
                                 answer = a;
                                 y
@@ -845,23 +940,41 @@ async fn run_host(
                 progress("ok", None);
                 cur = graph.next(&node.id, None);
             }
-            NodeKind::Agent { prompt, model, permission, timeout_secs, provider, agent_kind } => {
-                let req = AgentReq {
-                    provider_id: provider.clone(),
+            NodeKind::Agent { prompt, model, permission, timeout_secs, provider, agent_kind, .. } => {
+                let accounts = &env.accounts;
+                let kind = provider.as_ref().filter(|p| !p.is_empty()).and_then(|p| accounts.kinds.get(p).copied()).or(*agent_kind).unwrap_or(accounts.default_kind);
+                // a session whose account is gone is dropped
+                let picked = pick_session(node, kind, &ran, stored).filter(|s| accounts.kinds.contains_key(&s.account));
+                let prompt = prompt.replace(PREV_OUTPUT, &prev_output(&last));
+                // resuming pins the session's account; a new conversation gets its id here, so it can be resumed later
+                let req = |s: Option<&NodeSession>| AgentReq {
+                    provider_id: s.map(|s| s.account.clone()).or_else(|| provider.clone()),
                     kind: *agent_kind,
-                    prompt: prompt.replace(PREV_OUTPUT, &prev_output(&last)),
+                    prompt: prompt.clone(),
                     model: Some(model.clone()),
                     cwd: agent_cwd(&plan.target),
                     permission_mode: Some(permission.clone()),
-                    session_id: None,
-                    resume: false, system: None, skills: false, mcp: vec![], files: vec![], board: None, allow: vec![], team_role: None,
+                    session_id: Some(s.map_or_else(|| uuid::Uuid::new_v4().to_string(), |s| s.id.clone())),
+                    resume: s.is_some(),
+                    system: None, skills: false, mcp: vec![], files: vec![], board: None, allow: vec![], team_role: None,
                 };
                 let mut sink = |chunk: &str| {
                     upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
                     progress("running", Some(chunk));
                 };
                 let timeout = Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_STEP_TIMEOUT));
-                let res = ask_agent(&agent, req, cancel.clone(), timeout, &mut sink).await;
+                let mut res = ask_agent(&env.agent, accounts, req(picked.as_ref()), cancel.clone(), timeout, &mut sink).await;
+                if picked.is_some() && res.as_ref().is_err_and(|e| session_missing(e)) {
+                    sink(&format!("{}\n", crate::i18n::tr("the conversation is gone; starting a new one", "tej rozmowy już nie ma; zaczynam nową")));
+                    res = ask_agent(&env.agent, accounts, req(None), cancel.clone(), timeout, &mut sink).await;
+                }
+                let res = res.map(|a| {
+                    if let Some(s) = a.session {
+                        ran.push((node.id.clone(), s.clone()));
+                        upd(&run, |r| r.sessions.push((node.id.clone(), s)));
+                    }
+                    a.text
+                });
                 let ok = res.is_ok();
                 let status = if ok { "ok" } else { "failed" };
                 upd(&run, |r| {
@@ -901,11 +1014,11 @@ async fn execute(
     graph: Arc<Graph>,
     cancel: watch::Receiver<bool>,
     emit: Emit,
-    agent: AgentRunner,
+    env: Arc<Env>,
 ) -> String {
     let run_id = run.lock().map(|r| r.id.clone()).unwrap_or_default();
     let tasks = plans.into_iter().enumerate().map(|(hi, p)| {
-        run_host(run_id.clone(), hi, p, graph.clone(), run.clone(), cancel.clone(), emit.clone(), agent.clone())
+        run_host(run_id.clone(), hi, p, graph.clone(), run.clone(), cancel.clone(), emit.clone(), env.clone())
     });
     let results = join_all(tasks).await;
     let status = if *cancel.borrow() {
@@ -922,20 +1035,28 @@ async fn execute(
     status.to_string()
 }
 
-/// Fills `{{name}}` params into everything a node runs or compares.
-fn fill_graph(auto: &Automation, params: &HashMap<String, String>) -> Graph {
+/// Fills `{{name}}` params into everything a node runs or compares. `message` (a run from a thread)
+/// fills `{{message}}`, in place of any param of that name; outside a thread it is empty unless a param
+/// fills it. Commands keep `{{message}}` as written: they read the message from `OPENTERM_MESSAGE`, so
+/// the user's text never becomes shell code.
+fn fill_graph(auto: &Automation, params: &HashMap<String, String>, message: Option<&str>) -> Graph {
+    let mut params = params.clone();
+    if message.is_some() {
+        params.remove("message");
+    }
+    let text = |s: &str| substitute(s, &params).replace(MESSAGE, message.unwrap_or_default());
     let nodes = auto
         .nodes
         .iter()
         .cloned()
         .map(|mut n| {
             match &mut n.kind {
-                NodeKind::Command { command, .. } => *command = substitute(command, params),
-                NodeKind::Condition { value, .. } => *value = substitute(value, params),
-                NodeKind::Agent { prompt, .. } => *prompt = substitute(prompt, params),
+                NodeKind::Command { command, .. } => *command = substitute(command, &params),
+                NodeKind::Condition { value, .. } => *value = text(value),
+                NodeKind::Agent { prompt, .. } => *prompt = text(prompt),
                 NodeKind::Notify { title, body } => {
-                    *title = substitute(title, params);
-                    *body = substitute(body, params);
+                    *title = text(title);
+                    *body = text(body);
                 }
             }
             n
@@ -945,19 +1066,21 @@ fn fill_graph(auto: &Automation, params: &HashMap<String, String>) -> Graph {
 }
 
 fn start_run(app: &AppHandle, auto: &Automation, trigger: &str, params: &HashMap<String, String>) -> Result<String, String> {
-    launch(app, auto, trigger, params, None).map(|(id, _)| id)
+    launch(app, auto, trigger, params, None, None).map(|(id, _)| id)
 }
 
 /// Starts a run in the background. `test`: run id for an editor test run (no history, no finished event).
+/// `ctx`: the thread a run was started from.
 fn launch(
     app: &AppHandle,
     auto: &Automation,
     trigger: &str,
     params: &HashMap<String, String>,
     test: Option<String>,
+    ctx: Option<FlowCtx>,
 ) -> Result<(String, tauri::async_runtime::JoinHandle<Run>), String> {
     let auto = migrate(auto.clone());
-    let graph = fill_graph(&auto, params);
+    let graph = fill_graph(&auto, params, ctx.as_ref().map(|c| c.message.as_str()));
     if graph.next("trigger", None).is_none() {
         return Err(crate::i18n::tr("no step is connected to the trigger", "żaden krok nie jest połączony z wyzwalaczem").into());
     }
@@ -1009,11 +1132,13 @@ fn launch(
         let app = a2.clone();
         Box::pin(async move { crate::providers::run_turn(&app, req, cancel, &mut *sink).await })
     });
+    let (kinds, default_kind) = crate::providers::account_kinds(app);
+    let env = Arc::new(Env { agent, accounts: Accounts { kinds, default_kind }, ctx });
     let app2 = app.clone();
     let name = auto.name.clone();
     let id2 = run_id.clone();
     let handle = tauri::async_runtime::spawn(async move {
-        let status = execute(run.clone(), plans, graph, rx, emit.clone(), agent).await;
+        let status = execute(run.clone(), plans, graph, rx, emit.clone(), env).await;
         let snapshot = run.lock().map(|r| r.clone()).unwrap_or_else(|e| e.into_inner().clone());
         if !is_test {
             push_history(&app2, snapshot.clone());
@@ -1087,6 +1212,7 @@ fn new_run(run_id: &str, auto: &Automation, trigger: &str, plans: &[HostPlan], g
                     .collect(),
             })
             .collect(),
+        sessions: vec![],
     }
 }
 
@@ -1134,7 +1260,7 @@ pub async fn automation_test(
         Some(id) => single_node(draft, &id)?,
         None => draft,
     };
-    let (_, handle) = launch(&app, &auto, "test", &params.unwrap_or_default(), Some(run_id))?;
+    let (_, handle) = launch(&app, &auto, "test", &params.unwrap_or_default(), Some(run_id), None)?;
     handle.await.map_err(|e| e.to_string())
 }
 
@@ -1337,6 +1463,7 @@ mod tests {
         Arc::new(|req: AgentReq, _cancel, mut sink: AgentSink| {
             Box::pin(async move {
                 sink(AgentEvent::Account { id: "p1".into(), name: "Test".into() });
+                sink(AgentEvent::Session { id: "s1".into() });
                 let result = if req.prompt.contains("YES or NO") {
                     if req.prompt.contains("hello") { "YES" } else { "No." }.to_string()
                 } else {
@@ -1350,13 +1477,18 @@ mod tests {
     }
 
     async fn run_auto(auto: Automation) -> Run {
-        let auto = migrate(auto);
-        let graph = Arc::new(fill_graph(&auto, &HashMap::new()));
+        run_with(&auto, &HashMap::new(), None, fake_agent()).await
+    }
+
+    /// `ctx`: a run from a thread, with its message and stored sessions.
+    async fn run_with(auto: &Automation, params: &HashMap<String, String>, ctx: Option<FlowCtx>, agent: AgentRunner) -> Run {
+        let auto = migrate(auto.clone());
+        let graph = Arc::new(fill_graph(&auto, params, ctx.as_ref().map(|c| c.message.as_str())));
         let plans = vec![HostPlan { label: "Lokalnie".into(), target: HostTarget::Local(None) }];
         let run = Arc::new(Mutex::new(new_run("r", &auto, "manual", &plans, &graph)));
         let (_tx, rx) = watch::channel(false);
         let emit: Emit = Arc::new(|_, _| {});
-        execute(run.clone(), plans, graph, rx, emit, fake_agent()).await;
+        execute(run.clone(), plans, graph, rx, emit, Arc::new(Env { agent, accounts: accounts(), ctx })).await;
         let r = run.lock().unwrap().clone();
         r
     }
@@ -1415,7 +1547,7 @@ mod tests {
         let back = serde_json::to_value(&list[0]).unwrap();
         assert_eq!(back["drawings"][0]["points"][1][0], 30);
         assert_eq!(back["drawings"][1]["text"], "hi");
-        let g = fill_graph(&list[0], &HashMap::new());
+        let g = fill_graph(&list[0], &HashMap::new(), None);
         assert_eq!(g.next("trigger", None), Some(0));
         assert_eq!(g.next("c", Some(Branch::Yes)), Some(2));
         assert_eq!(g.next("c", Some(Branch::No)), None);
@@ -1444,7 +1576,7 @@ mod tests {
             edge("c", "n", Some(Branch::No)),
         ];
         let auto = migrate(auto_with(vec![], nodes, edges));
-        let graph = Arc::new(fill_graph(&auto, &HashMap::new()));
+        let graph = Arc::new(fill_graph(&auto, &HashMap::new(), None));
         let plans = vec![HostPlan { label: "Lokalnie".into(), target: HostTarget::Local(None) }];
         let run = Arc::new(Mutex::new(new_run("r", &auto, "manual", &plans, &graph)));
         let (_tx, rx) = watch::channel(false);
@@ -1455,7 +1587,7 @@ mod tests {
                 sent2.lock().unwrap().push(p);
             }
         });
-        execute(run.clone(), plans, graph, rx, emit, fake_agent()).await;
+        execute(run.clone(), plans, graph, rx, emit, Arc::new(Env { agent: fake_agent(), accounts: accounts(), ctx: None })).await;
         let r = run.lock().unwrap().clone();
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -1480,6 +1612,8 @@ mod tests {
                 timeout_secs: None,
                 provider: None,
                 agent_kind: None,
+                r#continue: false,
+                fresh: false,
             },
         }
     }
@@ -1652,6 +1786,188 @@ mod tests {
         let r = run_local_auto(vec![step("false", true), step("echo after", false)]).await;
         assert_eq!(r.hosts[0].steps[1].status, "ok");
         assert_eq!(r.status, "ok");
+    }
+
+    fn accounts() -> Accounts {
+        Accounts { kinds: HashMap::from([("p1".to_string(), Kind::Claude), ("p2".to_string(), Kind::Codex)]), default_kind: Kind::Claude }
+    }
+
+    fn sess(account: &str, kind: Kind, id: &str) -> NodeSession {
+        NodeSession { account: account.into(), kind, id: id.into() }
+    }
+
+    /// (provider_id, session_id, resume, prompt) of each request an agent got
+    type Seen = Arc<Mutex<Vec<(Option<String>, Option<String>, bool, String)>>>;
+
+    /// The fake agent that also records what it was asked; `missing`: a session id the CLI no longer knows.
+    fn recording_agent(missing: Option<&str>) -> (AgentRunner, Seen) {
+        let seen: Seen = Arc::new(Mutex::new(vec![]));
+        let (inner, seen2, missing) = (fake_agent(), seen.clone(), missing.map(String::from));
+        let agent: AgentRunner = Arc::new(move |req: AgentReq, cancel, mut sink: AgentSink| {
+            seen2.lock().unwrap().push((req.provider_id.clone(), req.session_id.clone(), req.resume, req.prompt.clone()));
+            if req.resume && req.session_id == missing {
+                let id = req.session_id.clone().unwrap_or_default();
+                return Box::pin(async move {
+                    sink(AgentEvent::Account { id: "p1".into(), name: "Test".into() });
+                    sink(AgentEvent::Done { result: format!("No conversation found with session ID: {id}"), is_error: true, cost_usd: 0.0, duration_ms: 1 });
+                    Ok(())
+                });
+            }
+            inner(req, cancel, sink)
+        });
+        (agent, seen)
+    }
+
+    fn thread(message: &str, stored: &[(&str, NodeSession)]) -> FlowCtx {
+        FlowCtx { message: message.into(), node_sessions: stored.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() }
+    }
+
+    fn agent_node(id: &str, prompt: &str, cont: bool, fresh: bool, kind: Option<Kind>) -> Node {
+        let mut n = agent(id, prompt);
+        if let NodeKind::Agent { r#continue, fresh: f, agent_kind, .. } = &mut n.kind {
+            *r#continue = cont;
+            *f = fresh;
+            *agent_kind = kind;
+        }
+        n
+    }
+
+    #[tokio::test]
+    async fn message_never_enters_commands() {
+        let nodes = vec![cmd("a", r#"echo "{{message}}""#)];
+        let edges = vec![edge("trigger", "a", None)];
+        let mut params = HashMap::new();
+        params.insert("message".to_string(), "; echo PARAM; ".to_string());
+        let auto = auto_with(vec![], nodes, edges);
+        let r = run_with(&auto, &params, Some(thread(r#""; echo PWNED; ""#, &[])), fake_agent()).await;
+        let a = status_of(&r, "a");
+        assert_eq!(a.output, "{{message}}\n");
+        assert!(!a.output.contains("PWNED") && !a.output.contains("PARAM"));
+    }
+
+    #[tokio::test]
+    async fn command_reads_message_from_env() {
+        let nodes = vec![cmd("a", r#"printf %s "$OPENTERM_MESSAGE""#)];
+        let auto = auto_with(vec![], nodes, vec![edge("trigger", "a", None)]);
+        let r = run_with(&auto, &HashMap::new(), Some(thread(r#"a"b;c"#, &[])), fake_agent()).await;
+        assert_eq!(status_of(&r, "a").output, r#"a"b;c"#);
+        // outside a thread the variable is unset
+        let r = run_with(&auto, &HashMap::new(), None, fake_agent()).await;
+        assert_eq!(status_of(&r, "a").output, "");
+    }
+
+    #[tokio::test]
+    async fn message_fills_agent_prompts() {
+        let note = Node { id: "m".into(), name: None, x: 0.0, y: 0.0, max_runs: None, kind: NodeKind::Notify { title: "{{message}}".into(), body: "".into() } };
+        let nodes = vec![agent("g", "do: {{message}}"), note];
+        let mut params = HashMap::new();
+        params.insert("message".to_string(), "param".to_string());
+        let auto = auto_with(vec![], nodes, vec![edge("trigger", "g", None), edge("g", "m", None)]);
+        let r = run_with(&auto, &params, Some(thread("fix it", &[])), fake_agent()).await;
+        assert!(status_of(&r, "g").output.contains("got: do: fix it"), "{}", status_of(&r, "g").output);
+        assert_eq!(status_of(&r, "m").output, "fix it");
+        // a manual run keeps filling a param called message
+        let r = run_with(&auto, &params, None, fake_agent()).await;
+        assert!(status_of(&r, "g").output.contains("got: do: param"));
+    }
+
+    #[test]
+    fn pick_session_order() {
+        let cont = agent_node("b", "", true, false, None);
+        let ran = vec![("a".to_string(), sess("p2", Kind::Codex, "x")), ("a".to_string(), sess("p1", Kind::Claude, "s1"))];
+        let stored = HashMap::from([("b".to_string(), sess("p1", Kind::Claude, "old"))]);
+        // continue: the latest earlier session of the same kind
+        assert_eq!(pick_session(&cont, Kind::Claude, &ran, &stored), Some(sess("p1", Kind::Claude, "s1")));
+        // continue, nothing of this kind ran: the node's own stored session
+        assert_eq!(pick_session(&cont, Kind::Claude, &ran[..1], &stored), Some(sess("p1", Kind::Claude, "old")));
+        // continue never takes another kind's session
+        let codex = agent_node("b", "", true, false, Some(Kind::Codex));
+        assert_eq!(pick_session(&codex, Kind::Codex, &ran[1..], &HashMap::new()), None);
+        // a fixed account only continues its own sessions
+        let mut fixed = agent_node("b", "", true, false, None);
+        if let NodeKind::Agent { provider, .. } = &mut fixed.kind {
+            *provider = Some("p3".into());
+        }
+        assert_eq!(pick_session(&fixed, Kind::Claude, &ran, &HashMap::new()), None);
+        // fresh skips the stored one
+        let fresh = agent_node("b", "", true, true, None);
+        assert_eq!(pick_session(&fresh, Kind::Claude, &ran[..1], &stored), None);
+        assert_eq!(pick_session(&fresh, Kind::Claude, &ran, &stored), Some(sess("p1", Kind::Claude, "s1")));
+        // nothing
+        let plain = agent_node("b", "", false, false, None);
+        assert_eq!(pick_session(&plain, Kind::Claude, &ran, &HashMap::new()), None);
+        assert_eq!(pick_session(&plain, Kind::Claude, &ran, &stored), Some(sess("p1", Kind::Claude, "old")));
+        // a stored session of another kind is not resumed
+        assert_eq!(pick_session(&plain, Kind::Codex, &[], &stored), None);
+    }
+
+    #[tokio::test]
+    async fn agent_session_is_captured() {
+        let auto = auto_with(vec![], vec![agent("g", "hi")], vec![edge("trigger", "g", None)]);
+        let r = run_with(&auto, &HashMap::new(), Some(thread("m", &[])), fake_agent()).await;
+        assert_eq!(r.sessions, vec![("g".to_string(), sess("p1", Kind::Claude, "s1"))]);
+        // the setting is saved as `continue`
+        let v = serde_json::to_value(agent_node("g", "", true, true, None)).unwrap();
+        assert_eq!((v["continue"].as_bool(), v["fresh"].as_bool()), (Some(true), Some(true)));
+        let n: Node = serde_json::from_str(r#"{"id":"g","kind":"agent","prompt":"p"}"#).unwrap();
+        assert!(matches!(n.kind, NodeKind::Agent { r#continue: false, fresh: false, .. }));
+    }
+
+    #[tokio::test]
+    async fn resume_pins_the_account() {
+        let auto = auto_with(vec![], vec![agent("g", "hi")], vec![edge("trigger", "g", None)]);
+        let (a, seen) = recording_agent(None);
+        run_with(&auto, &HashMap::new(), Some(thread("m", &[("g", sess("p1", Kind::Claude, "old"))])), a).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen[0].0.as_deref(), seen[0].1.as_deref(), seen[0].2), (Some("p1"), Some("old"), true));
+    }
+
+    #[tokio::test]
+    async fn continue_resumes_the_earlier_node() {
+        let nodes = vec![agent("a", "one"), agent_node("b", "two", true, false, None)];
+        let auto = auto_with(vec![], nodes, vec![edge("trigger", "a", None), edge("a", "b", None)]);
+        let (a, seen) = recording_agent(None);
+        let r = run_with(&auto, &HashMap::new(), None, a).await;
+        let seen = seen.lock().unwrap();
+        assert!(!seen[0].2);
+        assert_eq!((seen[1].0.as_deref(), seen[1].1.as_deref(), seen[1].2), (Some("p1"), Some("s1"), true));
+        assert_eq!(r.sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn gone_account_or_session_starts_fresh() {
+        let auto = auto_with(vec![], vec![agent("g", "hi")], vec![edge("trigger", "g", None)]);
+        // the account was removed
+        let (a, seen) = recording_agent(None);
+        run_with(&auto, &HashMap::new(), Some(thread("m", &[("g", sess("gone", Kind::Claude, "old"))])), a).await;
+        assert!(!seen.lock().unwrap()[0].2);
+        // the CLI no longer knows the session: one fresh retry
+        let (a, seen) = recording_agent(Some("old"));
+        let r = run_with(&auto, &HashMap::new(), Some(thread("m", &[("g", sess("p1", Kind::Claude, "old"))])), a).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].2 && !seen[1].2);
+        assert_eq!(status_of(&r, "g").status, "ok");
+        assert_eq!(r.sessions, vec![("g".to_string(), sess("p1", Kind::Claude, "s1"))]);
+    }
+
+    #[tokio::test]
+    async fn agent_condition_never_resumes() {
+        let ask = Node {
+            id: "c".into(),
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            max_runs: None,
+            kind: NodeKind::Condition { test: CondTest::Agent, value: "{{message}}?".into(), provider: None, agent_kind: None },
+        };
+        let nodes = vec![agent("a", "one"), ask];
+        let auto = auto_with(vec![], nodes, vec![edge("trigger", "a", None), edge("a", "c", None)]);
+        let (a, seen) = recording_agent(None);
+        run_with(&auto, &HashMap::new(), Some(thread("hello", &[("c", sess("p1", Kind::Claude, "old"))])), a).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen[1].1.as_deref(), seen[1].2), (None, false));
+        assert!(seen[1].3.starts_with("hello?"));
     }
 
     #[test]

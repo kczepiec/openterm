@@ -566,7 +566,11 @@ pub(crate) async fn free_account(
 
 const PERMISSION_MODES: [&str; 4] = ["default", "acceptEdits", "plan", "bypassPermissions"];
 
-fn codex_sandbox(mode: &str) -> &'static str {
+/// Codex has no "default with prompts", so a group reader gets the read-only sandbox explicitly.
+fn codex_sandbox(mode: &str, team_role: Option<&str>) -> &'static str {
+    if team_role == Some("reader") {
+        return "read-only";
+    }
     match mode {
         "plan" => "read-only",
         "bypassPermissions" => "danger-full-access",
@@ -786,7 +790,7 @@ pub(crate) async fn run_turn(
                     if mode == "bypassPermissions" {
                         cmd.arg("--dangerously-bypass-approvals-and-sandbox");
                     } else {
-                        cmd.args(["-c", &format!("sandbox_mode=\"{}\"", codex_sandbox(&mode))]);
+                        cmd.args(["-c", &format!("sandbox_mode=\"{}\"", codex_sandbox(&mode, team_role.as_deref()))]);
                     }
                     if let Some(m) = &model {
                         cmd.args(["--model", m.trim()]);
@@ -794,7 +798,7 @@ pub(crate) async fn run_turn(
                     cmd.args([s, "-"]);
                 }
                 None => {
-                    cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", codex_sandbox(&mode)]);
+                    cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", codex_sandbox(&mode, team_role.as_deref())]);
                     if let Some(m) = &model {
                         cmd.args(["--model", m.trim()]);
                     }
@@ -927,8 +931,8 @@ mod tests {
 
     #[test]
     fn codex_readers_are_read_only() {
-        assert_eq!(codex_sandbox(&group_mode("acceptEdits", Some("reader"))), "read-only");
-        assert_eq!(codex_sandbox(&group_mode("bypassPermissions", Some("editor"))), "workspace-write");
+        assert_eq!(codex_sandbox(&group_mode("acceptEdits", Some("reader")), Some("reader")), "read-only");
+        assert_eq!(codex_sandbox(&group_mode("bypassPermissions", Some("editor")), Some("editor")), "workspace-write");
     }
 
     #[test]

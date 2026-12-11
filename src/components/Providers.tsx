@@ -129,14 +129,15 @@ export function UsageRings({ usage, kind = "claude", size = 44 }: { usage: Usage
 const pct = (w: UsageWindow | null | undefined) => (w ? `${Math.round(w.utilization * 100)}%` : "—");
 
 /** One usage window: label and percent, a bar, then when it resets. */
-function Meter({ label, w }: { label: string; w: UsageWindow | null | undefined }) {
+function Meter({ label, w, reset = true }: { label: string; w: UsageWindow | null | undefined; reset?: boolean }) {
   const t = useT();
   const u = Math.min(1, Math.max(0, w?.utilization ?? 0));
+  const when = w?.resets_at ? t("providers.resets", { when: resetIn(w.resets_at, t) }) : "";
   return (
-    <div className={`prov-meter ${w ? level(u) : "none"}`}>
+    <div className={`prov-meter ${w ? level(u) : "none"}`} title={reset ? undefined : when || undefined}>
       <div className="pm-top"><span className="pm-label">{label}</span><span className="pm-val">{pct(w)}</span></div>
       <span className="pm-track"><span className="pm-fill" style={{ width: `${u * 100}%` }} /></span>
-      <span className="pm-reset">{w?.resets_at ? t("providers.resets", { when: resetIn(w.resets_at, t) }) : "\u00a0"}</span>
+      {reset && <span className="pm-reset">{when || "\u00a0"}</span>}
     </div>
   );
 }
@@ -282,26 +283,25 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
         </div>
         {list.map((p) => (
           <div className={`set-row prov-row${p.auth.logged_in ? "" : " off"}${menu === p.id ? " menu-open" : ""}`} key={p.id}>
-            <UsageRings usage={p.usage} kind={kind} size={48} />
             <div className="prov-main">
               <div className="prov-title">
                 {renaming === p.id
                   ? <input className="prov-name" autoFocus value={name} spellCheck={false} onChange={(e) => setName(e.target.value)}
                       onBlur={() => saveName(p)} onKeyDown={(e) => { if (e.key === "Enter") saveName(p); if (e.key === "Escape") setRenaming(""); }} />
                   : <span className="prov-name-text">{p.name}</span>}
-                {p.auth.subscription && <span className="prov-plan">{PLAN[p.auth.subscription] ?? p.auth.subscription}</span>}
-                {p.running > 0 && <span className="prov-busy">{t("providers.inUse")}</span>}
+                {p.running > 0 && <span className="prov-busy" title={t("providers.inUse")} aria-label={t("providers.inUse")} />}
               </div>
               <div className="prov-meta">
                 {p.auth.logged_in ? (p.auth.email ?? (p.auth.method === "chatgpt" ? t("providers.viaChatgpt") : t("providers.signedIn"))) : t("providers.signedOut")}
+                {p.auth.subscription && <> · {PLAN[p.auth.subscription] ?? p.auth.subscription}</>}
               </div>
             </div>
             {p.auth.logged_in
               ? <div className="prov-meters">
                   {p.usage
                     ? <>
-                        <Meter label={t("providers.fiveHour")} w={p.usage.five_hour} />
-                        <Meter label={t("providers.sevenDay")} w={p.usage.seven_day} />
+                        <Meter label={t("providers.fiveHour")} w={p.usage.five_hour} reset={false} />
+                        <Meter label={t("providers.sevenDay")} w={p.usage.seven_day} reset={false} />
                       </>
                     : <div className="prov-reset">{t("providers.noUsage")}</div>}
                 </div>
@@ -351,10 +351,10 @@ function AccountPeek({ p, anchor }: { p: Provider; anchor: DOMRect }) {
   return createPortal(
     <div className="acc-peek" role="tooltip" style={{ left: anchor.right + 12, top }}>
       <div className="ap-head">
-        <UsageRings usage={p.usage} kind={p.kind} size={40} />
+        <info.icon size={18} className={`pk-mark ${p.kind}`} />
         <div className="ap-id">
-          <div className="ap-name">{p.name}{p.auth.subscription && <span className="prov-plan">{PLAN[p.auth.subscription] ?? p.auth.subscription}</span>}</div>
-          <div className="ap-sub">{p.auth.email ?? info.label}</div>
+          <div className="ap-name">{p.name}</div>
+          <div className="ap-sub">{p.auth.email ?? info.label}{p.auth.subscription && <> · {PLAN[p.auth.subscription] ?? p.auth.subscription}</>}</div>
         </div>
       </div>
       {p.auth.logged_in && (p.usage

@@ -672,21 +672,40 @@ async fn run_host(
                 json!({"run_id": run_id, "host": plan.label, "host_index": hi, "step_index": si, "node_id": node.id, "status": status, "chunk": null}),
             );
         };
+        // an entry of its own for a visit that did not run the node
+        let record = |status: &str, msg: String| {
+            let mut idx = 0;
+            upd(&run, |r| {
+                let mut s = r.hosts[hi].steps[slot[ni]].clone();
+                s.status = status.into();
+                s.exit_code = None;
+                s.output = format!("{msg}\n");
+                s.duration_ms = 0;
+                s.branch = None;
+                s.run_no = Some(runs[ni] + 1);
+                r.hosts[hi].steps.push(s);
+                idx = r.hosts[hi].steps.len() - 1;
+            });
+            emit(
+                "automation-progress",
+                json!({"run_id": run_id, "host": plan.label, "host_index": hi, "step_index": idx, "node_id": node.id, "status": status, "chunk": null}),
+            );
+        };
         visits += 1;
         if visits > MAX_VISITS {
-            mark(latest[ni], "failed", crate::t!("stopped: more than {MAX_VISITS} steps ran in this flow", "zatrzymano: w tym przepływie wykonało się ponad {MAX_VISITS} kroków"));
+            record("failed", crate::t!("stopped: more than {MAX_VISITS} steps ran in this flow", "zatrzymano: w tym przepływie wykonało się ponad {MAX_VISITS} kroków"));
             host_ok = false;
             break;
         }
         let limit = limit_of(node);
         if runs[ni] >= limit {
-            let n = runs[ni];
-            let msg = crate::t!("limit reached: ran {n} times", "limit osiągnięty: wykonano {n} razy");
+            let (name, n) = (node_label(node), runs[ni]);
+            let msg = crate::t!("{name} ran {n} times, its limit", "{name} wykonał się {n} razy, to jego limit");
             if let Some(f) = graph.next(&node.id, Some(Branch::Fail)) {
-                mark(latest[ni], "skipped", msg);
+                record("skipped", msg);
                 cur = Some(f);
             } else {
-                mark(latest[ni], "failed", msg);
+                record("failed", msg);
                 host_ok = false;
                 break;
             }
@@ -1531,6 +1550,11 @@ mod tests {
         r.hosts[0].steps.iter().filter(|s| s.node_id.as_deref() == Some(id)).collect()
     }
 
+    /// runs that executed, without the entries that record a limit
+    fn ran_of<'a>(r: &'a Run, id: &str) -> Vec<&'a StepRun> {
+        runs_of(r, id).into_iter().filter(|s| !s.output.contains("its limit")).collect()
+    }
+
     fn limited(mut n: Node, max: u32) -> Node {
         n.max_runs = Some(max);
         n
@@ -1542,31 +1566,50 @@ mod tests {
         let edges = vec![edge("trigger", "a", None), edge("a", "b", None), edge("b", "a", None)];
         let r = run_auto(auto_with(vec![], nodes, edges)).await;
         assert_eq!(r.status, "failed");
-        assert_eq!(runs_of(&r, "a").len(), 3);
-        assert_eq!(runs_of(&r, "a").iter().map(|s| s.run_no).collect::<Vec<_>>(), vec![Some(1), Some(2), Some(3)]);
+        assert_eq!(ran_of(&r, "a").len(), 3);
+        assert_eq!(runs_of(&r, "a").last().unwrap().output, "Command ran 3 times, its limit\n");
+        assert_eq!(ran_of(&r, "a").iter().map(|s| s.run_no).collect::<Vec<_>>(), vec![Some(1), Some(2), Some(3)]);
     }
 
     #[tokio::test]
     async fn loop_runs_until_its_limit() {
-        let nodes = vec![cmd("a", "true"), limited(cmd("b", "false"), 2)];
+        let mut a = cmd("a", "true");
+        a.name = Some("A".into());
+        let nodes = vec![a, { let mut b = limited(cmd("b", "false"), 2); b.name = Some("B".into()); b }];
         let edges = vec![edge("trigger", "a", None), edge("a", "b", None), edge("b", "a", Some(Branch::Fail))];
         let r = run_auto(auto_with(vec![], nodes, edges)).await;
         assert_eq!(r.status, "failed");
-        let b = runs_of(&r, "b");
+        let b = ran_of(&r, "b");
         assert_eq!(b.len(), 2);
+        assert_eq!(runs_of(&r, "b").len(), 3);
+        assert_eq!(runs_of(&r, "b")[2].output, "B ran 2 times, its limit\n");
         assert_eq!((b[0].run_no, b[1].run_no), (Some(1), Some(2)));
-        assert!(b[1].output.contains("ran 2 times"), "{}", b[1].output);
+        assert_eq!(b[1].status, "failed");
+        assert_eq!(b[1].exit_code, Some(1));
+        assert!(!b[1].output.contains("its limit"), "{}", b[1].output);
+        // the limit is its own entry: a's third run is real, the fourth is the limit
+        let a = runs_of(&r, "a");
+        assert_eq!(a.len(), 4);
+        assert_eq!((a[2].status.as_str(), a[2].exit_code), ("ok", Some(0)));
+        assert!(!a[2].output.contains("its limit"));
+        assert_eq!((a[3].status.as_str(), a[3].run_no, a[3].output.as_str()), ("failed", Some(4), "A ran 3 times, its limit\n"));
+        assert_eq!(r.hosts[0].steps.last().unwrap().node_id.as_deref(), Some("a"));
     }
 
     #[tokio::test]
     async fn limit_takes_the_fail_branch() {
-        let nodes = vec![limited(cmd("a", "true"), 1), cmd("b", "true"), cmd("c", "echo limit")];
+        let mut a = limited(cmd("a", "true"), 1);
+        a.name = Some("A".into());
+        let nodes = vec![a, cmd("b", "true"), cmd("c", "echo limit")];
         let edges = vec![edge("trigger", "a", None), edge("a", "b", None), edge("b", "a", None), edge("a", "c", Some(Branch::Fail))];
         let r = run_auto(auto_with(vec![], nodes, edges)).await;
-        assert_eq!(runs_of(&r, "a").len(), 1);
-        assert_eq!(runs_of(&r, "b").len(), 1);
+        assert_eq!(ran_of(&r, "a").len(), 1);
+        assert_eq!(ran_of(&r, "b").len(), 1);
         assert_eq!(status_of(&r, "c").status, "ok");
-        assert!(status_of(&r, "a").output.contains("ran 1 times"));
+        let a = runs_of(&r, "a");
+        assert_eq!(a.len(), 2);
+        assert_eq!((a[0].status.as_str(), a[0].exit_code), ("ok", Some(0)));
+        assert_eq!((a[1].status.as_str(), a[1].run_no, a[1].output.as_str()), ("skipped", Some(2), "A ran 1 times, its limit\n"));
         assert_eq!(r.status, "ok");
     }
 
@@ -1576,7 +1619,11 @@ mod tests {
         let edges = vec![edge("trigger", "a", None), edge("a", "b", Some(Branch::Fail)), edge("b", "a", Some(Branch::Fail))];
         let r = run_auto(auto_with(vec![], nodes, edges)).await;
         assert_eq!(r.status, "failed");
-        assert!(r.hosts[0].steps.len() <= MAX_VISITS as usize);
+        let steps = &r.hosts[0].steps;
+        assert!(steps.len() <= MAX_VISITS as usize + 1);
+        let end = steps.last().unwrap();
+        assert_eq!(end.status, "failed");
+        assert!(end.output.contains("more than 50 steps"), "{}", end.output);
     }
 
     #[test]

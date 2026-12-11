@@ -24,7 +24,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
-import { lastAnswer, mayStart, mentionTarget, teamRole, type Group } from "./teamState";
+import { answerAfter, mayStart, memberReply, mentionTarget, teamRole, type Group } from "./teamState";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -308,6 +308,8 @@ export function removeAgent(id: string) {
   // its cards go back to anybody; a card it was working on waits again
   cards = cards.map((c) => (c.agentId === id ? { ...c, agentId: undefined, thread: undefined, column: c.column === "doing" ? "todo" : c.column } : c));
   commit();
+  // its waiting team turns are answered now, not when another turn ends
+  pump();
 }
 
 export function threadStatus(c: Chat): "waiting" | "running" | "queued" | "failed" | "done" | "idle" {
@@ -850,6 +852,8 @@ type TurnEnd = { answer: string; error?: string; stopped: boolean };
 export function saveGroup(g: Group) {
   groups = groups.some((x) => x.id === g.id) ? groups.map((x) => (x.id === g.id ? g : x)) : [...groups, g];
   commit();
+  // a member taken out of the group is answered at once; a changed role may let a waiting turn start
+  pump();
 }
 
 /** Removes the group and its threads. */
@@ -924,7 +928,9 @@ function pump() {
     if (!g || !agent || !teamRole(g, w.agentId)) {
       waiting = waiting.filter((x) => x !== w);
       const name = agent?.name ?? w.lead?.names[w.agentId] ?? "This agent";
-      if (w.request) void invoke("team_reply", { request: w.request, text: `${name} is no longer in this group.` });
+      const gone = `${name} is no longer in this group.`;
+      if (w.request) void invoke("team_reply", { request: w.request, text: gone });
+      else if (chats.some((c) => c.id === w.chatId)) push(w.chatId, { role: "error", text: gone });
       continue;
     }
     if (held.has(g.id)) continue;
@@ -934,7 +940,7 @@ function pump() {
     const name = agent.name;
     void groupTurn(w.chatId, w.agentId, w.prompt).then((end) => {
       w.lead?.members.delete(`${w.chatId}:${w.agentId}`);
-      if (w.request) void invoke("team_reply", { request: w.request, text: end.stopped ? `${name} stopped.` : end.error ?? end.answer });
+      if (w.request) void invoke("team_reply", { request: w.request, text: memberReply(name, end) });
     });
   }
 }
@@ -1010,7 +1016,7 @@ function groupTurn(chatId: string, agentId: string, prompt: string): Promise<Tur
     commit();
     pump();
     const items = chats.find((c) => c.id === chatId)?.items ?? [];
-    return { answer: lastAnswer(items, agentId, mark ? items.indexOf(mark) : -1), error: error || undefined, stopped };
+    return { answer: answerAfter(items, agentId, mark), error: error || undefined, stopped };
   });
 }
 

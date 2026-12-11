@@ -84,3 +84,17 @@ export function lastAnswer(items: ChatItem[], agentId: string, since: number): s
   }
   return "";
 }
+
+/** The agent's last answer after `mark`, the last item that stays put at the start of its turn. Found by
+ *  identity, so trimming the thread's front can't shift it; a mark trimmed away means every item left
+ *  came after it. */
+export function answerAfter(items: ChatItem[], agentId: string, mark: ChatItem | undefined): string {
+  return lastAnswer(items, agentId, mark ? items.indexOf(mark) : -1);
+}
+
+/** What goes back to the orchestrator when a member's turn ends; never empty. */
+export function memberReply(name: string, end: { answer: string; error?: string; stopped: boolean }): string {
+  if (end.stopped) return `${name} stopped.`;
+  if (end.error) return end.error;
+  return end.answer.trim() ? end.answer : `${name} gave no answer.`;
+}

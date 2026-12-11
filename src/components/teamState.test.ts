@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ChatItem } from "./agentChat";
-import { lastAnswer, mayStart, mentionTarget, mentions, teamRole, validateGroup, type Group } from "./teamState";
+import { answerAfter, lastAnswer, mayStart, memberReply, mentionTarget, mentions, teamRole, validateGroup, type Group } from "./teamState";
 
 const agent = (id: string, name: string, pick = "kind:claude"): Agent =>
   ({ id, name, color: "", instructions: "", cwd: "", pick, mode: "default", model: "", memoryOn: false, memories: [], routines: [], created: 0 });
@@ -93,4 +93,26 @@ describe("lastAnswer", () => {
   it("ignores answers up to the index", () => expect(lastAnswer(items.slice(0, 3), "coder", 1)).toBe(""));
   it("ignores other agents", () => expect(lastAnswer(items.slice(0, 5), "rev", 4)).toBe(""));
   it("returns empty when nothing came", () => expect(lastAnswer([], "coder", -1)).toBe(""));
+});
+
+describe("answerAfter", () => {
+  const old: ChatItem = { role: "agent", agentId: "coder", text: "old" };
+  const mark: ChatItem = { role: "handoff", from: "lead", to: "coder", task: "do it" };
+  it("reads only after the mark", () => expect(answerAfter([old, mark, { role: "tool", name: "Read" }], "coder", mark)).toBe(""));
+  it("finds the answer after the mark", () => expect(answerAfter([old, mark, { role: "agent", agentId: "coder", text: "new" }], "coder", mark)).toBe("new"));
+  it("finds the mark by identity, not by an equal item", () =>
+    expect(answerAfter([{ ...mark }, old, mark], "coder", mark)).toBe(""));
+  it("reads everything when the mark was trimmed off the front", () =>
+    expect(answerAfter([{ role: "agent", agentId: "coder", text: "new" }], "coder", mark)).toBe("new"));
+  it("reads everything when there was no mark", () => expect(answerAfter([old], "coder", undefined)).toBe("old"));
+});
+
+describe("memberReply", () => {
+  it("passes the answer on", () => expect(memberReply("Coder", { answer: "done", stopped: false })).toBe("done"));
+  it("says the member stopped", () => expect(memberReply("Coder", { answer: "half", stopped: true })).toBe("Coder stopped."));
+  it("passes the error on", () => expect(memberReply("Coder", { answer: "", error: "boom", stopped: false })).toBe("boom"));
+  it("never replies empty", () => {
+    expect(memberReply("Coder", { answer: "", stopped: false })).toBe("Coder gave no answer.");
+    expect(memberReply("Coder", { answer: "  \n", stopped: false })).toBe("Coder gave no answer.");
+  });
 });

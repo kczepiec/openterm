@@ -34,7 +34,7 @@ Shell, SSH, Proxmox and Docker in one window, with Claude Code and Codex agents 
 | **SSH & SFTP** | Saved connections, quick connect (type `user@host` in <kbd>⌘K</kbd>), and a file browser with upload, download and drag & drop from Finder. |
 | **Proxmox** | Clusters, VMs and containers, snapshots and tasks over an API token. |
 | **Dev tools** | Containers, listening ports, a system monitor, Homebrew packages, logs and 250+ ready-made snippets. |
-| **Workspace** | Workspaces, projects and quick connections in the sidebar. Collapse it to an icon rail, pin your favourite views to the top, and jump with <kbd>⌘1</kbd>–<kbd>⌘9</kbd>. |
+| **Workspace** | Workspaces, projects and quick connections in the sidebar. Collapse it to an icon rail, pin your favourite views to the top, and jump with <kbd>⌘1</kbd> to <kbd>⌘9</kbd>. |
 | **MCP server** | Optional, `127.0.0.1` only and token-protected. Lets Claude Code or Claude Desktop drive your terminal. |
 | **Auto-update** | Signed, notarized builds from GitHub Releases, installed with one click. A *What's new* window follows each update. |
 
@@ -108,7 +108,7 @@ The app is signed with a Developer ID and notarized by Apple. New versions show 
 | <kbd>⌘F</kbd> | Find in terminal |
 | <kbd>⌘I</kbd> | AI assistant |
 | <kbd>⌘B</kbd> | Right panel (CPU, memory and more) |
-| <kbd>⌘1</kbd>–<kbd>⌘9</kbd> | Switch views, pinned ones first |
+| <kbd>⌘1</kbd> to <kbd>⌘9</kbd> | Switch views, pinned ones first |
 | <kbd>⌘+</kbd> / <kbd>⌘-</kbd> | Larger / smaller terminal font |
 
 ## Development

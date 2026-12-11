@@ -12,7 +12,7 @@ const MODES: { id: PermissionMode; label: string }[] = [
   { id: "bypassPermissions", label: "agents.full" },
 ];
 
-function Message({ text }: { text: string }) {
+export function Message({ text }: { text: string }) {
   return <>{splitFences(text).map((s, i) => s.kind === "code"
     ? <pre key={i} className="ac-code"><code>{s.code}</code></pre>
     : <TextBlock key={i} text={s.text} />)}</>;
@@ -44,7 +44,7 @@ function ago(ms: number, t: ReturnType<typeof useT>) {
 }
 
 /** A select drawn as a compact pill with a leading icon. */
-function Pill({ icon: Icon, label, value, onChange, disabled, children }: {
+export function Pill({ icon: Icon, label, value, onChange, disabled, children }: {
   icon: typeof Folder; label: string; value: string; onChange: (v: string) => void; disabled?: boolean; children: React.ReactNode;
 }) {
   return (

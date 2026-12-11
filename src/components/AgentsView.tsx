@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ChevronRight, CircleCheck, CircleDashed, CircleSlash, CircleX, Loader2, RotateCcw, Square, SquareTerminal, Trash2, Wrench, X } from "lucide-react";
+import { ChevronRight, CircleCheck, CircleDashed, CircleSlash, CircleX, Folder, ListTodo, Loader2, Plus, RotateCcw, ShieldCheck, Square, SquareTerminal, Trash2, User, Wrench, X } from "lucide-react";
 import { useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders, type Kind } from "./Providers";
-import AgentsChat from "./AgentsChat";
+import AgentsChat, { Message, Pill } from "./AgentsChat";
 import "./AgentsView.css";
 
 type Status = "queued" | "running" | "done" | "failed" | "cancelled" | "interrupted";
@@ -75,6 +75,10 @@ function TasksPane({ projects, onOpenTerminal, onOpenProviders }: {
   const project = projects.includes(cwd) ? cwd : projects[0] ?? "";
   const signed = (accounts ?? []).filter((a) => a.auth.logged_in);
   const kindsUsed = KINDS.filter((k) => (accounts ?? []).some((a) => a.kind === k.id));
+  const markFor = (x: AgentTask) => {
+    const kind = (accounts ?? []).find((a) => a.name === x.account)?.kind ?? x.kind ?? "claude";
+    return { kind, Mark: KINDS.find((k) => k.id === kind)!.icon };
+  };
 
   const add = async () => {
     if (!prompt.trim() || !project) return;
@@ -107,48 +111,61 @@ function TasksPane({ projects, onOpenTerminal, onOpenProviders }: {
     const lastText = [...x.log].reverse().find((l) => l.kind === "text")?.text;
     const sub = x.status === "running" && lastText ? lastText.split("\n")[0]
       : x.status === "failed" && x.error ? x.error.split("\n")[0]
+      : x.status === "done" && x.result ? x.result.split("\n")[0]
       : t(`agents.st_${x.status}`);
+    const { kind, Mark } = markFor(x);
+    const finished = !["queued", "running"].includes(x.status);
+    // consecutive tool calls read as one line
+    const log: { kind: "text" | "tools"; text: string }[] = [];
+    for (const l of x.log) {
+      const prev = log[log.length - 1];
+      if (l.kind === "tool" && prev?.kind === "tools") prev.text += ` · ${l.text}`;
+      else log.push({ kind: l.kind === "tool" ? "tools" : "text", text: l.text });
+    }
     return (
       <li key={x.id} className={`ag-task ${x.status}${expanded ? " open" : ""}`}>
-        <button className="ag-row" onClick={() => setOpen(expanded ? null : x.id)} aria-expanded={expanded}>
-          <Icon size={16} className={`ag-icon ${x.status}`} />
+        <div className="ag-row" role="button" tabIndex={0} aria-expanded={expanded}
+          onClick={() => setOpen(expanded ? null : x.id)}
+          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(expanded ? null : x.id); } }}>
+          <span className={`ag-state ${x.status}`} title={t(`agents.st_${x.status}`)}><Icon size={15} /></span>
           <span className="ag-main">
             <span className="ag-title">{x.prompt.split("\n")[0]}</span>
             <span className="ag-sub">{sub}</span>
           </span>
           <span className="ag-meta">
-            <span>{basename(x.cwd)}</span>
-            {x.account && <span>{x.account}</span>}
-            <span>{ago(when, t)}</span>
+            <span className="ag-chip"><Folder size={11} />{basename(x.cwd)}</span>
+            {x.account && <span className="ag-chip"><Mark size={11} className={`pk-mark ${kind}`} />{x.account}</span>}
+            <span className="ag-when">{ago(when, t)}</span>
+          </span>
+          <span className="ag-quick">
+            {x.status === "running" && <button className="icon-btn sm ghost" title={t("agents.stop")} aria-label={t("agents.stop")} onClick={(e) => { e.stopPropagation(); invoke("agent_task_cancel", { id: x.id }); }}><Square size={12} /></button>}
+            {x.status === "queued" && <button className="icon-btn sm ghost" title={t("agents.cancel")} aria-label={t("agents.cancel")} onClick={(e) => { e.stopPropagation(); invoke("agent_task_cancel", { id: x.id }); }}><X size={14} /></button>}
+            {finished && <button className="icon-btn sm ghost" title={t("agents.retry")} aria-label={t("agents.retry")} onClick={(e) => { e.stopPropagation(); invoke("agent_task_retry", { id: x.id }).catch((er) => setError(String(er))); }}><RotateCcw size={13} /></button>}
           </span>
           <ChevronRight size={15} className="ag-chev" />
-        </button>
+        </div>
         {expanded && (
           <div className="ag-detail">
-            <pre className="ag-prompt">{x.prompt}</pre>
+            {x.prompt.trim().includes("\n") && <div className="ag-prompt"><Message text={x.prompt} /></div>}
             {(x.result || x.error) && (
-              <section>
-                <h4>{t("agents.result")}</h4>
-                <pre className={`ag-result${x.status === "failed" ? " err" : ""}`}>{x.result || x.error}</pre>
-              </section>
+              <div className={`ag-result${x.status === "failed" ? " err" : ""}`}>
+                <div className="ag-result-head"><span className={`ac-avatar pk-mark ${kind}`}><Mark size={12} /></span>{x.account ?? t("agents.result")}
+                  {x.duration_ms > 0 && <span className="ag-dim">{x.duration_ms < 60000 ? `${Math.max(1, Math.round(x.duration_ms / 1000))} s` : `${Math.round(x.duration_ms / 60000)} min`}</span>}</div>
+                <div className="ac-msg agent"><Message text={x.result || x.error} /></div>
+              </div>
             )}
-            <section>
+            <div className="ag-log-wrap">
               <h4>{t("agents.activity")}</h4>
-              {x.log.length
-                ? <ul className="ag-log">{x.log.map((l, i) => (
-                    <li key={i} className={l.kind}>{l.kind === "tool" ? <><Wrench size={12} /> {l.text}</> : l.text}</li>
-                  ))}</ul>
+              {log.length
+                ? <div className="ag-log">{log.map((l, i) => l.kind === "tools"
+                    ? <div key={i} className="ac-tools"><Wrench size={11} /> {l.text}</div>
+                    : <div key={i} className="ag-log-text">{l.text}</div>)}</div>
                 : <p className="ag-none">{t("agents.noActivity")}</p>}
-            </section>
+            </div>
             <div className="ag-actions">
               <button className="btn sm" onClick={() => onOpenTerminal(x.cwd)}><SquareTerminal size={13} /> {t("agents.openTerminal")}</button>
               <span className="spacer" />
-              {x.status === "running" && <button className="btn sm" onClick={() => invoke("agent_task_cancel", { id: x.id })}><Square size={12} /> {t("agents.stop")}</button>}
-              {x.status === "queued" && <button className="btn sm" onClick={() => invoke("agent_task_cancel", { id: x.id })}><X size={13} /> {t("agents.cancel")}</button>}
-              {groups.finished.includes(x) && <>
-                <button className="btn sm" onClick={() => invoke("agent_task_retry", { id: x.id }).catch((e) => setError(String(e)))}><RotateCcw size={13} /> {t("agents.retry")}</button>
-                <button className="btn sm ghost-danger" onClick={() => invoke("agent_tasks_remove", { id: x.id })}><Trash2 size={13} /> {t("agents.remove")}</button>
-              </>}
+              {finished && <button className="btn sm ghost-danger" onClick={() => invoke("agent_tasks_remove", { id: x.id })}><Trash2 size={13} /> {t("agents.remove")}</button>}
             </div>
           </div>
         )}
@@ -158,57 +175,54 @@ function TasksPane({ projects, onOpenTerminal, onOpenProviders }: {
 
   const section = (title: string, items: AgentTask[], extra?: React.ReactNode) => items.length > 0 && (
     <section className="ag-group">
-      <header><h3>{title} <span className="ag-count">{items.length}</span></h3>{extra}</header>
+      <header><h3>{title}<span className="ag-count">{items.length}</span></h3>{extra}</header>
       <ul className="ag-list">{items.map(row)}</ul>
     </section>
   );
 
   return (
-    <>
-      <div className="ag-compose">
-        <textarea ref={area} value={prompt} rows={3} placeholder={t("agents.placeholder")} spellCheck={false}
+    <div className="ag-tasks">
+      <div className="ac-compose ag-compose">
+        <textarea ref={area} value={prompt} rows={2} placeholder={t("agents.placeholder")} spellCheck={false}
           onChange={(e) => setPrompt(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); add(); } }} />
-        <div className="ag-controls">
-          <label><span>{t("agents.project")}</span>
-            <select className="select" value={project} onChange={(e) => setCwd(e.target.value)} disabled={!projects.length}>
-              {projects.length ? projects.map((p) => <option key={p} value={p}>{basename(p)}</option>) : <option>{t("agents.noProjects")}</option>}
-            </select>
-          </label>
-          <label><span>{t("agents.account")}</span>
-            <select className="select" value={account} onChange={(e) => setAccount(e.target.value)}>
-              <option value="">{t("agents.anyDefault")}</option>
-              {kindsUsed.map((k) => <option key={k.id} value={`kind:${k.id}`}>{t("agents.anyKind", { name: k.label })}</option>)}
-              {signed.map((a) => <option key={a.id} value={`id:${a.id}`}>{a.name}</option>)}
-            </select>
-          </label>
-          <label><span>{t("agents.access")}</span>
-            <select className="select" value={mode} onChange={(e) => setMode(e.target.value)}>
-              {MODES.map((m) => <option key={m.id} value={m.id}>{t(m.label)}</option>)}
-            </select>
-          </label>
+        <div className="ac-compose-bar">
+          <Pill icon={Folder} label={t("agents.project")} value={project} onChange={setCwd} disabled={!projects.length}>
+            {projects.length ? projects.map((p) => <option key={p} value={p}>{basename(p)}</option>) : <option>{t("agents.noProjects")}</option>}
+          </Pill>
+          <Pill icon={User} label={t("agents.account")} value={account} onChange={setAccount}>
+            <option value="">{t("agents.anyDefault")}</option>
+            {kindsUsed.map((k) => <option key={k.id} value={`kind:${k.id}`}>{t("agents.anyKind", { name: k.label })}</option>)}
+            {signed.map((a) => <option key={a.id} value={`id:${a.id}`}>{a.name}</option>)}
+          </Pill>
+          <Pill icon={ShieldCheck} label={t("agents.access")} value={mode} onChange={setMode}>
+            {MODES.map((m) => <option key={m.id} value={m.id}>{t(m.label)}</option>)}
+          </Pill>
           <span className="spacer" />
-          <button className="btn primary" disabled={!prompt.trim() || !project} onClick={add}>
-            {t("agents.add")} <kbd>{t("agents.shortcut")}</kbd>
-          </button>
+          <span className="ac-hint">{t("agents.shortcut")}</span>
+          <button className="btn primary sm ag-add" disabled={!prompt.trim() || !project} onClick={add}><Plus size={14} /> {t("agents.add")}</button>
         </div>
         {mode === "bypassPermissions" && <p className="ag-warn">{t("agents.fullWarn")}</p>}
         {error && <p className="ag-error">{error}</p>}
       </div>
 
       {accounts && signed.length === 0 && (
-        <div className="ag-notice">{t("agents.noAccounts")} <button className="btn sm" onClick={onOpenProviders}>{t("agents.openProviders")}</button></div>
+        <div className="ag-notice"><span>{t("agents.noAccounts")}</span><button className="btn sm" onClick={onOpenProviders}>{t("agents.openProviders")}</button></div>
       )}
 
       {tasks.length === 0
-        ? <p className="ag-empty">{t("agents.empty")}</p>
-        : <>
+        ? <div className="ac-empty ag-empty">
+            <span className="ac-empty-icon"><ListTodo size={20} /></span>
+            <h3>{t("agents.tasksEmptyTitle")}</h3>
+            <p>{t("agents.empty")}</p>
+          </div>
+        : <div className="ag-groups">
             {section(t("agents.running"), groups.running)}
             {section(t("agents.queued"), groups.queued)}
             {section(t("agents.finished"), groups.finished,
-              <button className="btn sm" onClick={() => invoke("agent_tasks_remove", { id: null })}>{t("agents.clear")}</button>)}
-          </>}
-    </>
+              <button className="btn sm ghost" onClick={() => invoke("agent_tasks_remove", { id: null })}>{t("agents.clear")}</button>)}
+          </div>}
+    </div>
   );
 }
 

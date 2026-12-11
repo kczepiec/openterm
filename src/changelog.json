@@ -2,6 +2,7 @@
   {
     "version": "0.2.19",
     "changes": [
+      { "type": "added", "en": "Agent teams: an orchestrator hands work to members with their own models and roles, so you can search with a cheap model, code with a better one and review with the best. Rounds are limited, and you approve risky commands in the group thread.", "pl": "Zespoły agentów: orkiestrator przekazuje pracę członkom z własnymi modelami i rolami, więc możesz szukać tanim modelem, kodować lepszym, a sprawdzać najlepszym. Liczba rund jest ograniczona, a ryzykowne polecenia zatwierdzasz w wątku grupy." },
       { "type": "fixed", "en": "Agents: answering a command approval after more than a minute no longer gets lost; the agent waits as long as you need.", "pl": "Agenci: zgoda na polecenie udzielona po ponad minucie już nie przepada; agent czeka tyle, ile trzeba." }
     ]
   },

@@ -241,7 +241,7 @@ function CardPanel({ card, agents, chats, projects, isRunning, onClose }: {
               <button className="prov-back" onClick={() => setShowTask(false)}><X size={13} /> {t("board.hideTask")}</button>
               <span className="agv-sub-title">{card.title}</span>
             </div>
-            <ThreadView chat={thread} agent={agent} busy={live} />
+            <ThreadView chat={thread} agent={agent} busy={live} pins={false} />
           </>
         ) : (
           <div className="agv-pane bv-form">

@@ -1,0 +1,45 @@
+/* board cards inside an agent's reply: a raised card, tones and shadows only */
+.bc-box { margin-left: 30px; max-width: min(520px, calc(100% - 30px)); display: flex; flex-direction: column; gap: 6px; padding: 11px 14px 12px;
+  border-radius: 12px; background: var(--s-raised); box-shadow: var(--sh-1); animation: bc-in .22s var(--ease-out, ease-out); }
+@keyframes bc-in { from { opacity: 0; transform: translateY(4px); } }
+.bc-box.ask { background: color-mix(in srgb, var(--accent) 7%, var(--s-raised)); box-shadow: var(--sh-2); }
+.bc-box.off { opacity: .55; }
+.bc-box.off .bc-title { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--text) 30%, transparent); }
+
+.bc-head { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 500; letter-spacing: .01em; color: var(--text-dim); }
+.bc-head svg { flex: none; color: var(--accent); }
+.bc-box.off .bc-head svg { color: var(--text-faint); }
+.bc-id { margin-left: auto; font-family: var(--font-mono, ui-monospace, monospace); font-size: 10.5px; font-weight: 400; color: var(--text-faint); }
+.bc-title { font-size: 13.5px; font-weight: 550; line-height: 1.4; color: var(--text); overflow-wrap: anywhere; }
+.bc-body { font-size: 12.5px; line-height: 1.5; color: var(--text-soft); white-space: pre-wrap; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.bc-gone { font-size: 11.5px; color: var(--text-faint); }
+
+.bc-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.bc-col, .bc-fact, .bc-st { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 7px;
+  font-size: 11.5px; color: var(--text-soft); background: var(--s-sunken); white-space: nowrap; }
+.bc-col .bv-dot { width: 7px; height: 7px; box-shadow: none; }
+.bc-fact svg { color: var(--text-dim); }
+.bc-st { color: var(--text-dim); }
+.bc-st.running { color: #8ea4ff; background: color-mix(in srgb, #6e8efb 14%, transparent); }
+.bc-st.running svg { animation: bc-spin 1.2s linear infinite; }
+.bc-st.failed { color: #f87171; background: color-mix(in srgb, #ef4444 12%, transparent); }
+@keyframes bc-spin { to { transform: rotate(360deg); } }
+
+.bc-ask { display: flex; align-items: center; gap: 8px; margin-top: 6px; padding-top: 10px;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 6%, transparent); }
+.bc-q { flex: 1; min-width: 0; font-size: 12.5px; color: var(--text-soft); }
+.bc-ask .btn.ghost { background: transparent; border-color: transparent; color: var(--text-dim); }
+.bc-ask .btn.ghost:hover { color: var(--text); background: var(--bg-hover); }
+.bc-ask .btn svg { margin-left: -2px; }
+
+/* the agent's cards in progress, pinned above the thread */
+.bc-pins { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 14px 28px 0; }
+.bc-pin { display: flex; align-items: center; gap: 9px; min-width: 0; height: 38px; padding: 0 8px 0 12px; border-radius: 11px;
+  background: color-mix(in srgb, #6e8efb 9%, var(--s-raised)); box-shadow: var(--sh-1); }
+.bc-pin-icon { flex: none; color: #8ea4ff; transform: rotate(35deg); }
+.bc-pin-title { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 550; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bc-pin .bc-facts { flex: none; flex-wrap: nowrap; margin: 0; }
+.bc-more { padding-left: 12px; font-size: 11px; color: var(--text-faint); }
+
+@media (prefers-reduced-motion: reduce) { .bc-box, .bc-st.running svg { animation: none; } }

@@ -5,6 +5,8 @@
       { "type": "added", "en": "Board: a kanban shared by you and your agents. Agents add cards, take them and move them as they work; drag cards between columns.", "pl": "Tablica: kanban wspólny dla Ciebie i agentów. Agenci dodają karty, biorą je i przesuwają w trakcie pracy; karty przeciągasz między kolumnami." },
       { "type": "added", "en": "Board: each card can have a project, and the agent works on it there; filter the board by project.", "pl": "Tablica: każda karta może mieć projekt, w którym agent nad nią pracuje; tablicę można filtrować po projekcie." },
       { "type": "added", "en": "Agents: an option to take cards from the board on their own when they have free task slots.", "pl": "Agenci: opcja, by sami brali karty z tablicy, gdy mają wolne miejsca na zadania." },
+      { "type": "added", "en": "Agent chat: cards an agent proposes, takes or moves show as boxes in its replies. You add a proposed card to the board or skip it.", "pl": "Czat agenta: karty, które agent proponuje, bierze lub przesuwa, widać w odpowiedziach jako boksy. Zaproponowaną kartę dodajesz na tablicę albo pomijasz." },
+      { "type": "added", "en": "Agent chat: the agent's cards in progress stay pinned above the thread.", "pl": "Czat agenta: karty, nad którymi agent pracuje, są przypięte nad rozmową." },
       { "type": "fixed", "en": "Account rings line up with the icons in the collapsed sidebar.", "pl": "Pierścienie kont w zwiniętym pasku bocznym stoją w jednej linii z ikonami." }
     ]
   },

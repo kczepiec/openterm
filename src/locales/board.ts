@@ -15,6 +15,9 @@ export default {
     autoTakeHint: "While it has free task slots, it starts cards meant for it, then cards meant for anybody.",
     noAgents: "Add an agent first to hand cards over.",
     note: "Board",
+    chatProposes: "Proposes a card", chatAdded: "Added to the board", chatSkipped: "Skipped", chatTook: "Took a card",
+    chatMoved: "Moved a card to {to}", chatGone: "This card is no longer on the board",
+    chatAsk: "Add this card to the board?", chatAdd: "Add", chatSkip: "Skip", chatMore: "and {n} more in progress",
   },
   pl: {
     subtitle: "Praca wspólna dla Ciebie i agentów",
@@ -32,5 +35,8 @@ export default {
     autoTakeHint: "Gdy ma wolne miejsca na zadania, zaczyna karty przeznaczone dla siebie, potem te dla kogokolwiek.",
     noAgents: "Najpierw dodaj agenta, żeby przekazywać mu karty.",
     note: "Tablica",
+    chatProposes: "Proponuje kartę", chatAdded: "Dodana na tablicę", chatSkipped: "Pominięta", chatTook: "Wziął kartę",
+    chatMoved: "Przesunął kartę do: {to}", chatGone: "Tej karty nie ma już na tablicy",
+    chatAsk: "Dodać tę kartę na tablicę?", chatAdd: "Dodaj", chatSkip: "Pomiń", chatMore: "i jeszcze {n} w toku",
   },
 };

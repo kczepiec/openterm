@@ -12,8 +12,8 @@
 // the tags. An agent runs at most TASK_LIMIT task threads at once; more wait in line.
 //
 // The board is a kanban shared by the user and every agent. Agents see the open cards in their system
-// instructions and use tags as with memory: <card> adds one, <take> starts a task thread on one, <move>
-// moves one. A card's thread moves it to "doing" while it runs and to "review" when it ends. An agent
+// instructions and use tags as with memory: <card> proposes one, which the user adds or skips in the
+// chat, <take> starts a task thread on one, <move> moves one. A card's thread moves it to "doing" while it runs and to "review" when it ends. An agent
 // with boardAuto takes cards on its own while it has free task slots: first the ones meant for it,
 // then the ones meant for anybody.
 //
@@ -28,8 +28,25 @@ export type ChatItem =
   | { role: "agent"; text: string }
   | { role: "tool"; name: string }
   | { role: "memory"; text: string }
+  /** Old board notes, kept so threads saved before card items still show them. */
   | { role: "board"; text: string }
+  | CardItem
   | { role: "error"; text: string };
+
+/** A board card in the chat. "propose" waits for the user: with `state` it was added or skipped. */
+export type CardItem = {
+  role: "card";
+  act: "propose" | "take" | "move";
+  /** The card on the board; a proposal has one once it is added. */
+  cardId?: string;
+  title: string;
+  body?: string;
+  /** Proposals: the agent the card is meant for, and the project it gets. */
+  agentId?: string;
+  project?: string;
+  to?: Column;
+  state?: "added" | "skipped";
+};
 
 export type Chat = {
   id: string;
@@ -252,7 +269,7 @@ export function removeAgent(id: string) {
 export function threadStatus(c: Chat): "running" | "queued" | "failed" | "done" | "idle" {
   if (running.has(c.id)) return "running";
   if (c.pending !== undefined) return "queued";
-  const last = [...c.items].reverse().find((i) => i.role !== "memory" && i.role !== "board");
+  const last = [...c.items].reverse().find((i) => i.role !== "memory" && i.role !== "board" && i.role !== "card");
   if (!last || last.role === "user") return "idle";
   return last.role === "error" ? "failed" : "done";
 }
@@ -435,6 +452,7 @@ function boardPrompt(a: Agent): string {
       : "The board has no open cards.",
     [
       "To add a card, write on its own line <card title=\"short title\" for=\"agent name\">what needs doing</card>; leave out for= when anybody can do it. The card gets the project you are working in.",
+      "The user sees each card you write as a proposal and decides whether it goes on the board, so propose a card only when it is worth tracking and do not take it in the same reply.",
       "To start working on a card in a new task of yours, write <take card=\"id\"/>.",
       "To move a card, write <move card=\"id\" to=\"todo|doing|review|done\"/>: review when the user should check it, done when nothing is left.",
       "Use the board for work that should be tracked or handed over, not for every step.",
@@ -448,29 +466,39 @@ const CARD_TAG = /<card\b([^>]*)>([\s\S]*?)<\/card>/g;
 const TAKE_TAG = /<take\b([^>]*?)\/?>(?:<\/take>)?/g;
 const MOVE_TAG = /<move\b([^>]*?)\/?>(?:<\/move>)?/g;
 
-/** Applies <card>/<take>/<move> in a reply to the board and returns the reply without them. */
-function applyBoard(agentId: string | undefined, text: string, project?: string): { text: string; notes: string[] } {
-  if (!agentId || !/<(card|take|move)\b/.test(text)) return { text, notes: [] };
-  const notes: string[] = [];
+/** Reads <card>/<take>/<move> in a reply: cards become proposals for the user, takes and moves apply
+ *  at once. Returns the reply without the tags and a chat item for each. */
+function applyBoard(agentId: string | undefined, text: string, project?: string): { text: string; items: CardItem[] } {
+  if (!agentId || !/<(card|take|move)\b/.test(text)) return { text, items: [] };
+  const items: CardItem[] = [];
   for (const m of text.matchAll(CARD_TAG)) {
     const at = attrs(m[1]);
     const forName = (at.for ?? "").trim().toLowerCase();
     const target = forName ? agents.find((x) => x.name.toLowerCase() === forName) : undefined;
-    const id = addCard({ title: at.title ?? m[2].split("\n")[0], body: at.title ? m[2] : "", agentId: target?.id, project, by: agentId });
-    if (id) notes.push(`+ [${id}] ${(at.title ?? m[2]).trim().split("\n")[0].slice(0, CARD_TITLE)}`);
+    const title = (at.title ?? m[2].split("\n")[0]).trim().replace(/\s+/g, " ").slice(0, CARD_TITLE);
+    if (title) items.push({ role: "card", act: "propose", title, body: (at.title ? m[2] : "").trim() || undefined, agentId: target?.id, project });
   }
   for (const m of text.matchAll(TAKE_TAG)) {
     const id = attrs(m[1]).card ?? "";
     const card = cards.find((c) => c.id === id);
-    if (card && takeCard(id, agentId)) notes.push(`→ [${id}] ${card.title}`);
+    if (card && takeCard(id, agentId)) items.push({ role: "card", act: "take", cardId: id, title: card.title });
   }
   for (const m of text.matchAll(MOVE_TAG)) {
     const at = attrs(m[1]);
     const to = at.to as Column;
     const card = cards.find((c) => c.id === at.card);
-    if (card && COLUMNS.includes(to)) { patchCard(card.id, { column: to }); notes.push(`[${card.id}] ${card.title}: ${COLUMN_NAME[to]}`); }
+    if (card && COLUMNS.includes(to)) { patchCard(card.id, { column: to }); items.push({ role: "card", act: "move", cardId: card.id, title: card.title, to }); }
   }
-  return { text: text.replace(CARD_TAG, "").replace(TAKE_TAG, "").replace(MOVE_TAG, "").replace(/\n{3,}/g, "\n\n").trim(), notes };
+  return { text: text.replace(CARD_TAG, "").replace(TAKE_TAG, "").replace(MOVE_TAG, "").replace(/\n{3,}/g, "\n\n").trim(), items };
+}
+
+/** The user answers a card the agent proposed in a chat: adds it to the board or skips it. */
+export function answerProposal(chatId: string, index: number, add: boolean) {
+  const chat = chats.find((c) => c.id === chatId);
+  const it = chat?.items[index];
+  if (!chat || it?.role !== "card" || it.act !== "propose" || it.state) return;
+  const cardId = add ? addCard({ title: it.title, body: it.body, agentId: it.agentId, project: it.project, by: chat.agentId }) ?? undefined : undefined;
+  update(chatId, (c) => ({ ...c, items: c.items.map((x, i) => (i === index ? { ...it, state: add ? "added" : "skipped", cardId } : x)) }));
 }
 
 /** The agent's system instructions: who it is, its rules and what it remembers. */
@@ -538,9 +566,9 @@ function run(id: string, text: string, files: string[] = []) {
   const agentText = (raw: string) => {
     const mem = applyMemory(chat.agentId, raw);
     const { saved, dropped } = mem;
-    const { text: shown, notes } = applyBoard(chat.agentId, mem.text, chat.cwd || undefined);
+    const { text: shown, items } = applyBoard(chat.agentId, mem.text, chat.cwd || undefined);
     if (shown) push(id, { role: "agent", text: shown });
-    notes.forEach((n) => push(id, { role: "board", text: n }));
+    items.forEach((it) => push(id, it));
     saved.forEach((f) => push(id, { role: "memory", text: f }));
     if (dropped.length) push(id, { role: "memory", text: `− ${dropped.join("; ")}` });
   };

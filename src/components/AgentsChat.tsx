@@ -7,6 +7,7 @@ import { useT } from "../i18n";
 import type { PermissionMode } from "./Providers";
 import { splitFences, TextBlock } from "./AiPanel";
 import { sendChat, stopChat, type Agent, type Chat, type ChatItem, type Mood } from "./agentChat";
+import { CardBox, PinnedCards } from "./BoardChat";
 
 export const MODES: { id: PermissionMode; label: string }[] = [
   { id: "acceptEdits", label: "agents.edit" },
@@ -36,19 +37,20 @@ export function Message({ text }: { text: string }) {
     : <TextBlock key={i} text={s.text} />)}</>;
 }
 
-type Shown = ChatItem | { role: "tools"; names: string[] };
+/** `at`: the item's index in the thread, for items that act on it later. */
+type Shown = (ChatItem & { at?: number }) | { role: "tools"; names: string[] };
 
 /** Splits the thread into turns: a user message, then everything the agent did in reply. Consecutive
  *  tool calls become one line. */
 function turns(items: ChatItem[]) {
   const out: { user?: string; files?: string[]; reply: Shown[] }[] = [];
-  for (const it of items) {
+  for (const [at, it] of items.entries()) {
     if (it.role === "user") { out.push({ user: it.text, files: it.files, reply: [] }); continue; }
     if (!out.length) out.push({ reply: [] });
     const reply = out[out.length - 1].reply;
     const prev = reply[reply.length - 1];
     if (it.role === "tool" && prev?.role === "tools") prev.names.push(it.name);
-    else reply.push(it.role === "tool" ? { role: "tools", names: [it.name] } : it);
+    else reply.push(it.role === "tool" ? { role: "tools", names: [it.name] } : { ...it, at });
   }
   return out;
 }
@@ -151,7 +153,7 @@ function FileChip({ path, onRemove }: { path: string; onRemove?: () => void }) {
 const pastedName = (f: File, i: number) => f.name || `pasted-${i + 1}.${(f.type.split("/")[1] || "bin").replace("jpeg", "jpg")}`;
 
 /** One conversation of an agent: messages and a composer. */
-export function ThreadView({ chat, agent, busy, empty }: { chat: Chat; agent: Agent; busy: boolean; empty?: React.ReactNode }) {
+export function ThreadView({ chat, agent, busy, empty, pins = true }: { chat: Chat; agent: Agent; busy: boolean; empty?: React.ReactNode; pins?: boolean }) {
   const t = useT();
   const [text, setText] = useState("");
   const [files, setFiles] = useState<string[]>([]);
@@ -204,6 +206,7 @@ export function ThreadView({ chat, agent, busy, empty }: { chat: Chat; agent: Ag
 
   return (
     <>
+      {pins && <PinnedCards chat={chat} agent={agent} />}
       <div className="ac-scroll" ref={scroller}>
         {chat.items.length === 0
           ? empty ?? <div className="ac-empty"><span className="ac-empty-icon"><Sparkles size={20} /></span><h3>{t("agents.chatEmptyTitle")}</h3></div>
@@ -220,6 +223,7 @@ export function ThreadView({ chat, agent, busy, empty }: { chat: Chat; agent: Ag
                       : it.role === "tools" ? <div key={j} className="ac-tools"><Wrench size={11} /> {toolLine(it.names)}</div>
                       : it.role === "memory" ? <div key={j} className="ac-memory"><Brain size={12} /> {t("agents.remembered")}: {it.text}</div>
                       : it.role === "board" ? <div key={j} className="ac-memory"><SquareKanban size={12} /> {t("board.note")}: {it.text}</div>
+                      : it.role === "card" ? <CardBox key={j} item={it} chatId={chat.id} index={it.at ?? -1} />
                       : <div key={j} className="ac-msg error">{(it as { text: string }).text}</div>)}
                     {busy && i === all.length - 1 && <div className="ac-thinking"><span /><span /><span /></div>}
                   </div>

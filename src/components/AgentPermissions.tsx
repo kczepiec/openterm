@@ -8,7 +8,7 @@ import "./ApprovalBox.css";
 
 type Entry = { at: number; chat_id: string; tool: string; input: Record<string, unknown>; risk: "low" | "medium" | "high"; decision: string; reason?: string | null };
 
-const MODE_KEY: Record<string, string> = { acceptEdits: "agents.apmModeEdit", default: "agents.apmModeEdit", plan: "agents.apmModePlan", bypassPermissions: "agents.apmModeFull" };
+const MODE_KEY: Record<string, string> = { auto: "agents.apmModeAuto", acceptEdits: "agents.apmModeEdit", default: "agents.apmModeEdit", plan: "agents.apmModePlan", bypassPermissions: "agents.apmModeFull" };
 
 /** The agent's permissions: what its mode means, the patterns it may run freely, and its decisions. */
 export function AgentPermissions({ agent }: { agent: Agent }) {

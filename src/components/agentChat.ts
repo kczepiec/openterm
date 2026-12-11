@@ -286,12 +286,23 @@ export async function migrateAutoMode() {
     ]);
     const out = autoMigration(localStorage.getItem(AUTO_MIGRATION_KEY), agents, chats, (p) => codexPick(p, accounts, settings.default_kind));
     if (!out) return;
+    // tell the user once, if anything moved
+    const moved = out.agents.some((a, i) => a.mode !== agents[i]?.mode);
     agents = out.agents;
     chats = out.chats;
     localStorage.setItem(AUTO_MIGRATION_KEY, "1");
+    if (moved) localStorage.setItem(AUTO_NOTICE_KEY, "1");
     commit();
+    noticeSubs.forEach((f) => f());
   } catch { /* accounts unreadable: next start */ }
 }
+
+const AUTO_NOTICE_KEY = "openterm.autoMode.notice";
+const noticeSubs = new Set<() => void>();
+/** The one-time "your agents now use Auto" notice, until dismissed. */
+export const autoNoticeShown = () => localStorage.getItem(AUTO_NOTICE_KEY) === "1";
+export function dismissAutoNotice() { localStorage.removeItem(AUTO_NOTICE_KEY); }
+export function subscribeAutoNotice(f: () => void) { noticeSubs.add(f); return () => { noticeSubs.delete(f); }; }
 
 function commit() {
   chats = chats.slice(0, MAX_CHATS);

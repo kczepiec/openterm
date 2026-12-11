@@ -9,6 +9,7 @@ import { locale, useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders } from "./Providers";
 import { AgentAvatar, ago, MODELS, MODES, Pill, ThreadView } from "./AgentsChat";
+import { autoNoticeShown, dismissAutoNotice, subscribeAutoNotice } from "./agentChat";
 import {
   addMemory, agentMood, archiveChat, loadSkills, type Skill, blankAgent, COLORS, importQueueTasks, mainThread, MEMORY_TEXT, nextRun, patchAgent, removeAgent, removeChat,
   removeMemory, runRoutine, saveAgent, saveGroup, startTask, stopChat, TASK_LIMIT,
@@ -78,11 +79,17 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
   };
   const signed = (accounts ?? []).filter((a) => a.auth.logged_in);
 
+  const [autoNotice, setAutoNotice] = useState(autoNoticeShown);
+  useEffect(() => subscribeAutoNotice(() => setAutoNotice(autoNoticeShown())), []);
   return (
     <div className="view ag-view chat">
       <div className="view-head">
         <div><h1>{t("app.nav_agents")}</h1><p>{t("agents.subtitle")}</p></div>
       </div>
+      {autoNotice && (
+        <div className="ag-notice"><span>{t("agents.autoNotice")}</span>
+          <button className="icon-btn sm ghost" aria-label={t("agents.autoNoticeClose")} title={t("agents.autoNoticeClose")} onClick={() => { dismissAutoNotice(); setAutoNotice(false); }}><X size={13} /></button></div>
+      )}
       {accounts && signed.length === 0 && (
         <div className="ag-notice"><span>{t("agents.noAccounts")}</span><button className="btn sm" onClick={onOpenProviders}>{t("agents.openProviders")}</button></div>
       )}

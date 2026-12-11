@@ -99,7 +99,7 @@ export default function App() {
   const [activeId, setActiveId] = useState(() => tabs[0].id);
   const [view, setViewRaw] = useState<View>("terminal");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"look" | "mcp" | "ai">("look");
+  const [settingsTab, setSettingsTab] = useState<"look" | "mcp" | "providers">("look");
   const [onboarding, setOnboarding] = useState(() => !load<boolean>("onboarded", false));
   const [tourOn, setTourOn] = useState(false);
   // Release notes after an update. Users who were onboarded before this existed have no
@@ -591,7 +591,7 @@ export default function App() {
               ))}
             </ul>
           </div>
-          <SidebarAccounts onOpen={() => { setSettingsTab("ai"); setSettingsOpen(true); }} />
+          <SidebarAccounts onOpen={() => { setSettingsTab("providers"); setSettingsOpen(true); }} />
           <UpdateIsland />
         </nav>
 

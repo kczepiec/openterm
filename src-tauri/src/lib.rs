@@ -40,7 +40,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             i18n::app_set_lang,
-            providers::claude_cli_path,
+            providers::provider_runtimes,
+            providers::providers_settings,
+            providers::providers_set_settings,
             providers::providers_list,
             providers::provider_add,
             providers::provider_rename,

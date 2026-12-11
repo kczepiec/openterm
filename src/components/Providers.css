@@ -1,4 +1,4 @@
-/* ---- AI providers (Claude Code CLI accounts) ---- */
+/* ---- AI providers (Claude Code / Codex CLI accounts) ---- */
 .usage-rings { position: relative; display: inline-grid; place-items: center; flex: none; border-radius: 50%;
   background: var(--s-sunken); box-shadow: inset 0 1px 2px rgba(0,0,0,.25); }
 .usage-rings .ur-svg { position: absolute; inset: 0; }
@@ -10,18 +10,42 @@
 .ur-ring.hot .ur-fill { stroke: var(--red, #f87171); }
 /* inner ring (7 days): same hue, quieter, so the two rings read as one gauge */
 .ur-ring.inner .ur-fill { opacity: .55; }
-.ur-mark { position: relative; color: var(--text-faint); }
+.ur-mark { position: relative; color: var(--text-dim); }
 
-/* settings rows */
+/* overview */
+.prov-section-title { margin: 6px 0 0 2px; font-size: 13px; font-weight: 600; color: var(--text); }
+.prov-section-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-top: 6px; }
+.prov-section-head .prov-section-title { margin-top: 0; }
+.prov-section-head .setting-hint { margin: 2px 0 0 2px; }
+.prov-select { position: relative; display: flex; align-items: center; }
+.prov-select > svg { position: absolute; left: 10px; color: var(--text-dim); pointer-events: none; }
+.prov-select .select { padding-left: 30px; min-width: 150px; }
+.prov-kind { width: 100%; text-align: left; background: transparent; color: inherit; font: inherit; cursor: pointer; transition: background-color .12s ease; }
+.prov-kind:hover { background: var(--bg-hover); }
+.prov-kind .set-text { display: flex; flex-direction: column; }
+.prov-kind-name { font-size: 14px; color: var(--text); }
+.prov-kind-icon { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border-radius: 10px; color: var(--text);
+  background: var(--s-sunken); box-shadow: inset 0 1px 2px rgba(0,0,0,.25); }
+.prov-chev { flex: none; color: var(--text-faint); }
+
+/* detail */
+.prov-detail-head { display: flex; align-items: center; gap: 10px; }
+.prov-detail-head .btn { margin-right: 4px; }
+.prov-detail-name { font-size: 16px; font-weight: 600; }
+.prov-wrap { white-space: normal; }
+
 .prov-row { gap: 14px; padding-top: 14px; padding-bottom: 14px; }
 .prov-row.off .usage-rings { opacity: .6; }
+.prov-row.menu-open { position: relative; z-index: 5; }
 .prov-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
 .prov-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.prov-name { min-width: 0; max-width: 220px; padding: 2px 6px; margin-left: -6px; border: 0; border-radius: 6px; background: transparent;
-  color: var(--text); font: inherit; font-size: 14px; font-weight: 600; outline: none; text-overflow: ellipsis; }
-.prov-name:hover, .prov-name:focus { background: var(--s-sunken); }
+.prov-name-text { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.prov-name { min-width: 0; max-width: 220px; padding: 2px 6px; margin-left: -6px; border: 0; border-radius: 6px;
+  color: var(--text); font: inherit; font-size: 14px; font-weight: 600; outline: none; background: var(--s-sunken); box-shadow: inset 0 1px 2px rgba(0,0,0,.2); }
 .prov-plan { flex: none; padding: 1px 8px; border-radius: 99px; font-size: 10.5px; font-weight: 600; letter-spacing: .02em;
   color: var(--text-soft); background: var(--s-sunken); }
+.prov-busy { flex: none; padding: 1px 8px; border-radius: 99px; font-size: 10.5px; font-weight: 600;
+  color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
 .prov-meta { font-size: 12px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .prov-meters { display: grid; gap: 6px; width: 210px; flex: none; }
@@ -35,20 +59,23 @@
 .pm-val { text-align: right; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
 .prov-reset { font-size: 11px; color: var(--text-faint); white-space: nowrap; }
 .prov-meters .prov-reset { padding-left: 52px; }
-.prov-del { flex: none; opacity: .6; }
-.prov-row:hover .prov-del, .prov-del.danger, .prov-del:focus-visible { opacity: 1; }
-.prov-head { white-space: normal; }
 
-/* sidebar */
-.side-accounts li { height: auto; min-height: 40px; padding-top: 6px; padding-bottom: 6px; gap: 10px; }
-.side-accounts .ur-mark { display: none; }
-.side-accounts .usage-rings { box-shadow: none; background: transparent; }
-.side-accounts .ur-track, .side-accounts .ur-fill { stroke-width: 4.2; }
-.side-accounts li.off .usage-rings { opacity: .5; }
-.sa-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.sa-name { font-size: 13px; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.side-accounts li.off .sa-name { color: var(--text-dim); }
-.sa-usage { font-size: 11px; color: var(--text-soft); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sa-usage i { font-style: normal; color: var(--text-faint); }
-.sa-usage .sa-sep { margin-left: 8px; }
-.side-accounts li.off .sa-usage { color: var(--text-faint); }
+.prov-menu-wrap { position: relative; flex: none; }
+.prov-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; min-width: 200px; padding: 5px; border-radius: 10px;
+  background: var(--bg-popup); box-shadow: 0 10px 30px rgba(0,0,0,.32), 0 0 0 1px color-mix(in srgb, var(--text) 8%, transparent);
+  display: flex; flex-direction: column; }
+.prov-menu button { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 7px; font-size: 13px; text-align: left; color: var(--text); background: transparent; }
+.prov-menu button:hover:not(:disabled) { background: var(--bg-hover); }
+.prov-menu button:disabled { opacity: .45; cursor: not-allowed; }
+.prov-menu button.danger { color: var(--red); }
+
+/* sidebar: one ring per account */
+.side-rings { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 6px; }
+.side-ring { position: relative; padding: 3px; border-radius: 50%; background: transparent; cursor: pointer; transition: background-color .12s ease, transform .15s ease; }
+.side-ring:hover { background: var(--bg-hover); }
+.side-ring:active { transform: scale(.94); }
+.side-ring .usage-rings { background: transparent; box-shadow: none; }
+.side-ring .ur-track, .side-ring .ur-fill { stroke-width: 4; }
+.side-ring.off .usage-rings { opacity: .45; }
+.side-ring.busy::after { content: ""; position: absolute; right: 2px; bottom: 2px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--green); box-shadow: 0 0 0 2px var(--bg); }

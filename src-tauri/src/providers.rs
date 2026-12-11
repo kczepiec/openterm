@@ -1,10 +1,11 @@
-//! AI providers: each one is a separate Claude Code CLI account.
+//! AI providers: subscription accounts run through their vendor's own CLI.
 //!
-//! A provider owns its own `CLAUDE_CONFIG_DIR`, so every account signs in on its own.
-//! The user signs in through `claude auth login` in a terminal tab; OpenTerm never sees
-//! or stores the credentials, it only runs the installed CLI with that directory.
-//! Agents run `claude -p --output-format stream-json`; the stream's `rate_limit_event`
-//! gives the 5-hour and 7-day usage shown per provider.
+//! Two kinds: Claude (Claude Code CLI) and ChatGPT (Codex CLI). Every account owns its own
+//! config folder (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`), so each one signs in on its own.
+//! The user signs in through the CLI's login command in a terminal tab; OpenTerm never sees
+//! or stores the credentials, it only runs the installed CLI with that folder.
+//! Agents run the CLI non-interactively and stream JSON; Claude's stream carries the
+//! 5-hour and 7-day usage, which also drives the account pool.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,6 +16,32 @@ use std::sync::{Mutex, OnceLock};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Hash, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Claude,
+    Codex,
+}
+
+impl Kind {
+    fn bin(self) -> &'static str {
+        match self { Kind::Claude => "claude", Kind::Codex => "codex" }
+    }
+    fn env(self) -> &'static str {
+        match self { Kind::Claude => "CLAUDE_CONFIG_DIR", Kind::Codex => "CODEX_HOME" }
+    }
+    fn login_args(self) -> &'static [&'static str] {
+        match self { Kind::Claude => &["auth", "login"], Kind::Codex => &["login"] }
+    }
+    fn logout_args(self) -> &'static [&'static str] {
+        match self { Kind::Claude => &["auth", "logout"], Kind::Codex => &["logout"] }
+    }
+    fn label(self) -> &'static str {
+        match self { Kind::Claude => "Claude", Kind::Codex => "ChatGPT" }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
 pub struct Window {
@@ -30,12 +57,39 @@ pub struct Usage {
     pub updated: i64,
 }
 
+impl Usage {
+    /// Share of the tighter window still left, 0..1. Unknown usage counts as fully free.
+    fn headroom(u: Option<&Usage>) -> f64 {
+        let used = |w: &Option<Window>| w.as_ref().map(|w| w.utilization).unwrap_or(0.0);
+        u.map(|u| 1.0 - used(&u.five_hour).max(used(&u.seven_day))).unwrap_or(1.0).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
     id: String,
     name: String,
     #[serde(default)]
+    kind: Kind,
+    #[serde(default)]
     usage: Option<Usage>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Settings {
+    #[serde(default)]
+    default_kind: Kind,
+    /// Kinds whose accounts form a pool: agents take the account with the most headroom.
+    #[serde(default)]
+    pooled: Vec<Kind>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Store {
+    #[serde(default)]
+    settings: Settings,
+    #[serde(default)]
+    accounts: Vec<Entry>,
 }
 
 #[derive(Serialize, Default)]
@@ -51,8 +105,18 @@ pub struct AuthStatus {
 pub struct ProviderView {
     id: String,
     name: String,
+    kind: Kind,
     usage: Option<Usage>,
     auth: AuthStatus,
+    /// Agent runs on this account right now.
+    running: u32,
+}
+
+#[derive(Serialize)]
+pub struct Runtime {
+    kind: Kind,
+    path: Option<String>,
+    version: Option<String>,
 }
 
 fn lock() -> &'static Mutex<()> {
@@ -75,47 +139,56 @@ fn config_dir(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
     Ok(base_dir(app)?.join("providers").join(id))
 }
 
-fn load(app: &AppHandle) -> Vec<Entry> {
-    store_path(app)
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// Reads the store; the first version saved a bare list of Claude accounts.
+fn parse_store(s: &str) -> Store {
+    if s.trim_start().starts_with('[') {
+        let accounts = serde_json::from_str::<Vec<Entry>>(s).unwrap_or_default();
+        return Store { accounts, ..Default::default() };
+    }
+    serde_json::from_str::<Store>(s).unwrap_or_default()
 }
 
-fn save(app: &AppHandle, list: &[Entry]) -> Result<(), String> {
+fn load(app: &AppHandle) -> Store {
+    store_path(app).ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| parse_store(&s)).unwrap_or_default()
+}
+
+fn save(app: &AppHandle, st: &Store) -> Result<(), String> {
     let p = store_path(app)?;
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let s = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    let s = serde_json::to_string_pretty(st).map_err(|e| e.to_string())?;
     std::fs::write(p, s).map_err(|e| e.to_string())
 }
 
 /// GUI apps get a minimal PATH, so look in the usual install places too.
-fn claude_path() -> Option<PathBuf> {
+fn find_bin(kind: Kind) -> Option<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let mut dirs: Vec<PathBuf> =
+        std::env::var("PATH").unwrap_or_default().split(':').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
     dirs.extend([
         home.join(".local/bin"),
         home.join(".claude/local"),
+        home.join(".npm-global/bin"),
+        home.join(".bun/bin"),
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
     ]);
-    dirs.into_iter().map(|d| d.join("claude")).find(|p| p.is_file())
+    dirs.into_iter().map(|d| d.join(kind.bin())).find(|p| p.is_file())
 }
 
-fn cli() -> Result<PathBuf, String> {
-    claude_path().ok_or_else(|| "Claude Code CLI not found. Install it from claude.com/claude-code.".into())
+fn cli(kind: Kind) -> Result<PathBuf, String> {
+    find_bin(kind).ok_or_else(|| format!("{} CLI not found", kind.label()))
 }
 
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn command(kind: Kind, dir: &Path) -> Result<tokio::process::Command, String> {
+    let mut c = tokio::process::Command::new(cli(kind)?);
+    c.env(kind.env(), dir).stdin(Stdio::null());
+    Ok(c)
 }
 
 fn parse_auth(v: &Value) -> AuthStatus {
@@ -129,88 +202,144 @@ fn parse_auth(v: &Value) -> AuthStatus {
     }
 }
 
-async fn auth_status(dir: &Path) -> AuthStatus {
-    let Ok(bin) = cli() else { return AuthStatus::default() };
-    let out = tokio::process::Command::new(bin)
-        .args(["auth", "status", "--json"])
-        .env("CLAUDE_CONFIG_DIR", dir)
-        .stdin(Stdio::null())
-        .output()
-        .await;
-    match out {
-        Ok(o) => serde_json::from_slice::<Value>(&o.stdout).map(|v| parse_auth(&v)).unwrap_or_default(),
-        Err(_) => AuthStatus::default(),
+/// `codex login status` prints one line and exits 0 only when signed in.
+fn parse_codex_status(ok: bool, text: &str) -> AuthStatus {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let logged_in = ok && !line.to_ascii_lowercase().starts_with("not logged in");
+    let lower = line.to_ascii_lowercase();
+    let method = if lower.contains("chatgpt") { Some("chatgpt".into()) } else if lower.contains("api key") { Some("api_key".into()) } else { None };
+    AuthStatus { logged_in, method, ..Default::default() }
+}
+
+async fn auth_status(kind: Kind, dir: &Path) -> AuthStatus {
+    let Ok(mut c) = command(kind, dir) else { return AuthStatus::default() };
+    match kind {
+        Kind::Claude => match c.args(["auth", "status", "--json"]).output().await {
+            Ok(o) => serde_json::from_slice::<Value>(&o.stdout).map(|v| parse_auth(&v)).unwrap_or_default(),
+            Err(_) => AuthStatus::default(),
+        },
+        Kind::Codex => match c.args(["login", "status"]).output().await {
+            Ok(o) => {
+                let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                parse_codex_status(o.status.success(), &text)
+            }
+            Err(_) => AuthStatus::default(),
+        },
     }
 }
 
+fn running() -> &'static Mutex<HashMap<String, u32>> {
+    static R: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn running_on(id: &str) -> u32 {
+    running().lock().ok().and_then(|r| r.get(id).copied()).unwrap_or(0)
+}
+
 #[tauri::command]
-pub fn claude_cli_path() -> Option<String> {
-    claude_path().map(|p| p.to_string_lossy().into_owned())
+pub async fn provider_runtimes() -> Vec<Runtime> {
+    let mut out = vec![];
+    for kind in [Kind::Claude, Kind::Codex] {
+        let path = find_bin(kind);
+        let version = match &path {
+            Some(p) => tokio::process::Command::new(p)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|v| !v.is_empty()),
+            None => None,
+        };
+        out.push(Runtime { kind, path: path.map(|p| p.to_string_lossy().into_owned()), version });
+    }
+    out
 }
 
 #[tauri::command]
 pub async fn providers_list(app: AppHandle) -> Result<Vec<ProviderView>, String> {
-    let list = load(&app);
-    let mut out = Vec::with_capacity(list.len());
-    for e in list {
+    let st = load(&app);
+    let mut out = Vec::with_capacity(st.accounts.len());
+    for e in st.accounts {
         let dir = config_dir(&app, &e.id)?;
-        let auth = auth_status(&dir).await;
-        out.push(ProviderView { id: e.id, name: e.name, usage: e.usage, auth });
+        let auth = auth_status(e.kind, &dir).await;
+        let running = running_on(&e.id);
+        out.push(ProviderView { id: e.id, name: e.name, kind: e.kind, usage: e.usage, auth, running });
     }
     Ok(out)
 }
 
 #[tauri::command]
-pub fn provider_add(app: AppHandle, name: String) -> Result<String, String> {
+pub fn providers_settings(app: AppHandle) -> Settings {
+    load(&app).settings
+}
+
+#[tauri::command]
+pub fn providers_set_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     let _g = lock().lock().map_err(|e| e.to_string())?;
-    let mut list = load(&app);
+    let mut st = load(&app);
+    st.settings = settings;
+    save(&app, &st)
+}
+
+#[tauri::command]
+pub fn provider_add(app: AppHandle, kind: Option<Kind>, name: String) -> Result<String, String> {
+    let kind = kind.unwrap_or_default();
+    let _g = lock().lock().map_err(|e| e.to_string())?;
+    let mut st = load(&app);
     let id = uuid::Uuid::new_v4().to_string();
     std::fs::create_dir_all(config_dir(&app, &id)?).map_err(|e| e.to_string())?;
-    let name = if name.trim().is_empty() { format!("Claude {}", list.len() + 1) } else { name.trim().to_string() };
-    list.push(Entry { id: id.clone(), name, usage: None });
-    save(&app, &list)?;
+    let n = st.accounts.iter().filter(|e| e.kind == kind).count() + 1;
+    let name = if name.trim().is_empty() { format!("{} {n}", kind.label()) } else { name.trim().to_string() };
+    st.accounts.push(Entry { id: id.clone(), name, kind, usage: None });
+    save(&app, &st)?;
     Ok(id)
 }
 
 #[tauri::command]
 pub fn provider_rename(app: AppHandle, id: String, name: String) -> Result<(), String> {
     let _g = lock().lock().map_err(|e| e.to_string())?;
-    let mut list = load(&app);
-    let e = list.iter_mut().find(|e| e.id == id).ok_or("unknown provider")?;
+    let mut st = load(&app);
+    let e = st.accounts.iter_mut().find(|e| e.id == id).ok_or("unknown provider")?;
     e.name = name.trim().to_string();
-    save(&app, &list)
+    save(&app, &st)
 }
 
-/// Signs the account out (the CLI keeps its login outside the folder too), then forgets it.
+fn kind_of(app: &AppHandle, id: &str) -> Result<Kind, String> {
+    load(app).accounts.iter().find(|e| e.id == id).map(|e| e.kind).ok_or_else(|| "unknown provider".into())
+}
+
+/// Signs the account out (the CLI may keep its login outside the folder too), then forgets it.
 #[tauri::command]
 pub async fn provider_remove(app: AppHandle, id: String) -> Result<(), String> {
     let dir = config_dir(&app, &id)?;
-    if let Ok(bin) = cli() {
-        let _ = tokio::process::Command::new(bin)
-            .args(["auth", "logout"])
-            .env("CLAUDE_CONFIG_DIR", &dir)
-            .stdin(Stdio::null())
-            .output()
-            .await;
+    let kind = kind_of(&app, &id)?;
+    if let Ok(mut c) = command(kind, &dir) {
+        let _ = c.args(kind.logout_args()).output().await;
     }
     let _g = lock().lock().map_err(|e| e.to_string())?;
-    let mut list = load(&app);
-    list.retain(|e| e.id != id);
-    save(&app, &list)?;
+    let mut st = load(&app);
+    st.accounts.retain(|e| e.id != id);
+    save(&app, &st)?;
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
 
-/// Shell command that signs this provider in; the UI runs it in a terminal tab.
+/// Shell command that signs this account in; the UI runs it in a terminal tab.
 #[tauri::command]
 pub fn provider_login_command(app: AppHandle, id: String) -> Result<String, String> {
     let dir = config_dir(&app, &id)?;
+    let kind = kind_of(&app, &id)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let bin = cli()?;
+    let bin = cli(kind)?;
     Ok(format!(
-        "CLAUDE_CONFIG_DIR={} {} auth login",
+        "{}={} {} {}",
+        kind.env(),
         sh_quote(&dir.to_string_lossy()),
-        sh_quote(&bin.to_string_lossy())
+        sh_quote(&bin.to_string_lossy()),
+        kind.login_args().join(" ")
     ))
 }
 
@@ -219,6 +348,8 @@ pub fn provider_login_command(app: AppHandle, id: String) -> Result<String, Stri
 #[derive(Clone, Serialize, PartialEq, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
+    /// Which account the run uses (sent first; matters when the pool picked it).
+    Account { id: String, name: String },
     Text { text: String },
     Tool { name: String },
     Usage { usage: Usage },
@@ -234,8 +365,12 @@ fn window(v: Option<&Value>) -> Option<Window> {
     })
 }
 
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 /// Maps one line of `claude -p --output-format stream-json` to UI events.
-fn parse_line(line: &str) -> Vec<AgentEvent> {
+fn parse_claude(line: &str) -> Vec<AgentEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
     match v.get("type").and_then(Value::as_str) {
         Some("assistant") => v
@@ -257,7 +392,7 @@ fn parse_line(line: &str) -> Vec<AgentEvent> {
             let usage = Usage {
                 five_hour: window(w.and_then(|w| w.get("five_hour"))),
                 seven_day: window(w.and_then(|w| w.get("seven_day"))),
-                updated: chrono_now(),
+                updated: now(),
             };
             if usage.five_hour.is_none() && usage.seven_day.is_none() {
                 vec![]
@@ -275,16 +410,74 @@ fn parse_line(line: &str) -> Vec<AgentEvent> {
     }
 }
 
-fn chrono_now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+/// Codex rate-limit snapshot (`primary` = 5-hour window, `secondary` = weekly), if a line has one.
+fn codex_usage(v: &Value) -> Option<Usage> {
+    let rl = v.get("rate_limits").or_else(|| v.pointer("/msg/rate_limits"))?;
+    let w = |k: &str| -> Option<Window> {
+        let x = rl.get(k)?;
+        let used = x.get("used_percent")?.as_f64()? / 100.0;
+        let resets_at = x
+            .get("resets_at")
+            .and_then(Value::as_i64)
+            .or_else(|| x.get("resets_in_seconds").and_then(Value::as_i64).map(|s| now() + s))
+            .unwrap_or(0);
+        Some(Window { utilization: used, resets_at })
+    };
+    let u = Usage { five_hour: w("primary"), seven_day: w("secondary"), updated: now() };
+    (u.five_hour.is_some() || u.seven_day.is_some()).then_some(u)
+}
+
+/// Maps one line of `codex exec --json` to UI events. `last` keeps the latest agent message,
+/// which becomes the result when the turn completes.
+fn parse_codex(line: &str, last: &mut String) -> Vec<AgentEvent> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    let mut out = vec![];
+    if let Some(u) = codex_usage(&v) {
+        out.push(AgentEvent::Usage { usage: u });
+    }
+    match v.get("type").and_then(Value::as_str) {
+        Some("item.completed") | Some("item.started") => {
+            let started = v.get("type").and_then(Value::as_str) == Some("item.started");
+            let item = v.get("item");
+            match item.and_then(|i| i.get("type")).and_then(Value::as_str) {
+                Some("agent_message") if !started => {
+                    if let Some(t) = item.and_then(|i| i.get("text")).and_then(Value::as_str) {
+                        *last = t.to_string();
+                        out.push(AgentEvent::Text { text: t.into() });
+                    }
+                }
+                Some("command_execution") if started => out.push(AgentEvent::Tool { name: "shell".into() }),
+                Some("file_change") if started => out.push(AgentEvent::Tool { name: "edit".into() }),
+                Some("mcp_tool_call") if started => {
+                    let n = item.and_then(|i| i.get("tool")).and_then(Value::as_str).unwrap_or("mcp");
+                    out.push(AgentEvent::Tool { name: n.into() });
+                }
+                Some("web_search") if started => out.push(AgentEvent::Tool { name: "web_search".into() }),
+                _ => {}
+            }
+        }
+        Some("turn.completed") => {
+            out.push(AgentEvent::Done { result: last.clone(), is_error: false, cost_usd: 0.0, duration_ms: 0 })
+        }
+        Some("turn.failed") | Some("error") => {
+            let m = v
+                .pointer("/error/message")
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex failed");
+            out.push(AgentEvent::Error { message: m.into() });
+        }
+        _ => {}
+    }
+    out
 }
 
 fn record_usage(app: &AppHandle, id: &str, usage: &Usage) {
     let Ok(_g) = lock().lock() else { return };
-    let mut list = load(app);
-    if let Some(e) = list.iter_mut().find(|e| e.id == id) {
+    let mut st = load(app);
+    if let Some(e) = st.accounts.iter_mut().find(|e| e.id == id) {
         e.usage = Some(usage.clone());
-        let _ = save(app, &list);
+        let _ = save(app, &st);
     }
 }
 
@@ -293,38 +486,103 @@ fn runs() -> &'static Mutex<HashMap<String, watch::Sender<bool>>> {
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Picks the account for a run: the most headroom when the kind is pooled (fewer running
+/// agents breaks ties), otherwise the first signed-in one.
+fn pick<'a>(candidates: &'a [(Entry, u32)], pooled: bool) -> Option<&'a Entry> {
+    if !pooled {
+        return candidates.first().map(|(e, _)| e);
+    }
+    candidates
+        .iter()
+        .max_by(|(a, ra), (b, rb)| {
+            Usage::headroom(a.usage.as_ref())
+                .partial_cmp(&Usage::headroom(b.usage.as_ref()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(rb.cmp(ra))
+        })
+        .map(|(e, _)| e)
+}
+
+async fn choose(app: &AppHandle, provider_id: Option<String>, kind: Option<Kind>) -> Result<Entry, String> {
+    let st = load(app);
+    if let Some(id) = provider_id.filter(|s| !s.is_empty()) {
+        return st.accounts.into_iter().find(|e| e.id == id).ok_or_else(|| "unknown provider".into());
+    }
+    let kind = kind.unwrap_or(st.settings.default_kind);
+    let mut candidates = vec![];
+    for e in st.accounts.into_iter().filter(|e| e.kind == kind) {
+        if auth_status(kind, &config_dir(app, &e.id)?).await.logged_in {
+            let r = running_on(&e.id);
+            candidates.push((e, r));
+        }
+    }
+    pick(&candidates, st.settings.pooled.contains(&kind))
+        .cloned()
+        .ok_or_else(|| format!("No signed-in {} account", kind.label()))
+}
+
 const PERMISSION_MODES: [&str; 4] = ["default", "acceptEdits", "plan", "bypassPermissions"];
 
-/// Runs one agent turn on a provider's account and streams its events.
+fn codex_sandbox(mode: &str) -> &'static str {
+    match mode {
+        "plan" => "read-only",
+        "bypassPermissions" => "danger-full-access",
+        _ => "workspace-write",
+    }
+}
+
+struct Running(String);
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(mut r) = running().lock() {
+            if let Some(n) = r.get_mut(&self.0) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    r.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
+/// Runs one agent turn and streams its events. Give `provider_id` for a fixed account, or
+/// leave it out to use `kind` (or the default kind), pooled if that kind is pooled.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn agent_run(
     app: AppHandle,
     run_id: String,
-    provider_id: String,
+    provider_id: Option<String>,
+    kind: Option<Kind>,
     prompt: String,
     model: Option<String>,
     cwd: Option<String>,
     permission_mode: Option<String>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
-    let dir = config_dir(&app, &provider_id)?;
-    if !load(&app).iter().any(|e| e.id == provider_id) {
-        return Err("unknown provider".into());
-    }
     let mode = permission_mode.unwrap_or_else(|| "default".into());
     if !PERMISSION_MODES.contains(&mode.as_str()) {
         return Err(format!("unknown permission mode: {mode}"));
     }
-    let mut cmd = tokio::process::Command::new(cli()?);
-    cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", &mode])
-        .env("CLAUDE_CONFIG_DIR", &dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
-        cmd.args(["--model", m.trim()]);
+    let acc = choose(&app, provider_id, kind).await?;
+    let dir = config_dir(&app, &acc.id)?;
+    let mut cmd = tokio::process::Command::new(cli(acc.kind)?);
+    cmd.env(acc.kind.env(), &dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let model = model.filter(|m| !m.trim().is_empty());
+    match acc.kind {
+        Kind::Claude => {
+            cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", &mode]);
+            if let Some(m) = &model {
+                cmd.args(["--model", m.trim()]);
+            }
+        }
+        Kind::Codex => {
+            cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", codex_sandbox(&mode)]);
+            if let Some(m) = &model {
+                cmd.args(["--model", m.trim()]);
+            }
+            cmd.arg("-");
+        }
     }
     match cwd.filter(|c| !c.trim().is_empty()) {
         Some(c) => cmd.current_dir(c),
@@ -335,6 +593,10 @@ pub async fn agent_run(
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(prompt.as_bytes()).await.map_err(|e| e.to_string())?;
     }
+    *running().lock().map_err(|e| e.to_string())?.entry(acc.id.clone()).or_insert(0) += 1;
+    let _running = Running(acc.id.clone());
+    let _ = on_event.send(AgentEvent::Account { id: acc.id.clone(), name: acc.name.clone() });
+
     let (tx, mut rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
 
@@ -342,14 +604,18 @@ pub async fn agent_run(
     let mut stderr = child.stderr.take().ok_or("no stderr")?;
     let mut lines = BufReader::new(stdout).lines();
     let mut finished = false;
+    let mut last = String::new();
     loop {
         tokio::select! {
             line = lines.next_line() => match line {
-                Ok(Some(l)) => for ev in parse_line(&l) {
-                    if let AgentEvent::Usage { usage } = &ev { record_usage(&app, &provider_id, usage); }
-                    if matches!(ev, AgentEvent::Done { .. }) { finished = true; }
-                    let _ = on_event.send(ev);
-                },
+                Ok(Some(l)) => {
+                    let events = match acc.kind { Kind::Claude => parse_claude(&l), Kind::Codex => parse_codex(&l, &mut last) };
+                    for ev in events {
+                        if let AgentEvent::Usage { usage } = &ev { record_usage(&app, &acc.id, usage); }
+                        if matches!(ev, AgentEvent::Done { .. } | AgentEvent::Error { .. }) { finished = true; }
+                        let _ = on_event.send(ev);
+                    }
+                }
                 _ => break,
             },
             _ = rx.changed() => {
@@ -365,7 +631,7 @@ pub async fn agent_run(
         let mut err = String::new();
         let _ = tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut err).await;
         let message = match err.trim() {
-            "" => format!("claude exited with {}", status.map(|s| s.to_string()).unwrap_or_default()),
+            "" => format!("{} exited with {}", acc.kind.bin(), status.map(|s| s.to_string()).unwrap_or_default()),
             e => e.chars().take(2000).collect(),
         };
         let _ = on_event.send(AgentEvent::Error { message });
@@ -388,16 +654,22 @@ pub fn agent_cancel(run_id: String) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn entry(id: &str, five: Option<f64>, seven: Option<f64>) -> Entry {
+        let w = |u: Option<f64>| u.map(|utilization| Window { utilization, resets_at: 0 });
+        let usage = (five.is_some() || seven.is_some()).then(|| Usage { five_hour: w(five), seven_day: w(seven), updated: 0 });
+        Entry { id: id.into(), name: id.into(), kind: Kind::Claude, usage }
+    }
+
     #[test]
     fn parses_text_and_tools() {
         let l = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use","name":"Bash","input":{}}]}}"#;
-        assert_eq!(parse_line(l), vec![AgentEvent::Text { text: "hi".into() }, AgentEvent::Tool { name: "Bash".into() }]);
+        assert_eq!(parse_claude(l), vec![AgentEvent::Text { text: "hi".into() }, AgentEvent::Tool { name: "Bash".into() }]);
     }
 
     #[test]
     fn parses_usage_windows() {
         let l = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0,"resetsAt":10},"seven_day":{"utilization":0.15,"resetsAt":20}}}}"#;
-        match &parse_line(l)[..] {
+        match &parse_claude(l)[..] {
             [AgentEvent::Usage { usage }] => {
                 assert_eq!(usage.five_hour, Some(Window { utilization: 0.0, resets_at: 10 }));
                 assert_eq!(usage.seven_day, Some(Window { utilization: 0.15, resets_at: 20 }));
@@ -409,9 +681,46 @@ mod tests {
     #[test]
     fn parses_result_and_ignores_noise() {
         let l = r#"{"type":"result","subtype":"success","result":"ok","is_error":false,"total_cost_usd":0.01,"duration_ms":5}"#;
-        assert_eq!(parse_line(l), vec![AgentEvent::Done { result: "ok".into(), is_error: false, cost_usd: 0.01, duration_ms: 5 }]);
-        assert!(parse_line(r#"{"type":"system","subtype":"init"}"#).is_empty());
-        assert!(parse_line("not json").is_empty());
+        assert_eq!(parse_claude(l), vec![AgentEvent::Done { result: "ok".into(), is_error: false, cost_usd: 0.01, duration_ms: 5 }]);
+        assert!(parse_claude(r#"{"type":"system","subtype":"init"}"#).is_empty());
+        assert!(parse_claude("not json").is_empty());
+    }
+
+    #[test]
+    fn parses_codex_turn() {
+        let mut last = String::new();
+        assert_eq!(
+            parse_codex(r#"{"type":"item.started","item":{"id":"1","type":"command_execution","command":"ls"}}"#, &mut last),
+            vec![AgentEvent::Tool { name: "shell".into() }]
+        );
+        assert_eq!(
+            parse_codex(r#"{"type":"item.completed","item":{"id":"2","type":"agent_message","text":"done"}}"#, &mut last),
+            vec![AgentEvent::Text { text: "done".into() }]
+        );
+        assert_eq!(
+            parse_codex(r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#, &mut last),
+            vec![AgentEvent::Done { result: "done".into(), is_error: false, cost_usd: 0.0, duration_ms: 0 }]
+        );
+        assert_eq!(
+            parse_codex(r#"{"type":"turn.failed","error":{"message":"boom"}}"#, &mut last),
+            vec![AgentEvent::Error { message: "boom".into() }]
+        );
+    }
+
+    #[test]
+    fn parses_codex_rate_limits() {
+        let v: Value = serde_json::from_str(r#"{"rate_limits":{"primary":{"used_percent":40.0,"resets_at":100},"secondary":{"used_percent":10.0,"resets_in_seconds":5}}}"#).unwrap();
+        let u = codex_usage(&v).unwrap();
+        assert_eq!(u.five_hour, Some(Window { utilization: 0.4, resets_at: 100 }));
+        assert_eq!(u.seven_day.unwrap().utilization, 0.1);
+    }
+
+    #[test]
+    fn codex_status_lines() {
+        assert!(!parse_codex_status(false, "Not logged in\n").logged_in);
+        let s = parse_codex_status(true, "Logged in using ChatGPT\n");
+        assert!(s.logged_in);
+        assert_eq!(s.method.as_deref(), Some("chatgpt"));
     }
 
     #[test]
@@ -421,6 +730,23 @@ mod tests {
         assert!(a.logged_in);
         assert_eq!(a.subscription.as_deref(), Some("max"));
         assert_eq!(a.org, None);
+    }
+
+    #[test]
+    fn pool_prefers_headroom_then_fewer_runs() {
+        let c = vec![(entry("a", Some(0.9), Some(0.2)), 0), (entry("b", Some(0.3), Some(0.5)), 0), (entry("c", Some(0.1), Some(0.5)), 2)];
+        assert_eq!(pick(&c, true).unwrap().id, "b");
+        assert_eq!(pick(&c, false).unwrap().id, "a");
+        let tie = vec![(entry("x", None, None), 3), (entry("y", None, None), 1)];
+        assert_eq!(pick(&tie, true).unwrap().id, "y");
+    }
+
+    #[test]
+    fn reads_old_store_format() {
+        let st = parse_store(r#"[{"id":"a","name":"Claude 1"}]"#);
+        assert_eq!(st.accounts.len(), 1);
+        assert_eq!(st.accounts[0].kind, Kind::Claude);
+        assert_eq!(st.settings.default_kind, Kind::Claude);
     }
 
     #[test]

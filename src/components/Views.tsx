@@ -279,6 +279,7 @@ const SETTINGS_TABS = [
   { id: "look", label: "settings.tabLook", icon: Palette },
   { id: "term", label: "settings.tabTerm", icon: SquareTerminal },
   { id: "ai", label: "settings.tabAi", icon: Sparkles },
+  { id: "providers", label: "providers.tab", icon: Boxes },
   { id: "mcp", label: "settings.tabMcp", icon: Plug },
   { id: "about", label: "settings.tabAbout", icon: Info },
 ] as const;
@@ -432,7 +433,8 @@ export function SettingsView({ settings, setSettings, shell, onClose, initialTab
             </SettingRow>
           </div>
             )}
-            {tab === "ai" && <><AiSettings />{onCommand && <ProvidersSettings onCommand={(c, title) => { onClose(); onCommand(c, title); }} />}</>}
+            {tab === "ai" && <AiSettings />}
+            {tab === "providers" && <ProvidersSettings onCommand={(c, title) => { onClose(); onCommand?.(c, title); }} />}
             {tab === "mcp" && <McpSettings />}
             {tab === "about" && <AboutSettings shell={shell} onGuide={onGuide} />}
           </div>

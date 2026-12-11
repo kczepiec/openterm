@@ -2,6 +2,7 @@
   {
     "version": "0.2.17",
     "changes": [
+      { "type": "added", "en": "Agents ask before risky commands. Read-only commands run on their own; anything else waits for your OK in the thread, with a risk label, and you can allow it once, always, or deny it with a reason. Every decision is logged in the agent's Permissions tab. Claude agents only; Codex keeps its sandbox.", "pl": "Agenci pytają przed ryzykownymi poleceniami. Polecenia tylko do odczytu działają same, a reszta czeka w wątku na Twoją zgodę, z oceną ryzyka. Możesz zezwolić raz, zawsze albo odmówić z podaniem powodu. Każda decyzja trafia do zakładki Uprawnienia agenta. Tylko agenci Claude; Codex zostaje przy swoim sandboksie." },
       { "type": "fixed", "en": "Collapsed sidebar: icons, highlights and the workspace button sit on the centre of the rail, and a scrollbar no longer cuts the highlights off.", "pl": "Zwinięty pasek boczny: ikony, podświetlenia i przycisk workspace'u stoją na środku paska, a pasek przewijania nie ucina już podświetleń." },
       { "type": "fixed", "en": "Board: in a card's task, messages no longer run into the header as you scroll.", "pl": "Tablica: w zadaniu karty wiadomości nie wjeżdżają już pod nagłówek przy przewijaniu." }
     ]

@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.2.7",
+    "changes": [
+      { "type": "added", "en": "Agents replace chats: each agent has a mascot, its own instructions, project, account and model, a main conversation and background task threads.", "pl": "Agenci zamiast czatów: każdy ma maskotkę, własne instrukcje, projekt, konto i model, główną rozmowę oraz wątki zadań w tle." },
+      { "type": "added", "en": "Agents: memory the agent keeps itself, routines on a schedule, skills (SKILL.md) and MCP connectors with secrets in the keychain.", "pl": "Agenci: pamięć, którą agent prowadzi sam, rutyny według harmonogramu, umiejętności (SKILL.md) i connectory MCP z sekretami w pęku kluczy." },
+      { "type": "added", "en": "Agents: up to 4 tasks per agent at once with a queue and an archive; tools open in a panel from the right.", "pl": "Agenci: do 4 zadań naraz na agenta, z kolejką i archiwum; narzędzia otwierają się w panelu z prawej." },
+      { "type": "added", "en": "Settings: choose the agents folder (default ~/OpenTerm).", "pl": "Ustawienia: wybór folderu agentów (domyślnie ~/OpenTerm)." },
+      { "type": "added", "en": "Sidebar: collapse it to an icon rail, and pin your favourite views to the top.", "pl": "Pasek boczny: zwijanie do paska ikon i przypinanie ulubionych widoków na górze." },
+      { "type": "improved", "en": "Agent replies show headings and tables; repeated tool calls are counted.", "pl": "Odpowiedzi agenta pokazują nagłówki i tabele; powtarzane wywołania narzędzi są zliczane." },
+      { "type": "improved", "en": "Smoother sidebar and right panel animations.", "pl": "Płynniejsze animacje paska bocznego i prawego panelu." },
+      { "type": "fixed", "en": "Tooltips no longer get cut off at the window edge.", "pl": "Podpowiedzi nie są już ucinane przy krawędzi okna." }
+    ]
+  },
+  {
     "version": "0.2.6",
     "changes": [
       { "type": "added", "en": "Agents: chat with a Claude Code or ChatGPT agent in one of your projects. Each chat remembers the conversation.", "pl": "Agenci: czat z agentem Claude Code lub ChatGPT w jednym z projektów. Każda rozmowa jest zapamiętywana." },

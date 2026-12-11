@@ -167,7 +167,8 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
           </div>
         </div>
       </div>
-      <div className="prov-section-title">{t("providers.connected")}</div>
+      <section className="prov-block">
+      <header className="prov-block-head"><h3>{t("providers.connected")}</h3></header>
       <div className="set-card">
         {KINDS.map((k) => {
           const accounts = (list ?? []).filter((p) => p.kind === k.id);
@@ -185,6 +186,7 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
           );
         })}
       </div>
+      </section>
       {error && <div className="mcp-error">{error}</div>}
     </>
   );
@@ -233,23 +235,30 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
   return (
     <>
       <div className="prov-detail-head">
-        <button className="btn sm ghost" onClick={onBack}><ChevronLeft size={14} /> {t("providers.back")}</button>
-        <span className="prov-kind-icon"><info.icon size={18} /></span>
-        <span className="prov-detail-name">{info.label}</span>
+        <button className="icon-btn prov-back" title={t("providers.back")} onClick={onBack}><ChevronLeft size={16} /></button>
+        <span className="prov-kind-icon lg"><info.icon size={20} /></span>
+        <div className="prov-detail-text">
+          <span className="prov-detail-name">{info.label}</span>
+          <span className="setting-hint">{cli ? t("providers.accounts", { count: list.length }) : t("providers.notInstalled")}</span>
+        </div>
       </div>
 
-      <div className="prov-section-head">
-        <div>
-          <div className="prov-section-title">{t("providers.accountsTitle")}</div>
-          <div className="setting-hint">{t("providers.accountsHint", { count: list.length })}</div>
-        </div>
-        <button className="btn sm" disabled={!cli} onClick={add}><UserPlus size={14} /> {t("providers.add")}</button>
-      </div>
       <div className="set-card">
         <div className="set-row">
           <div className="set-text prov-wrap"><div>{t("providers.pool")}</div><div className="setting-hint">{t("providers.poolHint")}</div></div>
           <Switch checked={pooled} onChange={setPooled} label={t("providers.pool")} />
         </div>
+      </div>
+
+      <section className="prov-block">
+      <header className="prov-block-head">
+        <div>
+          <h3>{t("providers.accountsTitle")}</h3>
+          <p>{t("providers.accountsHint", { count: list.length })}</p>
+        </div>
+        <button className="btn sm" disabled={!cli} onClick={add}><UserPlus size={14} /> {t("providers.add")}</button>
+      </header>
+      <div className="set-card prov-accounts">
         {list.map((p) => (
           <div className={`set-row prov-row${p.auth.logged_in ? "" : " off"}${menu === p.id ? " menu-open" : ""}`} key={p.id}>
             <UsageRings usage={p.usage} kind={kind} size={46} />
@@ -292,8 +301,10 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
         {list.length === 0 && <div className="set-row"><div className="setting-hint">{cli ? t("providers.empty") : t("providers.needCli", { name: info.label })}</div></div>}
         {(msg || error) && <div className="set-row"><div className="mcp-error">{msg || error}</div></div>}
       </div>
+      </section>
 
-      <div className="prov-section-title">{t("providers.runtime")}</div>
+      <section className="prov-block">
+      <header className="prov-block-head"><h3>{t("providers.runtime")}</h3></header>
       <div className="set-card">
         <div className="set-row">
           <div className="set-text prov-wrap">
@@ -306,6 +317,7 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
           </div>
         </div>
       </div>
+      </section>
     </>
   );
 }
@@ -328,7 +340,7 @@ export function SidebarAccounts({ onOpen }: { onOpen: () => void }) {
       <div className="side-rings">
         {list.map((p) => (
           <button key={p.id} className={`side-ring${p.auth.logged_in ? "" : " off"}${p.running > 0 ? " busy" : ""}`} title={tip(p)} aria-label={tip(p)} onClick={onOpen}>
-            <UsageRings usage={p.usage} kind={p.kind} size={34} />
+            <UsageRings usage={p.usage} kind={p.kind} size={40} />
           </button>
         ))}
       </div>

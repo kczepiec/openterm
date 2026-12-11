@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Boxes, ChevronDown, ChevronRight, ChevronUp, Cog, Folder, ListTree, Network, Plus, ScrollText,
-  Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot,
+  Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, PanelLeft, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -100,6 +100,7 @@ export default function App() {
   const [tabs, setTabs] = useState<Tab[]>(() => restoreLayout(currentWsId));
   const [activeId, setActiveId] = useState(() => tabs[0].id);
   const [view, setViewRaw] = useState<View>("terminal");
+  const [slim, setSlim] = useState(() => localStorage.getItem("openterm.sidebar.slim") === "1");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"look" | "mcp" | "providers">("look");
   const [onboarding, setOnboarding] = useState(() => !load<boolean>("onboarded", false));
@@ -500,6 +501,8 @@ export default function App() {
   };
 
 
+  const toggleSlim = () => setSlim((s) => { localStorage.setItem("openterm.sidebar.slim", s ? "0" : "1"); return !s; });
+
   const tabTitle = (t: Tab) => t.title ?? (t.cwd ? tildify(t.cwd, home) : "~");
   const closePaneTitle = t("app.closePane");
   const tl = t; // `t` is shadowed by tab variables inside the tabs.map below
@@ -512,6 +515,8 @@ export default function App() {
         <div className="brand" data-tauri-drag-region>
           <OpenTermLogo size={22} />
           <span data-tauri-drag-region>OpenTerm</span>
+          <button className="icon-btn sm ghost side-toggle" title={t(slim ? "app.sidebarExpand" : "app.sidebarCollapse")}
+            aria-label={t(slim ? "app.sidebarExpand" : "app.sidebarCollapse")} aria-pressed={slim} onClick={toggleSlim}><PanelLeft size={15} /></button>
         </div>
         <div className="tabs">
           {wsTabs.map((t) => (
@@ -546,9 +551,9 @@ export default function App() {
 
       <div className="body">
         {/* ---------- sidebar ---------- */}
-        <nav className="sidebar">
+        <nav className={`sidebar${slim ? " slim" : ""}`}>
           <div className="side-label">{t("app.workspace")}</div>
-          <WorkspaceMenu workspaces={workspaces} current={currentWs}
+          <WorkspaceMenu compact={slim} workspaces={workspaces} current={currentWs}
             tabCounts={Object.fromEntries(workspaces.map((w) => [w.id, tabs.filter((t) => t.ws === w.id).length]))}
             onSwitch={switchWorkspace} onCreate={createWorkspace} onDelete={deleteWorkspace}
             onRename={(id, name) => setWorkspaces(workspaces.map((w) => (w.id === id ? { ...w, name } : w)))} />
@@ -556,7 +561,8 @@ export default function App() {
           <ul className="nav" ref={navRef}>
             {navInd && <span className="nav-indicator" style={{ transform: `translateY(${navInd.y}px)`, height: navInd.h }} />}
             {visibleNav.map((n, i) => (
-              <li key={n.id} className={(n.id === "settings" ? settingsOpen : view === n.id) ? "active" : ""} onClick={() => setView(n.id)}>
+              <li key={n.id} className={(n.id === "settings" ? settingsOpen : view === n.id) ? "active" : ""} onClick={() => setView(n.id)}
+                title={slim ? (i < 9 ? `${n.label} (${modKey}${i + 1})` : n.label) : undefined}>
                 <n.icon size={17} />
                 <span>{n.label}</span>
                 {i < 9 && <kbd>{modKey}{i + 1}</kbd>}
@@ -574,7 +580,7 @@ export default function App() {
             )}
             <ul className="side-list">
               {quick.slice(0, 8).map((c) => (
-                <li key={c.id} onClick={() => connectSsh(c)} title={sshCommand(c)}>
+                <li key={c.id} onClick={() => connectSsh(c)} title={slim ? `${c.name}\n${sshCommand(c)}` : sshCommand(c)}>
                   <span className={`dot ${sshStatus[c.id] === undefined ? "neutral" : sshStatus[c.id] ? "on" : "err"}`} />
                   <Server size={15} /><span>{c.name}</span>
                 </li>
@@ -589,7 +595,7 @@ export default function App() {
             </div>
             <ul className="side-list">
               {(projects ?? []).map((p) => (
-                <li key={p} onClick={() => openTab({ cwd: p })} title={p}>
+                <li key={p} onClick={() => openTab({ cwd: p })} title={slim ? `${basename(p)}\n${p}` : p}>
                   <Folder size={15} /><span>{basename(p)}</span>
                   <button className="side-remove" title={t("app.removeFromList")}
                     onClick={(e) => { e.stopPropagation(); setProjects((projects ?? []).filter((x) => x !== p)); }}><X size={12} /></button>

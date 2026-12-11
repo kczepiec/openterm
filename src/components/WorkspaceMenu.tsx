@@ -5,7 +5,8 @@ import { Check, ChevronDown, Layers, Pencil, Plus, Trash2 } from "lucide-react";
 export interface Workspace { id: string; name: string }
 
 /** Sidebar dropdown: switch, create, rename and delete workspaces (groups of tabs with their own saved layout). */
-export default function WorkspaceMenu({ workspaces, current, tabCounts, onSwitch, onCreate, onRename, onDelete }: {
+export default function WorkspaceMenu({ workspaces, current, tabCounts, onSwitch, onCreate, onRename, onDelete, compact }: {
+  compact?: boolean;
   workspaces: Workspace[];
   current: string;
   tabCounts: Record<string, number>;
@@ -41,7 +42,7 @@ export default function WorkspaceMenu({ workspaces, current, tabCounts, onSwitch
 
   return (
     <div className="ws-wrap" ref={ref}>
-      <button className="workspace" onClick={() => setOpen(!open)}>
+      <button className="workspace" onClick={() => setOpen(!open)} title={compact ? cur?.name : undefined}>
         <Layers size={16} />
         <span>{cur?.name ?? "Workspace"}</span>
         <ChevronDown size={14} className="dim" />

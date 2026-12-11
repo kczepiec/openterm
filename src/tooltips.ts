@@ -25,9 +25,12 @@ function show(el: HTMLElement) {
   const r = el.getBoundingClientRect();
   const t = tip.getBoundingClientRect();
   const m = 8;
-  let top = r.bottom + 6;
-  if (top + t.height > window.innerHeight - m) top = r.top - t.height - 6;
-  const left = Math.min(Math.max(m, r.left + r.width / 2 - t.width / 2), window.innerWidth - t.width - m);
+  // items in the collapsed sidebar get their tooltip beside them, so it never covers the next icon
+  const beside = !!el.closest(".sidebar.slim");
+  let top = beside ? r.top + r.height / 2 - t.height / 2 : r.bottom + 6;
+  if (!beside && top + t.height > window.innerHeight - m) top = r.top - t.height - 6;
+  top = Math.min(top, window.innerHeight - t.height - m);
+  const left = beside ? r.right + 10 : Math.min(Math.max(m, r.left + r.width / 2 - t.width / 2), window.innerWidth - t.width - m);
   tip.style.left = `${left}px`;
   tip.style.top = `${Math.max(m, top)}px`;
   tip.classList.add("on");

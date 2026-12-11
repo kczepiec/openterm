@@ -24,6 +24,8 @@ export function validateGroup(g: Group, agents: Agent[], kindOf: (a: Agent) => s
   const lead = byId.get(g.orchestratorId);
   if (!lead || g.members.some((m) => !byId.has(m.agentId))) return "agents.teamMissing";
   if (g.members.some((m) => m.agentId === g.orchestratorId)) return "agents.teamLeadNotMember";
+  const named = [lead, ...g.members.map((m) => byId.get(m.agentId)!)].map((a) => a.name.trim().toLowerCase());
+  if (new Set(named).size < named.length) return "agents.teamDuplicateName";
   if (kindOf(lead) !== "claude") return "agents.teamClaudeLead";
   if (g.members.filter((m) => m.edits).length > 1) return "agents.teamOneEditor";
   if (g.allow.some(isRefused)) return "agents.teamBadAllow";
@@ -69,7 +71,7 @@ export function mayStart(g: Group, agentId: string, running: Set<string>): boole
   const role = teamRole(g, agentId);
   if (!role) return false;
   if (role === "orchestrator") return true;
-  const others = [...running].filter((id) => id !== agentId);
-  if (role === "editor") return !others.some((id) => teamRole(g, id) === "reader");
-  return !others.some((id) => teamRole(g, id) === "editor");
+  if (running.has(agentId)) return false;
+  const other = role === "editor" ? "reader" : "editor";
+  return ![...running].some((id) => teamRole(g, id) === other);
 }

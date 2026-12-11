@@ -27,6 +27,11 @@ describe("validateGroup", () => {
     expect(validateGroup(group({ members: [{ agentId: "gone", role: "", edits: false }] }), agents, kindOf)).toBe("agents.teamMissing");
     expect(validateGroup(group({ orchestratorId: "gone" }), agents, kindOf)).toBe("agents.teamMissing");
   });
+  it("rejects two agents with the same name, ignoring case and spaces", () => {
+    const dup = [...agents, agent("c3", " coder ")];
+    const g = group({ members: [{ agentId: "coder", role: "", edits: true }, { agentId: "c3", role: "", edits: false }] });
+    expect(validateGroup(g, dup, kindOf)).toBe("agents.teamDuplicateName");
+  });
   it("rejects a refused allow pattern", () => expect(validateGroup(group({ allow: ["Bash(rm:*)"] }), agents, kindOf)).toBe("agents.teamBadAllow"));
   it("accepts a safe allow pattern", () => expect(validateGroup(group({ allow: ["Bash(git status:*)"] }), agents, kindOf)).toBeNull());
 });
@@ -68,5 +73,9 @@ describe("mayStart", () => {
   it("blocks the editor while a reader runs", () => expect(mayStart(g, "coder", new Set(["rev"]))).toBe(false));
   it("lets the editor run alone", () => expect(mayStart(g, "coder", new Set())).toBe(true));
   it("lets the orchestrator run beside members", () => expect(mayStart(g, "lead", new Set(["coder"]))).toBe(true));
+  it("refuses a member that already runs", () => {
+    expect(mayStart(g, "coder", new Set(["coder"]))).toBe(false);
+    expect(mayStart(g, "rev", new Set(["rev"]))).toBe(false);
+  });
   it("refuses a non-member", () => expect(mayStart(g, "nobody", new Set())).toBe(false));
 });

@@ -54,7 +54,7 @@ const guessOs = () => (/mac/i.test(navigator.platform) ? "macOS" : /win/i.test(n
 
 type Seg = { kind: "text"; text: string } | { kind: "code"; lang: string; code: string };
 
-function splitFences(src: string): Seg[] {
+export function splitFences(src: string): Seg[] {
   const segs: Seg[] = [];
   const re = /```([\w+-]*)[^\n]*\n([\s\S]*?)(```|$)/g;
   let last = 0;
@@ -77,7 +77,7 @@ function inline(text: string): ReactNode[] {
   });
 }
 
-function TextBlock({ text }: { text: string }) {
+export function TextBlock({ text }: { text: string }) {
   const out: ReactNode[] = [];
   text.split(/\n{2,}/).forEach((para, i) => {
     const lines = para.split("\n").filter((l) => l.trim());

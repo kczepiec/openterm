@@ -536,7 +536,7 @@ async fn ask_agent(
                 Some(AgentEvent::Account { name, .. }) => on(&format!("{}\n", crate::t!("account: {name}", "konto: {name}"))),
                 Some(AgentEvent::Text { text }) => on(&format!("{}\n", text.trim_end())),
                 Some(AgentEvent::Tool { name }) => on(&format!("▸ {name}\n")),
-                Some(AgentEvent::Usage { .. }) => {}
+                Some(AgentEvent::Usage { .. } | AgentEvent::Session { .. }) => {}
                 Some(AgentEvent::Done { result, is_error, .. }) => {
                     outcome.get_or_insert(if is_error { Err(result) } else { Ok(result) });
                 }
@@ -714,6 +714,8 @@ async fn run_host(
                             model: None,
                             cwd: agent_cwd(&plan.target),
                             permission_mode: Some("plan".into()),
+                            session_id: None,
+                            resume: false,
                         };
                         let mut sink = |chunk: &str| {
                             upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
@@ -770,6 +772,8 @@ async fn run_host(
                     model: Some(model.clone()),
                     cwd: agent_cwd(&plan.target),
                     permission_mode: Some(permission.clone()),
+                    session_id: None,
+                    resume: false,
                 };
                 let mut sink = |chunk: &str| {
                     upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));

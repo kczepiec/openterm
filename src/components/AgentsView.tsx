@@ -5,6 +5,7 @@ import { ChevronRight, CircleCheck, CircleDashed, CircleSlash, CircleX, Loader2,
 import { useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders, type Kind } from "./Providers";
+import AgentsChat from "./AgentsChat";
 import "./AgentsView.css";
 
 type Status = "queued" | "running" | "done" | "failed" | "cancelled" | "interrupted";
@@ -53,7 +54,7 @@ function ago(ts: number | null, t: ReturnType<typeof useT>) {
   return t("agents.agoDays", { count: Math.floor(s / 86400) });
 }
 
-export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }: {
+function TasksPane({ projects, onOpenTerminal, onOpenProviders }: {
   projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void;
 }) {
   const t = useT();
@@ -163,9 +164,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
   );
 
   return (
-    <div className="view ag-view">
-      <div className="view-head"><div><h1>{t("app.nav_agents")}</h1><p>{t("agents.subtitle")}</p></div></div>
-
+    <>
       <div className="ag-compose">
         <textarea ref={area} value={prompt} rows={3} placeholder={t("agents.placeholder")} spellCheck={false}
           onChange={(e) => setPrompt(e.target.value)}
@@ -209,6 +208,28 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
             {section(t("agents.finished"), groups.finished,
               <button className="btn sm" onClick={() => invoke("agent_tasks_remove", { id: null })}>{t("agents.clear")}</button>)}
           </>}
+    </>
+  );
+}
+
+export default function AgentsView(props: { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void }) {
+  const t = useT();
+  const tasks = useAgentTasks();
+  const [tab, setTab] = useState<"chat" | "tasks">(() => (localStorage.getItem("openterm.agents.tab") === "tasks" ? "tasks" : "chat"));
+  const pick = (v: "chat" | "tasks") => { setTab(v); localStorage.setItem("openterm.agents.tab", v); };
+  const active = tasks.filter((x) => x.status === "running" || x.status === "queued").length;
+  return (
+    <div className={`view ag-view ${tab}`}>
+      <div className="view-head">
+        <div><h1>{t("app.nav_agents")}</h1><p>{tab === "chat" ? t("agents.chatSubtitle") : t("agents.subtitle")}</p></div>
+        <div className="seg ag-tabs" role="tablist">
+          <button role="tab" aria-selected={tab === "chat"} className={tab === "chat" ? "on" : ""} onClick={() => pick("chat")}>{t("agents.tabChat")}</button>
+          <button role="tab" aria-selected={tab === "tasks"} className={tab === "tasks" ? "on" : ""} onClick={() => pick("tasks")}>
+            {t("agents.tabTasks")}{active > 0 && <span className="ag-tab-count">{active}</span>}
+          </button>
+        </div>
+      </div>
+      {tab === "chat" ? <AgentsChat projects={props.projects} onOpenTerminal={props.onOpenTerminal} /> : <TasksPane {...props} />}
     </div>
   );
 }

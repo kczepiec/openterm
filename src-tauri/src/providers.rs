@@ -350,6 +350,8 @@ pub fn provider_login_command(app: AppHandle, id: String) -> Result<String, Stri
 pub enum AgentEvent {
     /// Which account the run uses (sent first; matters when the pool picked it).
     Account { id: String, name: String },
+    /// The CLI's own conversation id (Codex reports it; Claude uses the one we pass).
+    Session { id: String },
     Text { text: String },
     Tool { name: String },
     Usage { usage: Usage },
@@ -436,6 +438,11 @@ fn parse_codex(line: &str, last: &mut String) -> Vec<AgentEvent> {
         out.push(AgentEvent::Usage { usage: u });
     }
     match v.get("type").and_then(Value::as_str) {
+        Some("thread.started") => {
+            if let Some(id) = v.get("thread_id").and_then(Value::as_str) {
+                out.push(AgentEvent::Session { id: id.into() });
+            }
+        }
         Some("item.completed") | Some("item.started") => {
             let started = v.get("type").and_then(Value::as_str) == Some("item.started");
             let item = v.get("item");
@@ -589,6 +596,9 @@ pub(crate) struct AgentReq {
     pub model: Option<String>,
     pub cwd: Option<String>,
     pub permission_mode: Option<String>,
+    /// Conversation id: Claude starts it with this id, or resumes it; Codex resumes it.
+    pub session_id: Option<String>,
+    pub resume: bool,
 }
 
 /// Runs one agent turn and streams its events. Give `provider_id` for a fixed account, or
@@ -604,11 +614,13 @@ pub async fn agent_run(
     model: Option<String>,
     cwd: Option<String>,
     permission_mode: Option<String>,
+    session_id: Option<String>,
+    resume: Option<bool>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false) };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -626,10 +638,17 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume } = req;
     let mode = permission_mode.unwrap_or_else(|| "default".into());
     if !PERMISSION_MODES.contains(&mode.as_str()) {
         return Err(format!("unknown permission mode: {mode}"));
+    }
+    let session = session_id.filter(|s| !s.is_empty());
+    if let Some(s) = &session {
+        // passed as a CLI argument: never let it read as a flag
+        if s.starts_with('-') || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("invalid session id".into());
+        }
     }
     let acc = choose(app, provider_id, kind).await?;
     let dir = config_dir(app, &acc.id)?;
@@ -642,13 +661,33 @@ pub(crate) async fn run_turn(
             if let Some(m) = &model {
                 cmd.args(["--model", m.trim()]);
             }
+            if let Some(s) = &session {
+                cmd.args([if resume { "--resume" } else { "--session-id" }, s.as_str()]);
+            }
         }
         Kind::Codex => {
-            cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", codex_sandbox(&mode)]);
-            if let Some(m) = &model {
-                cmd.args(["--model", m.trim()]);
+            match session.as_deref().filter(|_| resume) {
+                // `exec resume` has no --sandbox flag; the same setting goes in as config
+                Some(s) => {
+                    cmd.args(["exec", "resume", "--json", "--skip-git-repo-check"]);
+                    if mode == "bypassPermissions" {
+                        cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+                    } else {
+                        cmd.args(["-c", &format!("sandbox_mode=\"{}\"", codex_sandbox(&mode))]);
+                    }
+                    if let Some(m) = &model {
+                        cmd.args(["--model", m.trim()]);
+                    }
+                    cmd.args([s, "-"]);
+                }
+                None => {
+                    cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", codex_sandbox(&mode)]);
+                    if let Some(m) = &model {
+                        cmd.args(["--model", m.trim()]);
+                    }
+                    cmd.arg("-");
+                }
             }
-            cmd.arg("-");
         }
     }
     match cwd.filter(|c| !c.trim().is_empty()) {
@@ -720,6 +759,13 @@ mod tests {
         let w = |u: Option<f64>| u.map(|utilization| Window { utilization, resets_at: 0 });
         let usage = (five.is_some() || seven.is_some()).then(|| Usage { five_hour: w(five), seven_day: w(seven), updated: 0 });
         Entry { id: id.into(), name: id.into(), kind: Kind::Claude, usage }
+    }
+
+    #[test]
+    fn codex_reports_its_thread_id() {
+        let mut last = String::new();
+        let ev = parse_codex(r#"{"type":"thread.started","thread_id":"0199a-b2"}"#, &mut last);
+        assert_eq!(ev, vec![AgentEvent::Session { id: "0199a-b2".into() }]);
     }
 
     #[test]

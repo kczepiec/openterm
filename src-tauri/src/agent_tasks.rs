@@ -165,7 +165,7 @@ fn apply(t: &mut Task, ev: AgentEvent, at: i64) -> bool {
             }
         }
         AgentEvent::Tool { name } => t.log.push(LogItem { kind: "tool".into(), text: name }),
-        AgentEvent::Usage { .. } => {}
+        AgentEvent::Usage { .. } | AgentEvent::Session { .. } => {}
         AgentEvent::Done { result, is_error, cost_usd, duration_ms } => {
             t.status = if is_error { Status::Failed } else { Status::Done };
             if is_error {
@@ -256,6 +256,8 @@ fn start(app: &AppHandle, id: &str, acc_id: String, acc_name: String) {
             model: t.model.clone(),
             cwd: Some(t.cwd.clone()),
             permission_mode: Some(t.permission_mode.clone()),
+            session_id: None,
+            resume: false,
         };
         let t = t.clone();
         st.reserved.insert(acc_id.clone());

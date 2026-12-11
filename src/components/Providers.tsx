@@ -24,6 +24,7 @@ interface Runtime { kind: Kind; path: string | null; version: string | null }
 
 export type AgentEvent =
   | { type: "account"; id: string; name: string }
+  | { type: "session"; id: string }
   | { type: "text"; text: string }
   | { type: "tool"; name: string }
   | { type: "usage"; usage: Usage }
@@ -69,7 +70,11 @@ const kindInfo = (k: Kind) => KINDS.find((x) => x.id === k) ?? KINDS[0];
  * settles when the CLI exits. `cancel()` stops it.
  */
 export function runAgent(
-  opts: { providerId?: string; kind?: Kind; prompt: string; model?: string; cwd?: string; permissionMode?: PermissionMode },
+  opts: {
+    providerId?: string; kind?: Kind; prompt: string; model?: string; cwd?: string; permissionMode?: PermissionMode;
+    /** Conversation id; `resume` continues it instead of starting it. */
+    sessionId?: string; resume?: boolean;
+  },
   onEvent: (e: AgentEvent) => void,
 ) {
   const runId = crypto.randomUUID();
@@ -80,13 +85,14 @@ export function runAgent(
   };
   const done = invoke<void>("agent_run", {
     runId, providerId: opts.providerId ?? null, kind: opts.kind ?? null, prompt: opts.prompt, model: opts.model ?? null,
-    cwd: opts.cwd ?? null, permissionMode: opts.permissionMode ?? null, onEvent: channel,
+    cwd: opts.cwd ?? null, permissionMode: opts.permissionMode ?? null,
+    sessionId: opts.sessionId ?? null, resume: opts.resume ?? false, onEvent: channel,
   }).finally(changed);
   return { runId, done, cancel: () => invoke("agent_cancel", { runId }) };
 }
 
-/** Accounts with sign-in status; refreshes on window focus (after signing in) and after runs. */
-// One shared list: any reload (a page, the sidebar, a backend usage update) refreshes every user.
+/** Accounts with sign-in status. One shared list: any reload (window focus after signing in, a run,
+ *  a backend usage update) refreshes every user. */
 let shared: Provider[] | null = null;
 let sharedError = "";
 const subs = new Set<() => void>();

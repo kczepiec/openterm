@@ -112,22 +112,19 @@ New tools on OpenTerm's board MCP server (`src-tauri/src/board_mcp.rs`), visible
 | `browser_back()` | History back | new URL/title |
 | `browser_handoff(reason)` | Asks the user to take over; waits until they press Done | the user's note, if any |
 
-- Except `browser_handoff`, none of these are in `allowed_tools()`, so in `default` and
-  `acceptEdits` the CLI asks through `approve` for each call unless a saved rule allows it. The
-  agent's permission mode applies as for any other tool: `bypassPermissions` runs them unasked (the
-  user chose no control), `plan` refuses them. OpenTerm adds no allow rule of its own.
-  (Builder's call, from the review.)
 - `browser_handoff` is in `allowed_tools()`: it only asks the user to take over, so asking first to
   be allowed to ask would be two prompts for one question. (Builder's call.)
-- **"Always allow" covers reads only** (the user's decision): a saved rule is honoured for
-  `browser_snapshot` and `browser_screenshot`, never for `navigate`, `click`, `type`, `key`,
-  `scroll` or `back`, which ask every time. Enforced in two places outside the frozen files:
-  `board_mcp::pattern_for` drops such a pattern from the in-turn session rule, and
-  `claude_permission_args` drops it from `--allowedTools`. The second is the permission-mode code
-  that branch `agent-choices` is changing, so this branch rebases on main after `agent-choices`
-  lands and adds that filter then. Until `ApprovalBox` can hide the button, "Always allow" on an
-  action tool behaves as "Allow once"; hiding it is a follow-up after `agent-choices`.
-  Per-site rules are a later version.
+- **Reads** (`browser_snapshot`, `browser_screenshot`) are not allowed by default. They go through
+  the agent's permission mode like any other tool: `default`/`acceptEdits` ask through `approve`,
+  `auto` lets Claude's classifier decide and asks the rest, and the user may "Always allow" them.
+- **Actions** (`navigate`, `click`, `type`, `key`, `scroll`, `back`) always go to the user (the
+  user's decision: "Always allow" covers reads only). They are passed as fixed ask rules
+  (`--settings {"permissions":{"ask":[...]}}`, built by `approval::ask_settings`) in every mode
+  that runs tools with the board server: `default`, `acceptEdits`, `auto` and `bypassPermissions`.
+  Ask rules win over allow rules and over `auto`'s classifier, so neither a saved pattern nor the
+  classifier nor bypass can run them unasked. `approval::suggest_patterns` returns no pattern for
+  them, so the approval box offers no "Always allow". `plan` refuses them. OpenTerm adds no allow
+  rule of its own. Per-site rules are a later version.
 - They are offered only to Claude turns of agent chats (a chat with a token whose `agent_id` is
   set); plain chats and Codex get none. (Builder's call.)
 - They run in Rust: `board_mcp` calls `browser.rs` directly instead of the page round trip

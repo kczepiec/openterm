@@ -715,7 +715,7 @@ async fn run_host(
                             cwd: agent_cwd(&plan.target),
                             permission_mode: Some("plan".into()),
                             session_id: None,
-                            resume: false, system: None, skills: false, mcp: vec![],
+                            resume: false, system: None, skills: false, mcp: vec![], files: vec![],
                         };
                         let mut sink = |chunk: &str| {
                             upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
@@ -773,7 +773,7 @@ async fn run_host(
                     cwd: agent_cwd(&plan.target),
                     permission_mode: Some(permission.clone()),
                     session_id: None,
-                    resume: false, system: None, skills: false, mcp: vec![],
+                    resume: false, system: None, skills: false, mcp: vec![], files: vec![],
                 };
                 let mut sink = |chunk: &str| {
                     upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));

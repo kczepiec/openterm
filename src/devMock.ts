@@ -23,6 +23,8 @@ export function installDevMock() {
 case "provider_runtimes": return [{ kind: "claude", path: "/Users/demo/.local/bin/claude", version: "2.1.335 (Claude Code)" }, { kind: "codex", path: null, version: null }];
 case "agent_mcp_list":
       return [{ id: "github", name: "GitHub", transport: "http", command: "", args: [], url: "https://api.githubcopilot.com/mcp/", vars: [], bearer: true, set: [], token_set: true }];
+    case "agent_attach_save":
+      return `/Users/demo/OpenTerm/Attachments/1a2b3c4d-${(args as { name: string }).name}`;
     case "skills_list":
       return [
         { slug: "release", name: "Release", description: "Use when preparing a release: changelog, version bump, tag", path: "~/Library/Application Support/app.openterm.terminal/skills/release/SKILL.md", files: 2 },

@@ -83,6 +83,28 @@ pub fn agents_home_set(app: AppHandle, path: String) -> Result<String, String> {
     Ok(home(&app)?.to_string_lossy().to_string())
 }
 
+/// Pasted or dropped data larger than this is refused.
+const MAX_ATTACHMENT: usize = 25 * 1024 * 1024;
+
+/// Saves a pasted file or image under `<agents folder>/Attachments` and returns its path.
+#[tauri::command]
+pub fn agent_attach_save(app: AppHandle, name: String, data: Vec<u8>) -> Result<String, String> {
+    if data.len() > MAX_ATTACHMENT {
+        return Err("The file is larger than 25 MB".into());
+    }
+    // keep the extension, drop anything that could leave the folder
+    let base = Path::new(&name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let safe: String = base.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect();
+    let safe = safe.trim_start_matches('.').chars().rev().take(80).collect::<String>().chars().rev().collect::<String>();
+    let safe = if safe.is_empty() { "pasted".to_string() } else { safe };
+    let dir = home(&app)?.join("Attachments");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let path = dir.join(format!("{}-{safe}", &id[..8]));
+    fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// An agent's own folder, used as its working folder when it has no project.
 #[tauri::command]
 pub fn agent_workspace(app: AppHandle, id: String, name: String) -> Result<String, String> {

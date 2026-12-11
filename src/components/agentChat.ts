@@ -18,7 +18,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 
 export type ChatItem =
-  | { role: "user"; text: string }
+  | { role: "user"; text: string; files?: string[] }
   | { role: "agent"; text: string }
   | { role: "tool"; name: string }
   | { role: "memory"; text: string }
@@ -293,10 +293,6 @@ export function removeMemory(agentId: string, memoryId: string) {
   commit();
 }
 
-export function setChatModel(id: string, model: string) {
-  update(id, (c) => ({ ...c, model }));
-}
-
 export function removeChat(id: string) {
   running.get(id)?.();
   chats = chats.filter((c) => c.id !== id);
@@ -350,20 +346,21 @@ function applyMemory(agentId: string | undefined, text: string): { text: string;
   return { text: text.replace(REMEMBER, "").replace(FORGET, "").replace(/\n{3,}/g, "\n\n").trim(), saved, dropped };
 }
 
-export function sendChat(id: string, text: string) {
+export function sendChat(id: string, text: string, files: string[] = []) {
   const chat = chats.find((c) => c.id === id);
-  if (!chat || running.has(id) || chat.pending !== undefined || !text.trim()) return;
+  if (!chat || running.has(id) || chat.pending !== undefined || (!text.trim() && !files.length)) return;
+  const title = text.trim().split("\n")[0].slice(0, 80) || files.map((f) => f.split("/").pop()).join(", ").slice(0, 80);
   update(id, (c) => ({
-    ...c, title: c.title || text.trim().split("\n")[0].slice(0, 80), archived: undefined,
-    items: [...c.items, { role: "user" as const, text: text.trim() }].slice(-MAX_ITEMS), updated: Date.now(),
+    ...c, title: c.title || title, archived: undefined,
+    items: [...c.items, { role: "user" as const, text: text.trim(), ...(files.length ? { files } : {}) }].slice(-MAX_ITEMS), updated: Date.now(),
   }));
   // move the thread to the top
   chats = [chats.find((c) => c.id === id)!, ...chats.filter((c) => c.id !== id)];
-  run(id, text);
+  run(id, text, files);
 }
 
 /** Runs one turn of a thread whose user message is already in it. */
-function run(id: string, text: string) {
+function run(id: string, text: string, files: string[] = []) {
   const chat = chats.find((c) => c.id === id);
   if (!chat) return;
   const agent = agents.find((a) => a.id === chat.agentId);
@@ -376,13 +373,17 @@ function run(id: string, text: string) {
     if (dropped.length) push(id, { role: "memory", text: `− ${dropped.join("; ")}` });
   };
   const handle = runAgent({
-    prompt: text.trim(),
+    prompt: files.length
+      ? `${text.trim()}\n\nAttached files (read them as needed):\n${files.map((f) => `- ${f}`).join("\n")}`.trim()
+      : text.trim(),
+    files,
     system: agent ? systemPrompt(agent) : undefined,
     skills: agent ? attached(agent).length > 0 : false,
     mcp: agent?.mcp ?? [],
     cwd: chat.cwd || (agent && workspaces.get(agent.id)) || "",
     permissionMode: chat.mode,
-    model: chat.model || undefined,
+    // the model set in the agent's profile, also for threads started before it changed
+    model: (agent ? agent.model : chat.model) || undefined,
     providerId: chat.account ?? (type === "id" ? val : undefined),
     kind: chat.account ? undefined : type === "kind" ? (val as Kind) : undefined,
     sessionId: chat.session,

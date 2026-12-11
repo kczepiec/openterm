@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Brain, ChevronDown, Cpu, Folder, Sparkles, Square, Wrench } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { ArrowUp, Brain, ChevronDown, FileText, Folder, ImageIcon, Paperclip, Sparkles, Square, Wrench, X } from "lucide-react";
 import { useT } from "../i18n";
-import { useProviders, type PermissionMode } from "./Providers";
+import type { PermissionMode } from "./Providers";
 import { splitFences, TextBlock } from "./AiPanel";
-import { sendChat, setChatModel, stopChat, type Agent, type Chat, type ChatItem, type Mood } from "./agentChat";
+import { sendChat, stopChat, type Agent, type Chat, type ChatItem, type Mood } from "./agentChat";
 
 export const MODES: { id: PermissionMode; label: string }[] = [
   { id: "acceptEdits", label: "agents.edit" },
@@ -38,9 +41,9 @@ type Shown = ChatItem | { role: "tools"; names: string[] };
 /** Splits the thread into turns: a user message, then everything the agent did in reply. Consecutive
  *  tool calls become one line. */
 function turns(items: ChatItem[]) {
-  const out: { user?: string; reply: Shown[] }[] = [];
+  const out: { user?: string; files?: string[]; reply: Shown[] }[] = [];
   for (const it of items) {
-    if (it.role === "user") { out.push({ user: it.text, reply: [] }); continue; }
+    if (it.role === "user") { out.push({ user: it.text, files: it.files, reply: [] }); continue; }
     if (!out.length) out.push({ reply: [] });
     const reply = out[out.length - 1].reply;
     const prev = reply[reply.length - 1];
@@ -129,24 +132,74 @@ export function AgentAvatar({ agent, size = 32, mood }: { agent: Pick<Agent, "id
   );
 }
 
+const IMAGE = /\.(png|jpe?g|gif|webp|heic|tiff?|bmp)$/i;
+const fileName = (p: string) => p.split("/").pop() ?? p;
+
+function FileChip({ path, onRemove }: { path: string; onRemove?: () => void }) {
+  const Icon = IMAGE.test(path) ? ImageIcon : FileText;
+  // pasted files carry an 8-character prefix that keeps them apart on disk
+  const name = fileName(path).replace(/^[0-9a-f]{8}-/, "");
+  return (
+    <span className="ac-file" title={path}>
+      <Icon size={13} /><span>{name}</span>
+      {onRemove && <button aria-label={`× ${name}`} onClick={onRemove}><X size={11} /></button>}
+    </span>
+  );
+}
+
+/** Pasted images get a name, as the clipboard often has none. */
+const pastedName = (f: File, i: number) => f.name || `pasted-${i + 1}.${(f.type.split("/")[1] || "bin").replace("jpeg", "jpg")}`;
+
 /** One conversation of an agent: messages and a composer. */
 export function ThreadView({ chat, agent, busy, empty }: { chat: Chat; agent: Agent; busy: boolean; empty?: React.ReactNode }) {
   const t = useT();
-  const { list: accounts } = useProviders();
   const [text, setText] = useState("");
+  const [files, setFiles] = useState<string[]>([]);
+  const [fileError, setFileError] = useState("");
+  const [dropping, setDropping] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
-  const kind = (accounts ?? []).find((a) => a.id === chat.account)?.kind
-    ?? (chat.pick.startsWith("kind:") ? chat.pick.slice(5) : (accounts ?? []).find((a) => a.id === chat.pick.slice(3))?.kind) ?? "claude";
+  const box = useRef<HTMLDivElement>(null);
+  const add = (paths: string[]) => setFiles((f) => [...f, ...paths.filter((p) => !f.includes(p))]);
+
+  const savePasted = async (list: File[]) => {
+    try {
+      const paths = await Promise.all(list.map(async (f, i) =>
+        invoke<string>("agent_attach_save", { name: pastedName(f, i), data: Array.from(new Uint8Array(await f.arrayBuffer())) })));
+      add(paths); setFileError("");
+    } catch (e) { setFileError(String(e)); }
+  };
+  const browse = async () => {
+    const picked = await openDialog({ multiple: true, directory: false });
+    if (Array.isArray(picked)) add(picked); else if (typeof picked === "string") add([picked]);
+  };
+
+  // files dropped from Finder arrive as paths; only the thread under the pointer takes them
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let dead = false;
+    const inside = (x: number, y: number) => {
+      const r = box.current?.getBoundingClientRect();
+      const s = window.devicePixelRatio || 1;
+      return !!r && r.width > 0 && x / s >= r.left && x / s <= r.right && y / s >= r.top && y / s <= r.bottom;
+    };
+    getCurrentWebview().onDragDropEvent((ev) => {
+      const p = ev.payload;
+      if (p.type === "leave") setDropping(false);
+      else if (p.type === "enter" || p.type === "over") setDropping(inside(p.position.x, p.position.y));
+      else if (p.type === "drop") { setDropping(false); if (inside(p.position.x, p.position.y)) add(p.paths); }
+    }).then((u) => (dead ? u() : (off = u))).catch(() => {});
+    return () => { dead = true; off?.(); };
+  }, []);
 
   const count = chat.items.length;
   useEffect(() => { scroller.current?.scrollTo({ top: scroller.current.scrollHeight }); }, [count, chat.id]);
   useEffect(() => { area.current?.focus(); }, [chat.id]);
 
   const send = () => {
-    if (!text.trim() || busy) return;
-    sendChat(chat.id, text);
-    setText("");
+    if ((!text.trim() && !files.length) || busy) return;
+    sendChat(chat.id, text, files);
+    setText(""); setFiles([]); setFileError("");
   };
 
   return (
@@ -156,7 +209,8 @@ export function ThreadView({ chat, agent, busy, empty }: { chat: Chat; agent: Ag
           ? empty ?? <div className="ac-empty"><span className="ac-empty-icon"><Sparkles size={20} /></span><h3>{t("agents.chatEmptyTitle")}</h3></div>
           : turns(chat.items).map((turn, i, all) => (
               <div key={i} className="ac-turn">
-                {turn.user !== undefined && <div className="ac-msg user"><Message text={turn.user} /></div>}
+                {turn.files && turn.files.length > 0 && <div className="ac-files sent">{turn.files.map((f) => <FileChip key={f} path={f} />)}</div>}
+                {turn.user && <div className="ac-msg user"><Message text={turn.user} /></div>}
                 {(turn.reply.length > 0 || (busy && i === all.length - 1)) && (
                   <div className="ac-reply">
                     <div className="ac-who"><AgentAvatar agent={agent} size={22} mood={busy && i === all.length - 1 ? "working" : undefined} />{agent.name}
@@ -173,22 +227,21 @@ export function ThreadView({ chat, agent, busy, empty }: { chat: Chat; agent: Ag
             ))}
       </div>
 
-      <div className="ac-compose">
+      <div className={`ac-compose${dropping ? " drop" : ""}`} ref={box}>
+        {files.length > 0 && <div className="ac-files">{files.map((f) => <FileChip key={f} path={f} onRemove={() => setFiles(files.filter((x) => x !== f))} />)}</div>}
         <textarea ref={area} rows={2} value={text} spellCheck={false}
           placeholder={chat.items.length ? t("agents.reply") : t("agents.askAgent", { name: agent.name })}
           onChange={(e) => setText(e.target.value)}
+          onPaste={(e) => { const list = Array.from(e.clipboardData.files); if (list.length) { e.preventDefault(); void savePasted(list); } }}
           onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); } }} />
+        {fileError && <p className="ag-error ac-file-error">{fileError}</p>}
         <div className="ac-compose-bar">
-          <Pill icon={Cpu} label={t("agents.model")} value={chat.model ?? ""} onChange={(v) => setChatModel(chat.id, v)} disabled={busy}>
-            <option value="">{t("agents.modelDefault")}</option>
-            {(MODELS[kind] ?? []).map((m) => <option key={m} value={m}>{m}</option>)}
-            {chat.model && !(MODELS[kind] ?? []).includes(chat.model) && <option value={chat.model}>{chat.model}</option>}
-          </Pill>
+          <button className="icon-btn sm ghost" title={t("agents.attach")} aria-label={t("agents.attach")} onClick={browse}><Paperclip size={14} /></button>
           <span className="ac-hint">{t("agents.enterHint")}</span>
           <span className="spacer" />
           {busy
             ? <button className="ac-send stop" title={t("agents.stop")} aria-label={t("agents.stop")} onClick={() => stopChat(chat.id)}><Square size={12} /></button>
-            : <button className="ac-send" title={t("agents.send")} aria-label={t("agents.send")} disabled={!text.trim()} onClick={send}><ArrowUp size={16} /></button>}
+            : <button className="ac-send" title={t("agents.send")} aria-label={t("agents.send")} disabled={!text.trim() && !files.length} onClick={send}><ArrowUp size={16} /></button>}
         </div>
       </div>
     </>

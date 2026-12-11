@@ -341,3 +341,16 @@
 .agv-drawer .ag-main { min-width: 0; }
 .agv-drawer .agv-catalog { grid-template-columns: minmax(0, 1fr); }
 .agv-drawer .agv-found, .agv-drawer .ag-list { min-width: 0; }
+/* attachments */
+.ac-files { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px 0; }
+.ac-files.sent { justify-content: flex-end; padding: 0 0 6px; }
+.ac-file { display: inline-flex; align-items: center; gap: 6px; max-width: 240px; height: 26px; padding: 0 6px 0 9px; border-radius: 8px; font-size: 12px;
+  color: var(--text-soft); background: color-mix(in srgb, var(--text) 7%, transparent); }
+.ac-file > svg { flex: none; color: var(--text-dim); }
+.ac-file > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ac-files.sent .ac-file { padding-right: 9px; }
+.ac-file button { flex: none; display: grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; color: var(--text-dim); }
+.ac-file button:hover { color: var(--text); background: color-mix(in srgb, var(--text) 10%, transparent); }
+.ac-compose { transition: background-color .15s ease, box-shadow .15s ease; }
+.ac-compose.drop { background: color-mix(in srgb, var(--accent) 12%, var(--bg-elev)); }
+.ac-file-error { margin: 0; padding: 0 14px; }

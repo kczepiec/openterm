@@ -606,6 +606,8 @@ pub(crate) struct AgentReq {
     pub skills: bool,
     /// Ids of OpenTerm MCP servers to give this turn.
     pub mcp: Vec<String>,
+    /// Attached files; Claude gets read access to the folders they are in.
+    pub files: Vec<String>,
 }
 
 /// Runs one agent turn and streams its events. Give `provider_id` for a fixed account, or
@@ -626,11 +628,12 @@ pub async fn agent_run(
     system: Option<String>,
     skills: Option<bool>,
     mcp: Option<Vec<String>>,
+    files: Option<Vec<String>>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default() };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default() };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -648,7 +651,7 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
     // removed when the turn ends
     let mut _mcp_file = None;
@@ -684,6 +687,12 @@ pub(crate) async fn run_turn(
             }
             if skills {
                 cmd.arg("--add-dir").arg(crate::skills::root(app)?);
+            }
+            let mut dirs: Vec<PathBuf> = files.iter().filter_map(|f| PathBuf::from(f).parent().map(|p| p.to_path_buf())).filter(|p| p.is_absolute() && p.is_dir()).collect();
+            dirs.sort();
+            dirs.dedup();
+            for d in dirs {
+                cmd.arg("--add-dir").arg(d);
             }
             if !servers.is_empty() {
                 let f = crate::agent_mcp::write_claude_config(app, &servers)?;

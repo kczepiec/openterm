@@ -57,6 +57,7 @@ pub fn run() {
             skills::agents_home_get,
             skills::agents_home_set,
             skills::agent_workspace,
+            skills::agent_attach_save,
             agent_mcp::agent_mcp_list,
             agent_mcp::agent_mcp_save,
             agent_mcp::agent_mcp_delete,

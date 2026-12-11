@@ -5,7 +5,7 @@
 #
 #   scripts/release.sh                      # release the version already in package.json
 #   scripts/release.sh 0.2.0                # bump to 0.2.0 first (commits the bump)
-#   scripts/release.sh 0.2.0 "What's new"   # with release notes
+#   scripts/release.sh 0.2.0 "What's new"   # with release notes (default: src/changelog.json)
 #
 # One-time setup (see README → Releasing):
 #   ~/.tauri/openterm.key         updater signing key  (npx tauri signer generate -w ~/.tauri/openterm.key)
@@ -46,6 +46,8 @@ export APPLE_SIGNING_IDENTITY
 if [[ $# -ge 1 && -n "$1" ]]; then
   NEW="$1"
   [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Version must look like X.Y.Z, e.g. 0.2.0"
+  [[ -n "${2:-}" ]] || grep -q "\"version\": \"$NEW\"" src/changelog.json \
+    || die "Add $NEW to src/changelog.json (shown in the app after updating) or pass notes as the 2nd argument"
   node -e '
     const fs = require("fs"), v = process.argv[1];
     for (const f of ["package.json", "src-tauri/tauri.conf.json"]) {
@@ -60,7 +62,12 @@ if [[ $# -ge 1 && -n "$1" ]]; then
 fi
 VERSION="$(node -p 'require("./package.json").version')"
 TAG="v$VERSION"
-NOTES="${2:-OpenTerm $VERSION}"
+# Release notes: the argument, else the English lines for this version from src/changelog.json
+NOTES="${2:-$(node -e '
+  const e = require("./src/changelog.json").find((x) => x.version === process.argv[1]);
+  process.stdout.write(e ? e.en.map((l) => "- " + l).join("\n") : "");
+' "$VERSION")}"
+[[ -n "$NOTES" ]] || die "No notes: pass them as the 2nd argument or add $VERSION to src/changelog.json"
 gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 && die "Release $TAG already exists"
 
 case "$(uname -m)" in

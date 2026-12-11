@@ -29,6 +29,8 @@ import VaultView from "./components/VaultView";
 import UpdateIsland from "./components/UpdateIsland";
 import Tour from "./components/Tour";
 import Onboarding from "./components/Onboarding";
+import WhatsNew, { entriesBetween } from "./components/WhatsNew";
+import appPkg from "../package.json";
 import WorkspaceMenu, { Workspace } from "./components/WorkspaceMenu";
 import { catLabel, LIBRARY, placeholders } from "./snippetLibrary";
 import {
@@ -99,6 +101,14 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<"look" | "mcp">("look");
   const [onboarding, setOnboarding] = useState(() => !load<boolean>("onboarded", false));
   const [tourOn, setTourOn] = useState(false);
+  // Release notes after an update. Users who were onboarded before this existed have no
+  // "lastVersion" yet: they get the notes of the current version.
+  const [news, setNews] = useState(() => {
+    const last = load<string | null>("lastVersion", null);
+    if (!load<boolean>("onboarded", false) || last === appPkg.version) return [];
+    return entriesBetween(last, appPkg.version);
+  });
+  useEffect(() => { if (!onboarding) save("lastVersion", appPkg.version); }, [onboarding]);
   // Unlock the secret vault once at launch, so the OS asks for keychain access here and nowhere later.
   useEffect(() => { if (!onboarding) invoke("vault_unlock").catch(() => {}); }, [onboarding]);
   const startTour = useCallback(() => { setSettingsOpen(false); setPalette(false); setViewRaw("terminal"); setTimeout(() => setTourOn(true), 80); }, []);
@@ -694,6 +704,7 @@ export default function App() {
           onDone={(tour) => { setOnboarding(false); save("onboarded", true); if (tour) startTour(); }} />
       )}
       {tourOn && <Tour onClose={() => setTourOn(false)} />}
+      {!onboarding && news.length > 0 && <WhatsNew entries={news} onClose={() => setNews([])} />}
       {settingsOpen && <SettingsView settings={settings} setSettings={setSettings} shell={shell} initialTab={settingsTab} nav={NAV} onGuide={startTour} onClose={() => { setSettingsOpen(false); setSettingsTab("look"); }} />}
     </div>
   );

@@ -3,6 +3,7 @@ mod automations;
 mod brew;
 mod history;
 mod i18n;
+mod migrate;
 mod monitor;
 mod proxmox;
 mod sftp;
@@ -27,6 +28,10 @@ pub fn run() {
         .manage(mcp::McpState::default())
         .manage(brew::BrewState::default())
         .setup(|app| {
+            // Data from the pre-rename identifier must be in place before the WebView opens.
+            migrate::run(app.handle());
+            let main = app.config().app.windows.first().cloned().ok_or("no window in tauri.conf.json")?;
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &main)?.build()?;
             mcp::init(app.handle());
             automations::init(app.handle());
             monitor::init(app.handle());

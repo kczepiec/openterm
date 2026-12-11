@@ -1,0 +1,23 @@
+[
+  {
+    "version": "0.2.2",
+    "en": [
+      "Updating from an older version keeps your settings, connections, history and workspaces.",
+      "After each update this window shows what changed, instead of the welcome wizard."
+    ],
+    "pl": [
+      "Aktualizacja ze starszej wersji zachowuje ustawienia, połączenia, historię i workspace’y.",
+      "Po każdej aktualizacji to okno pokazuje, co się zmieniło, zamiast kreatora powitalnego."
+    ]
+  },
+  {
+    "version": "0.2.1",
+    "en": ["The app is called OpenTerm everywhere.", "Checks for updates every hour and when you come back to the window."],
+    "pl": ["Aplikacja wszędzie nazywa się OpenTerm.", "Sprawdza aktualizacje co godzinę i po powrocie do okna."]
+  },
+  {
+    "version": "0.2.0",
+    "en": ["English and Polish interface, following your system language.", "Language setting in Settings → Appearance."],
+    "pl": ["Interfejs po angielsku i po polsku, zgodnie z językiem systemu.", "Wybór języka w Ustawieniach → Wygląd."]
+  }
+]

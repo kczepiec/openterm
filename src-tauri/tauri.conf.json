@@ -23,7 +23,8 @@
         "trafficLightPosition": {
           "x": 18,
           "y": 28
-        }
+        },
+        "create": false
       }
     ],
     "security": {

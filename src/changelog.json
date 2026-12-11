@@ -2,6 +2,9 @@
   {
     "version": "0.2.10",
     "changes": [
+      { "type": "added", "en": "Board: a kanban shared by you and your agents. Agents add cards, take them and move them as they work; drag cards between columns.", "pl": "Tablica: kanban wspólny dla Ciebie i agentów. Agenci dodają karty, biorą je i przesuwają w trakcie pracy; karty przeciągasz między kolumnami." },
+      { "type": "added", "en": "Board: each card can have a project, and the agent works on it there; filter the board by project.", "pl": "Tablica: każda karta może mieć projekt, w którym agent nad nią pracuje; tablicę można filtrować po projekcie." },
+      { "type": "added", "en": "Agents: an option to take cards from the board on their own when they have free task slots.", "pl": "Agenci: opcja, by sami brali karty z tablicy, gdy mają wolne miejsca na zadania." },
       { "type": "added", "en": "Settings → About: a Check for updates button that says whether a newer version is out.", "pl": "Ustawienia → O aplikacji: przycisk Sprawdź aktualizacje, który mówi, czy jest nowsza wersja." },
       { "type": "fixed", "en": "Settings → About: the description is no longer cut off.", "pl": "Ustawienia → O aplikacji: opis nie jest już ucinany." },
       { "type": "fixed", "en": "Account rings line up with the icons in the collapsed sidebar.", "pl": "Pierścienie kont w zwiniętym pasku bocznym stoją w jednej linii z ikonami." }

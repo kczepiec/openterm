@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { ArrowUp, Brain, ChevronDown, FileText, Folder, ImageIcon, Paperclip, Sparkles, Square, Wrench, X } from "lucide-react";
+import { ArrowUp, Brain, SquareKanban, ChevronDown, FileText, Folder, ImageIcon, Paperclip, Sparkles, Square, Wrench, X } from "lucide-react";
 import { useT } from "../i18n";
 import type { PermissionMode } from "./Providers";
 import { splitFences, TextBlock } from "./AiPanel";
@@ -219,6 +219,7 @@ export function ThreadView({ chat, agent, busy, empty }: { chat: Chat; agent: Ag
                       it.role === "agent" ? <div key={j} className="ac-msg agent"><Message text={it.text} /></div>
                       : it.role === "tools" ? <div key={j} className="ac-tools"><Wrench size={11} /> {toolLine(it.names)}</div>
                       : it.role === "memory" ? <div key={j} className="ac-memory"><Brain size={12} /> {t("agents.remembered")}: {it.text}</div>
+                      : it.role === "board" ? <div key={j} className="ac-memory"><SquareKanban size={12} /> {t("board.note")}: {it.text}</div>
                       : <div key={j} className="ac-msg error">{(it as { text: string }).text}</div>)}
                     {busy && i === all.length - 1 && <div className="ac-thinking"><span /><span /><span /></div>}
                   </div>

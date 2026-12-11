@@ -11,6 +11,12 @@
 // writing <remember>…</remember> and drops one with <forget>…</forget>; OpenTerm applies them and hides
 // the tags. An agent runs at most TASK_LIMIT task threads at once; more wait in line.
 //
+// The board is a kanban shared by the user and every agent. Agents see the open cards in their system
+// instructions and use tags as with memory: <card> adds one, <take> starts a task thread on one, <move>
+// moves one. A card's thread moves it to "doing" while it runs and to "review" when it ends. An agent
+// with boardAuto takes cards on its own while it has free task slots: first the ones meant for it,
+// then the ones meant for anybody.
+//
 // Everything is kept in localStorage; runs keep going while you look elsewhere, and routines are
 // checked every 30 seconds while the app is open.
 import { useEffect, useState } from "react";
@@ -22,6 +28,7 @@ export type ChatItem =
   | { role: "agent"; text: string }
   | { role: "tool"; name: string }
   | { role: "memory"; text: string }
+  | { role: "board"; text: string }
   | { role: "error"; text: string };
 
 export type Chat = {
@@ -101,13 +108,41 @@ export type Agent = {
   /** Ids of MCP servers (connectors) attached to this agent. */
   mcp?: string[];
   routines: Routine[];
+  /** Takes board cards on its own while it has free task slots. */
+  boardAuto?: boolean;
   created: number;
+};
+
+export type Column = "todo" | "doing" | "review" | "done";
+export const COLUMNS: Column[] = ["todo", "doing", "review", "done"];
+
+export type Card = {
+  /** Short, so agents can write it in tags. */
+  id: string;
+  title: string;
+  body: string;
+  column: Column;
+  /** The agent the card is for; unset means anybody. */
+  agentId?: string;
+  /** The task thread working on the card. */
+  thread?: string;
+  /** Project folder the work happens in; unset means the agent's own project. */
+  project?: string;
+  /** "user" or the id of the agent that added it. */
+  by: string;
+  created: number;
+  updated: number;
 };
 
 export const COLORS = ["#7c8cf8", "#d97757", "#4fb286", "#e0a93b", "#c26bd1", "#4aa8d8", "#e2637a", "#8f9aa8"];
 
 const CHATS_KEY = "openterm.chats";
 const AGENTS_KEY = "openterm.agents.v1";
+const BOARD_KEY = "openterm.board.v1";
+const MAX_CARDS = 300;
+/** Open cards listed in an agent's instructions. */
+const BOARD_IN_PROMPT = 40;
+export const CARD_TITLE = 120;
 const MAX_CHATS = 200;
 const MAX_ITEMS = 400;
 export const MEMORY_TEXT = 500;
@@ -121,6 +156,7 @@ function load<T>(key: string, fallback: T): T {
 
 let chats: Chat[] = load<Chat[]>(CHATS_KEY, []);
 let agents: Agent[] = (load<Agent[] | null>(AGENTS_KEY, null) ?? migrate()).map(upgrade);
+let cards: Card[] = load<Card[]>(BOARD_KEY, []);
 
 /** Older agents kept memory as one text; it becomes a list of facts. */
 function upgrade(a: Agent & { memory?: string }): Agent {
@@ -155,6 +191,7 @@ function commit() {
   chats = chats.slice(0, MAX_CHATS);
   try { localStorage.setItem(CHATS_KEY, JSON.stringify(chats)); } catch { /* full: keep in memory */ }
   try { localStorage.setItem(AGENTS_KEY, JSON.stringify(agents)); } catch { /* ignore */ }
+  try { localStorage.setItem(BOARD_KEY, JSON.stringify(cards)); } catch { /* ignore */ }
   subs.forEach((f) => f());
 }
 
@@ -174,7 +211,7 @@ export function useAgents() {
     subs.add(f);
     return () => { subs.delete(f); };
   }, []);
-  return { agents, chats, library, isRunning: (id: string) => running.has(id) };
+  return { agents, chats, cards, library, isRunning: (id: string) => running.has(id) };
 }
 
 // ---------- agents ----------
@@ -207,13 +244,15 @@ export function removeAgent(id: string) {
   chats.filter((c) => c.agentId === id).forEach((c) => running.get(c.id)?.());
   chats = chats.filter((c) => c.agentId !== id);
   agents = agents.filter((a) => a.id !== id);
+  // its cards go back to anybody; a card it was working on waits again
+  cards = cards.map((c) => (c.agentId === id ? { ...c, agentId: undefined, thread: undefined, column: c.column === "doing" ? "todo" : c.column } : c));
   commit();
 }
 
 export function threadStatus(c: Chat): "running" | "queued" | "failed" | "done" | "idle" {
   if (running.has(c.id)) return "running";
   if (c.pending !== undefined) return "queued";
-  const last = [...c.items].reverse().find((i) => i.role !== "memory");
+  const last = [...c.items].reverse().find((i) => i.role !== "memory" && i.role !== "board");
   if (!last || last.role === "user") return "idle";
   return last.role === "error" ? "failed" : "done";
 }
@@ -250,8 +289,8 @@ function newThread(agentId: string, extra: Partial<Chat>): string {
 const busyTasks = (agentId: string) => chats.filter((c) => c.agentId === agentId && c.task && running.has(c.id)).length;
 
 /** Starts a task thread for the agent, or queues it when the agent already runs TASK_LIMIT tasks. */
-export function startTask(agentId: string, prompt: string, routine?: string): string {
-  const id = newThread(agentId, { task: true, routine });
+export function startTask(agentId: string, prompt: string, routine?: string, cwd?: string): string {
+  const id = newThread(agentId, { task: true, routine, ...(cwd ? { cwd } : {}) });
   if (busyTasks(agentId) < TASK_LIMIT) { sendChat(id, prompt); return id; }
   update(id, (c) => ({ ...c, title: prompt.trim().split("\n")[0].slice(0, 80), pending: prompt.trim(), items: [{ role: "user", text: prompt.trim() }] }));
   return id;
@@ -305,6 +344,135 @@ export function stopChat(id: string) {
   if (c?.pending !== undefined) update(id, (x) => ({ ...x, pending: undefined, items: [...x.items, { role: "error", text: "Cancelled" }] }));
 }
 
+// ---------- board ----------
+
+function cardId(): string {
+  for (;;) {
+    const id = crypto.randomUUID().replace(/-/g, "").slice(0, 6);
+    if (!cards.some((c) => c.id === id)) return id;
+  }
+}
+
+export function addCard(c: { title: string; body?: string; column?: Column; agentId?: string; project?: string; by?: string }): string | null {
+  const title = c.title.trim().replace(/\s+/g, " ").slice(0, CARD_TITLE);
+  if (!title) return null;
+  const card: Card = { id: cardId(), title, body: (c.body ?? "").trim(), column: c.column ?? "todo", agentId: c.agentId || undefined,
+    project: c.project || undefined, by: c.by ?? "user", created: Date.now(), updated: Date.now() };
+  // over the cap the oldest finished cards go first
+  cards = [...cards, card];
+  while (cards.length > MAX_CARDS) {
+    const i = cards.findIndex((x) => x.column === "done");
+    cards.splice(i < 0 ? 0 : i, 1);
+  }
+  commit();
+  pickCards();
+  return card.id;
+}
+
+export function patchCard(id: string, patch: Partial<Omit<Card, "id">>) {
+  cards = cards.map((c) => (c.id === id ? { ...c, ...patch, updated: Date.now() } : c));
+  commit();
+  if (patch.column === "todo" || patch.agentId !== undefined) pickCards();
+}
+
+export function removeCard(id: string) {
+  cards = cards.filter((c) => c.id !== id);
+  commit();
+}
+
+/** A card's thread is busy while it runs or waits for a slot. */
+export function cardBusy(c: Card): boolean {
+  const th = c.thread ? chats.find((x) => x.id === c.thread) : undefined;
+  return !!th && (running.has(th.id) || th.pending !== undefined);
+}
+
+/** The agent starts a task thread on the card; the card becomes its own and moves to "doing". */
+export function takeCard(cardIdOrPrefix: string, agentId: string): boolean {
+  const card = cards.find((c) => c.id === cardIdOrPrefix);
+  if (!card || card.column === "done" || cardBusy(card) || !agents.some((a) => a.id === agentId)) return false;
+  const prompt = [`Board card [${card.id}]: ${card.title}`, card.body, "Work on this card. When you finish, say what you did: the card then moves to review."]
+    .filter(Boolean).join("\n\n");
+  const thread = startTask(agentId, prompt, undefined, card.project);
+  cards = cards.map((c) => (c.id === card.id ? { ...c, agentId, thread, column: "doing", updated: Date.now() } : c));
+  commit();
+  return true;
+}
+
+const freeSlots = (agentId: string) =>
+  TASK_LIMIT - chats.filter((c) => c.agentId === agentId && c.task && (running.has(c.id) || c.pending !== undefined)).length;
+
+/** Agents with boardAuto take waiting cards: first the ones meant for them, then the ones for anybody. */
+function pickCards() {
+  for (const a of agents) {
+    if (!a.boardAuto) continue;
+    let free = freeSlots(a.id);
+    while (free > 0) {
+      const waiting = cards.filter((c) => c.column === "todo" && !cardBusy(c)).sort((p, q) => p.created - q.created);
+      const next = waiting.find((c) => c.agentId === a.id) ?? waiting.find((c) => !c.agentId);
+      if (!next || !takeCard(next.id, a.id)) break;
+      free--;
+    }
+  }
+}
+
+/** A card's thread ended: the card waits for review. */
+function cardThreadEnded(threadId: string) {
+  if (!cards.some((c) => c.thread === threadId && c.column === "doing")) return;
+  cards = cards.map((c) => (c.thread === threadId && c.column === "doing" ? { ...c, column: "review", updated: Date.now() } : c));
+  commit();
+}
+
+const COLUMN_NAME: Record<Column, string> = { todo: "to do", doing: "in progress", review: "review", done: "done" };
+
+function boardPrompt(a: Agent): string {
+  const name = (id?: string) => (id ? agents.find((x) => x.id === id)?.name ?? "?" : "anybody");
+  const proj = (c: Card) => (c.project ? `, project ${c.project.split("/").filter(Boolean).pop()}` : "");
+  const open = cards.filter((c) => c.column !== "done").sort((p, q) => q.updated - p.updated).slice(0, BOARD_IN_PROMPT);
+  return [
+    "The board is a kanban shared by the user and all agents" + (agents.length > 1 ? ` (${agents.map((x) => x.name).join(", ")})` : "") + ".",
+    open.length
+      ? `Open cards:\n${open.map((c) => `- [${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${c.agentId === a.id ? "you" : name(c.agentId)}${proj(c)})`).join("\n")}`
+      : "The board has no open cards.",
+    [
+      "To add a card, write on its own line <card title=\"short title\" for=\"agent name\">what needs doing</card>; leave out for= when anybody can do it. The card gets the project you are working in.",
+      "To start working on a card in a new task of yours, write <take card=\"id\"/>.",
+      "To move a card, write <move card=\"id\" to=\"todo|doing|review|done\"/>: review when the user should check it, done when nothing is left.",
+      "Use the board for work that should be tracked or handed over, not for every step.",
+    ].join(" "),
+  ].join("\n\n");
+}
+
+const ATTR = /(\w+)="([^"]*)"/g;
+const attrs = (s: string) => Object.fromEntries([...s.matchAll(ATTR)].map((m) => [m[1].toLowerCase(), m[2]]));
+const CARD_TAG = /<card\b([^>]*)>([\s\S]*?)<\/card>/g;
+const TAKE_TAG = /<take\b([^>]*?)\/?>(?:<\/take>)?/g;
+const MOVE_TAG = /<move\b([^>]*?)\/?>(?:<\/move>)?/g;
+
+/** Applies <card>/<take>/<move> in a reply to the board and returns the reply without them. */
+function applyBoard(agentId: string | undefined, text: string, project?: string): { text: string; notes: string[] } {
+  if (!agentId || !/<(card|take|move)\b/.test(text)) return { text, notes: [] };
+  const notes: string[] = [];
+  for (const m of text.matchAll(CARD_TAG)) {
+    const at = attrs(m[1]);
+    const forName = (at.for ?? "").trim().toLowerCase();
+    const target = forName ? agents.find((x) => x.name.toLowerCase() === forName) : undefined;
+    const id = addCard({ title: at.title ?? m[2].split("\n")[0], body: at.title ? m[2] : "", agentId: target?.id, project, by: agentId });
+    if (id) notes.push(`+ [${id}] ${(at.title ?? m[2]).trim().split("\n")[0].slice(0, CARD_TITLE)}`);
+  }
+  for (const m of text.matchAll(TAKE_TAG)) {
+    const id = attrs(m[1]).card ?? "";
+    const card = cards.find((c) => c.id === id);
+    if (card && takeCard(id, agentId)) notes.push(`→ [${id}] ${card.title}`);
+  }
+  for (const m of text.matchAll(MOVE_TAG)) {
+    const at = attrs(m[1]);
+    const to = at.to as Column;
+    const card = cards.find((c) => c.id === at.card);
+    if (card && COLUMNS.includes(to)) { patchCard(card.id, { column: to }); notes.push(`[${card.id}] ${card.title}: ${COLUMN_NAME[to]}`); }
+  }
+  return { text: text.replace(CARD_TAG, "").replace(TAKE_TAG, "").replace(MOVE_TAG, "").replace(/\n{3,}/g, "\n\n").trim(), notes };
+}
+
 /** The agent's system instructions: who it is, its rules and what it remembers. */
 function systemPrompt(a: Agent): string {
   const parts = [`You are "${a.name}", an agent working in OpenTerm.`];
@@ -326,6 +494,7 @@ function systemPrompt(a: Agent): string {
       "Do not save secrets, passwords or tokens.",
     ].join(" "));
   }
+  parts.push(boardPrompt(a));
   return parts.join("\n\n");
 }
 
@@ -367,8 +536,11 @@ function run(id: string, text: string, files: string[] = []) {
   const [type, val] = chat.pick.split(":");
   let answered = false;
   const agentText = (raw: string) => {
-    const { text: shown, saved, dropped } = applyMemory(chat.agentId, raw);
+    const mem = applyMemory(chat.agentId, raw);
+    const { saved, dropped } = mem;
+    const { text: shown, notes } = applyBoard(chat.agentId, mem.text, chat.cwd || undefined);
     if (shown) push(id, { role: "agent", text: shown });
+    notes.forEach((n) => push(id, { role: "board", text: n }));
     saved.forEach((f) => push(id, { role: "memory", text: f }));
     if (dropped.length) push(id, { role: "memory", text: `− ${dropped.join("; ")}` });
   };
@@ -407,7 +579,9 @@ function run(id: string, text: string, files: string[] = []) {
   handle.done.catch((err) => push(id, { role: "error", text: String(err) })).finally(() => {
     running.delete(id);
     commit();
+    cardThreadEnded(id);
     if (chat.agentId) drain(chat.agentId);
+    pickCards();
   });
 }
 
@@ -499,7 +673,7 @@ function tickRoutines() {
   }
 }
 
-window.setInterval(tickRoutines, 30_000);
+window.setInterval(() => { tickRoutines(); pickCards(); }, 30_000);
 window.setTimeout(tickRoutines, 5_000);
 void loadSkills();
 agents.forEach((a) => void workspace(a));

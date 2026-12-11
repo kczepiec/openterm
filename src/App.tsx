@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Boxes, ChevronDown, ChevronRight, ChevronUp, Cog, Folder, ListTree, Network, Plus, ScrollText,
-  Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, PanelLeft, Pin, PinOff, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot,
+  Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, PanelLeft, Pin, PinOff, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot, SquareKanban,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -25,6 +25,7 @@ import { tr, useLang, useT } from "./i18n";
 import ProxmoxView from "./components/ProxmoxView";
 import AutomationsView from "./components/AutomationsView";
 import AgentsView from "./components/AgentsView";
+import BoardView from "./components/BoardView";
 import AiPanel from "./components/AiPanel";
 import VaultView from "./components/VaultView";
 import UpdateIsland from "./components/UpdateIsland";
@@ -45,7 +46,7 @@ interface Tab {
   panes: Pane[]; focused: number; dir: "row" | "column"; ratio: number;
 }
 
-type View = "terminal" | "sessions" | "history" | "ssh" | "files" | "monitor" | "proxmox" | "containers" | "ports" | "packages" | "snippets" | "automations" | "agents" | "logs" | "vault" | "settings";
+type View = "terminal" | "sessions" | "history" | "ssh" | "files" | "monitor" | "proxmox" | "containers" | "ports" | "packages" | "snippets" | "automations" | "agents" | "board" | "logs" | "vault" | "settings";
 
 const NAV_DEF: { id: View; icon: typeof TerminalSquare }[] = [
   { id: "terminal", icon: TerminalSquare },
@@ -61,6 +62,7 @@ const NAV_DEF: { id: View; icon: typeof TerminalSquare }[] = [
   { id: "snippets", icon: Zap },
   { id: "automations", icon: Workflow },
   { id: "agents", icon: Bot },
+  { id: "board", icon: SquareKanban },
   { id: "logs", icon: ScrollText },
   { id: "vault", icon: KeyRound },
   { id: "settings", icon: SettingsIcon },
@@ -699,6 +701,7 @@ export default function App() {
             {view === "automations" && <AutomationsView onCommand={(command, title) => openTab({ command, title })} />}
             {view === "agents" && <AgentsView projects={projects ?? []} onOpenTerminal={(cwd) => openTab({ cwd })}
               onOpenProviders={() => { setSettingsTab("providers"); setSettingsOpen(true); }} />}
+            {view === "board" && <BoardView projects={projects ?? []} />}
             {view === "logs" && <LogsView containers={containers} onOpen={openLogs} />}
 
           </div>

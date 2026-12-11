@@ -499,7 +499,7 @@ function ProfileTab({ agent, projects, onDeleted }: { agent: Agent; projects: st
   const kind = d.pick.startsWith("kind:") ? d.pick.slice(5) : (accounts ?? []).find((a) => a.id === d.pick.slice(3))?.kind ?? "claude";
   const EDITABLE = ["name", "color", "avatarSeed", "instructions", "cwd", "pick", "model", "mode"] as const;
   const dirty = EDITABLE.some((k) => d[k] !== agent[k]);
-  const save = () => { saveAgent({ ...agent, ...d, routines: agent.routines, memories: agent.memories, memoryOn: agent.memoryOn, name: d.name.trim() || agent.name }); setSaved(true); window.setTimeout(() => setSaved(false), 1600); };
+  const save = () => { saveAgent({ ...agent, ...d, routines: agent.routines, memories: agent.memories, memoryOn: agent.memoryOn, boardAuto: agent.boardAuto, name: d.name.trim() || agent.name }); setSaved(true); window.setTimeout(() => setSaved(false), 1600); };
   const allProjects = d.cwd && !projects.includes(d.cwd) ? [d.cwd, ...projects] : projects;
 
   return (
@@ -536,6 +536,10 @@ function ProfileTab({ agent, projects, onDeleted }: { agent: Agent; projects: st
         </Pill>
       </div>
       {d.mode === "bypassPermissions" && <p className="ag-warn">{t("agents.fullWarn")}</p>}
+      <label className="agv-check">
+        <span className="switch"><input type="checkbox" checked={!!agent.boardAuto} onChange={(e) => patchAgent(agent.id, { boardAuto: e.target.checked })} /><span /></span>
+        <span><strong>{t("board.autoTake")}</strong><small>{t("board.autoTakeHint")}</small></span>
+      </label>
       <p className="ac-hint">{t("agents.profileHint")}</p>
       <div className="ag-actions">
         {confirm

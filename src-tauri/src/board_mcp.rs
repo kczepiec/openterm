@@ -23,7 +23,22 @@ pub struct BoardMcpState {
     pending: Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>,
     /// Open approval questions by request id.
     approvals: Mutex<HashMap<String, Pending>>,
+    /// Open `team_ask` questions by request id.
+    asks: Mutex<HashMap<String, PendingAsk>>,
+    /// Asks made so far this turn: token -> member id -> count.
+    rounds: Mutex<HashMap<String, HashMap<String, u32>>>,
 }
+
+/// A `team_ask` waiting for a member's reply; `tx` gets the reply text.
+pub struct PendingAsk {
+    token: String,
+    tx: oneshot::Sender<String>,
+}
+
+/// All asks one orchestrator turn may make, whatever the members.
+const TEAM_MAX_ASKS: u32 = 12;
+/// Longest reply handed back to the orchestrator, in characters.
+const ANSWER_MAX_CHARS: usize = 8_000;
 
 /// An approval question waiting for the user; `tx` gets the decision and the reason.
 pub struct Pending {
@@ -43,6 +58,26 @@ pub struct BoardRun {
     pub agent_name: String,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Set for a team's orchestrator: the members it may ask.
+    #[serde(default)]
+    pub team: Option<Team>,
+    /// A turn in a group thread; set by the backend from the turn's team role, never by the page.
+    #[serde(skip)]
+    pub group: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Team {
+    pub members: Vec<TeamMember>,
+    pub max_rounds: u32,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMember {
+    pub agent_id: String,
+    pub name: String,
 }
 
 pub fn init(app: &AppHandle) {
@@ -73,6 +108,9 @@ impl Drop for Access {
         for request in drop_pending_for(&self.token, &mut map) {
             let _ = self.app.emit("approval-closed", json!({ "request": request, "chatId": chats.get(&request) }));
         }
+        drop(map);
+        drop_asks_for(&self.token, &mut st.asks.lock().unwrap());
+        st.rounds.lock().unwrap().remove(&self.token);
     }
 }
 
@@ -104,6 +142,38 @@ fn drop_all(map: &mut HashMap<String, Pending>) -> Vec<String> {
         }
     }
     ids
+}
+
+/// Removes the asks of one turn and answers each "stopped"; returns their request ids.
+fn drop_asks_for(token: &str, map: &mut HashMap<String, PendingAsk>) -> Vec<String> {
+    let ids: Vec<String> = map.iter().filter(|(_, p)| p.token == token).map(|(r, _)| r.clone()).collect();
+    for id in &ids {
+        if let Some(p) = map.remove(id) {
+            let _ = p.tx.send("stopped".into());
+        }
+    }
+    ids
+}
+
+/// Counts one ask of a member; `Err` is the text the orchestrator gets when a limit is reached.
+fn count_round(rounds: &mut HashMap<String, u32>, agent_id: &str, max_rounds: u32) -> Result<(), String> {
+    if rounds.get(agent_id).copied().unwrap_or(0) >= max_rounds {
+        return Err("Round limit reached for this member; finish with what you have.".into());
+    }
+    if rounds.values().sum::<u32>() >= TEAM_MAX_ASKS {
+        return Err(format!("The team has used its {TEAM_MAX_ASKS} asks for this message; finish with what you have."));
+    }
+    *rounds.entry(agent_id.to_string()).or_insert(0) += 1;
+    Ok(())
+}
+
+/// A member's reply as the orchestrator reads it: long ones are cut.
+fn cut_answer(text: &str) -> String {
+    if text.chars().count() <= ANSWER_MAX_CHARS {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(ANSWER_MAX_CHARS).collect();
+    format!("{head}\n\n(cut; the full reply is in the thread)")
 }
 
 /// Logs a decision exactly once, as "stopped" if the wait never finished (the CLI dropped the call).
@@ -158,6 +228,27 @@ pub fn approval_reset(app: AppHandle) {
     drop_all(&mut app.state::<BoardMcpState>().approvals.lock().unwrap());
 }
 
+/// A member's reply to a `team-ask`.
+#[tauri::command]
+pub fn team_reply(app: AppHandle, request: String, text: String) {
+    if let Some(p) = app.state::<BoardMcpState>().asks.lock().unwrap().remove(&request) {
+        let _ = p.tx.send(text);
+    }
+}
+
+/// Called when the page loads: asks from before a reload can no longer be answered, and team turns
+/// from before it are stopped.
+#[tauri::command]
+pub fn team_reset(app: AppHandle) {
+    // team turns from before the reload: nothing shows them any more, and one may be an editor
+    crate::providers::cancel_team_runs();
+    let st = app.state::<BoardMcpState>();
+    let mut map = st.asks.lock().unwrap();
+    for (_, p) in map.drain() {
+        let _ = p.tx.send("stopped".into());
+    }
+}
+
 /// The page's answer to a `board-tool` event.
 #[tauri::command]
 pub fn board_tool_reply(app: AppHandle, request: String, ok: bool, text: String) {
@@ -199,9 +290,9 @@ async fn handle(State(app): State<AppHandle>, headers: HeaderMap, body: String) 
 const INSTRUCTIONS: &str = "The OpenTerm board is a kanban shared by the user and their agents. \
 Use these tools to see it, to propose cards (the user adds or skips each one), to take a card into a new task of yours and to move cards.";
 
-fn tools() -> Value {
+fn tools(team: bool) -> Value {
     let t = |name: &str, desc: &str, props: Value, req: &[&str]| json!({ "name": name, "description": desc, "inputSchema": { "type": "object", "properties": props, "required": req } });
-    json!([
+    let mut list = json!([
         t("board_list", "Lists the open cards on the OpenTerm board: id, title, column, who it is for, project and Jira key.", json!({}), &[]),
         t("board_add_card", "Proposes a new card for the OpenTerm board. The user sees it in this chat and adds it or skips it, so tell them you proposed it. Use it when the user asks for a task or card on the board, or for work worth tracking.",
           json!({ "title": { "type": "string", "description": "Short title" }, "description": { "type": "string", "description": "What needs doing, what done looks like" }, "for": { "type": "string", "description": "Name of the agent the card is for; leave out for anybody" } }), &["title"]),
@@ -210,7 +301,12 @@ fn tools() -> Value {
           json!({ "tool_name": { "type": "string" }, "input": { "type": "object" }, "tool_use_id": { "type": "string" } }), &["tool_name", "input"]),
         t("board_move_card", "Moves a card to another column: review when the user should check it, done when nothing is left.",
           json!({ "id": { "type": "string" }, "column": { "type": "string", "enum": ["todo", "doing", "review", "done"] } }), &["id", "column"]),
-    ])
+    ]);
+    if team {
+        list.as_array_mut().unwrap().push(t("team_ask", &format!("Asks one member of your team to do a task and waits for the reply. Each member can be asked at most as many times as the team's round limit, and the whole team at most {TEAM_MAX_ASKS} times per user message."),
+            json!({ "agent": { "type": "string", "description": "Name of the team member" }, "task": { "type": "string", "description": "What the member should do, with the context it needs" } }), &["agent", "task"]));
+    }
+    list
 }
 
 async fn dispatch(app: &AppHandle, run: &BoardRun, token: &str, msg: Value) -> Option<Value> {
@@ -225,13 +321,19 @@ async fn dispatch(app: &AppHandle, run: &BoardRun, token: &str, msg: Value) -> O
             "instructions": INSTRUCTIONS,
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools() }),
+        "tools/list" => json!({ "tools": tools(run.team.is_some()) }),
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             if name == "approve" {
                 // exactly one text block and no structuredContent, or Claude refuses the answer
                 json!({ "content": [{ "type": "text", "text": approve(app, run, token, &args).await }] })
+            } else if name == "team_ask" {
+                let (text, is_error) = match team_ask(app, run, token, &args).await {
+                    Ok(t) => (t, false),
+                    Err(e) => (e, true),
+                };
+                json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
             } else {
                 match ask_page(app, run, &name, args).await {
                     Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
@@ -286,9 +388,54 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     approve_answer(&decision, &input, reason.as_deref())
 }
 
+/// An orchestrator's question to a team member: shown to the page, which runs the member and sends
+/// the reply back (`team_reply`). Like `approve` it has no time limit and ends with the turn.
+async fn team_ask(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> Result<String, String> {
+    let Some(team) = &run.team else { return Err("team_ask is only for a team's orchestrator.".into()) };
+    let agent = args.get("agent").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let Some(member) = member(team, agent) else {
+        let names: Vec<&str> = team.members.iter().map(|m| m.name.as_str()).collect();
+        return Err(format!("{agent} is not in this team. Members: {}.", names.join(", ")));
+    };
+    let st = app.state::<BoardMcpState>();
+    count_round(st.rounds.lock().unwrap().entry(token.to_string()).or_default(), &member.agent_id, team.max_rounds)?;
+    let request = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    st.asks.lock().unwrap().insert(request.clone(), PendingAsk { token: token.into(), tx });
+    // dropped mid-wait (the CLI hung up): forget the ask
+    let mut forget = {
+        let (app, request) = (app.clone(), request.clone());
+        LogOnDrop::new(move |_: &str| {
+            app.state::<BoardMcpState>().asks.lock().unwrap().remove(&request);
+        })
+    };
+    let reply = match app.emit("team-ask", json!({ "request": request, "chatId": run.chat_id, "agentId": member.agent_id, "task": task })) {
+        Ok(()) => rx.await.unwrap_or_else(|_| "stopped".into()),
+        Err(_) => "stopped".into(),
+    };
+    forget.finish("");
+    Ok(cut_answer(&reply))
+}
+
+/// The team member an orchestrator names, ignoring case and spaces around either name.
+fn member<'a>(team: &'a Team, agent: &str) -> Option<&'a TeamMember> {
+    let agent = agent.trim();
+    team.members.iter().find(|m| m.name.trim().eq_ignore_ascii_case(agent))
+}
+
+/// Why a board tool is refused for this turn: in a group, taking a card would start an editing task
+/// beside the team's one editor.
+fn refused(run: &BoardRun, name: &str) -> Option<String> {
+    (run.group && name == "board_take_card").then(|| "Cards can't be taken in a team thread: a card starts a task that edits files, and only the team's editor edits. Propose or move cards instead.".to_string())
+}
+
 async fn ask_page(app: &AppHandle, run: &BoardRun, name: &str, args: Value) -> Result<String, String> {
     if !matches!(name, "board_list" | "board_add_card" | "board_take_card" | "board_move_card") {
         return Err(format!("unknown tool: {name}"));
+    }
+    if let Some(why) = refused(run, name) {
+        return Err(why);
     }
     let request = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
@@ -364,5 +511,61 @@ mod tests {
         assert_eq!(gone, vec!["r1".to_string(), "r3".to_string()]);
         assert!(map.contains_key("r2"));
         assert_eq!(rxs.remove(0).try_recv().unwrap().0, "stopped");
+    }
+
+    #[test]
+    fn rounds_are_limited_per_member_and_in_total() {
+        let mut r = HashMap::new();
+        for _ in 0..3 { assert!(count_round(&mut r, "a", 3).is_ok()); }
+        assert_eq!(count_round(&mut r, "a", 3).unwrap_err(), "Round limit reached for this member; finish with what you have.");
+        let mut t = HashMap::new();
+        for i in 0..12 { assert!(count_round(&mut t, &format!("m{}", i % 6), 3).is_ok()); }
+        assert_eq!(count_round(&mut t, "m0", 3).unwrap_err(), "The team has used its 12 asks for this message; finish with what you have.");
+    }
+
+    #[test]
+    fn long_answers_are_cut() {
+        let s = cut_answer(&"x".repeat(50_000));
+        assert!(s.starts_with(&"x".repeat(8_000)) && s.ends_with("(cut; the full reply is in the thread)"));
+        assert_eq!(cut_answer("short"), "short");
+    }
+
+    #[test]
+    fn team_ask_is_only_listed_for_orchestrators() {
+        assert!(!tools(false).to_string().contains("team_ask"));
+        assert!(tools(true).to_string().contains("team_ask"));
+    }
+
+    fn run(group: bool) -> BoardRun {
+        BoardRun { agent_id: "a".into(), chat_id: "c".into(), agent_name: "A".into(), cwd: None, team: None, group }
+    }
+
+    #[test]
+    fn group_turns_cannot_take_cards() {
+        let err = refused(&run(true), "board_take_card").expect("refused in a group turn");
+        assert!(err.contains("team"));
+        assert!(refused(&run(true), "board_list").is_none());
+        assert!(refused(&run(false), "board_take_card").is_none());
+    }
+
+    #[test]
+    fn members_match_by_trimmed_name() {
+        let team = Team { members: vec![TeamMember { agent_id: "c".into(), name: "Coder ".into() }], max_rounds: 3 };
+        assert_eq!(member(&team, " coder").map(|m| m.agent_id.as_str()), Some("c"));
+        assert!(member(&team, "Cod").is_none());
+    }
+
+    #[test]
+    fn asks_drop_with_their_turn() {
+        let mut map = HashMap::new();
+        let mut rxs = vec![];
+        for (req, tok) in [("r1", "t1"), ("r2", "t2")] {
+            let (tx, rx) = oneshot::channel();
+            rxs.push(rx);
+            map.insert(req.to_string(), PendingAsk { token: tok.into(), tx });
+        }
+        assert_eq!(drop_asks_for("t1", &mut map), vec!["r1".to_string()]);
+        assert!(map.contains_key("r2"));
+        assert_eq!(rxs.remove(0).try_recv().unwrap(), "stopped");
     }
 }

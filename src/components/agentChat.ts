@@ -24,12 +24,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
+import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
 export type ChatItem =
   | { role: "user"; text: string; files?: string[] }
-  | { role: "agent"; text: string }
+  /** `agentId` names the speaker in a group thread. */
+  | { role: "agent"; text: string; agentId?: string }
+  /** The orchestrator hands a task to a member (agent ids). */
+  | { role: "handoff"; from: string; to: string; task: string }
   | { role: "tool"; name: string }
   | { role: "memory"; text: string }
   /** Old board notes, kept so threads saved before card items still show them. */
@@ -96,6 +100,10 @@ export type Chat = {
   archived?: number;
   /** "Always allow" patterns of a thread with no agent. */
   allow?: string[];
+  /** A team thread: the group it belongs to. `agentId` is unset. */
+  groupId?: string;
+  /** A team thread's CLI conversation per agent, created on the agent's first turn. `account` is the one that answered first. */
+  sessions?: Record<string, { id: string; started: boolean; account?: string }>;
 };
 
 export type Frequency = "hour" | "day" | "weekday" | "week";
@@ -185,6 +193,7 @@ export const COLORS = ["#7c8cf8", "#d97757", "#4fb286", "#e0a93b", "#c26bd1", "#
 const CHATS_KEY = "openterm.chats";
 const AGENTS_KEY = "openterm.agents.v1";
 const BOARD_KEY = "openterm.board.v1";
+const GROUPS_KEY = "openterm.groups.v1";
 const MAX_CARDS = 300;
 /** Open cards listed in an agent's instructions. */
 const BOARD_IN_PROMPT = 40;
@@ -203,6 +212,7 @@ function load<T>(key: string, fallback: T): T {
 let chats: Chat[] = closeStale(load<Chat[]>(CHATS_KEY, []));
 let agents: Agent[] = (load<Agent[] | null>(AGENTS_KEY, null) ?? migrate()).map(upgrade);
 let cards: Card[] = load<Card[]>(BOARD_KEY, []);
+let groups: Group[] = load<Group[]>(GROUPS_KEY, []);
 
 /** Older agents kept memory as one text; it becomes a list of facts. */
 function upgrade(a: Agent & { memory?: string }): Agent {
@@ -212,7 +222,10 @@ function upgrade(a: Agent & { memory?: string }): Agent {
   const { memory: _old, ...rest } = a;
   return { ...rest, memories };
 }
+/** Cancel functions of running turns: by chat id, and by `${chatId}:${agentId}` in team threads. */
 const running = new Map<string, () => void>();
+/** A thread has a turn running; in a team thread, any agent's. */
+const busy = (chatId: string) => running.has(chatId) || [...running.keys()].some((k) => k.startsWith(`${chatId}:`));
 const subs = new Set<() => void>();
 
 /** First run of the agents model: older chats move to a default agent so nothing is lost. */
@@ -238,6 +251,7 @@ function commit() {
   try { localStorage.setItem(CHATS_KEY, JSON.stringify(chats)); } catch { /* full: keep in memory */ }
   try { localStorage.setItem(AGENTS_KEY, JSON.stringify(agents)); } catch { /* ignore */ }
   try { localStorage.setItem(BOARD_KEY, JSON.stringify(cards)); } catch { /* ignore */ }
+  try { localStorage.setItem(GROUPS_KEY, JSON.stringify(groups)); } catch { /* ignore */ }
   subs.forEach((f) => f());
 }
 
@@ -257,7 +271,7 @@ export function useAgents() {
     subs.add(f);
     return () => { subs.delete(f); };
   }, []);
-  return { agents, chats, cards, library, isRunning: (id: string) => running.has(id) };
+  return { agents, chats, cards, groups, library, isRunning: busy };
 }
 
 // ---------- agents ----------
@@ -288,16 +302,19 @@ export function patchAgent(id: string, patch: Partial<Agent>) {
 
 export function removeAgent(id: string) {
   chats.filter((c) => c.agentId === id).forEach((c) => running.get(c.id)?.());
+  [...running].filter(([k]) => k.endsWith(`:${id}`)).forEach(([, stop]) => stop());
   chats = chats.filter((c) => c.agentId !== id);
   agents = agents.filter((a) => a.id !== id);
   // its cards go back to anybody; a card it was working on waits again
   cards = cards.map((c) => (c.agentId === id ? { ...c, agentId: undefined, thread: undefined, column: c.column === "doing" ? "todo" : c.column } : c));
   commit();
+  // its waiting team turns are answered now, not when another turn ends
+  pump();
 }
 
 export function threadStatus(c: Chat): "waiting" | "running" | "queued" | "failed" | "done" | "idle" {
   if (c.items.some((i) => i.role === "approval" && i.state === "pending")) return "waiting";
-  if (running.has(c.id)) return "running";
+  if (busy(c.id)) return "running";
   if (c.pending !== undefined) return "queued";
   const last = [...c.items].reverse().find((i) => i.role !== "memory" && i.role !== "board" && i.role !== "card" && i.role !== "approval");
   if (!last || last.role === "user") return "idle";
@@ -308,7 +325,7 @@ export type Mood = "idle" | "working" | "waiting" | "error";
 
 /** How the agent is doing, for its mascot: working beats waiting beats a failed last thread. */
 export function agentMood(agentId: string, list: Chat[] = chats): Mood {
-  const own = list.filter((c) => c.agentId === agentId && !c.archived);
+  const own = list.filter((c) => c.agentId === agentId && !c.groupId && !c.archived);
   const asking = waitingChats(own);
   if (own.some((c) => running.has(c.id) && !asking.has(c.id))) return "working";
   if (asking.size || own.some((c) => c.pending !== undefined)) return "waiting";
@@ -318,7 +335,7 @@ export function agentMood(agentId: string, list: Chat[] = chats): Mood {
 
 /** The agent's main conversation, created on first use. */
 export function mainThread(agentId: string): string {
-  const found = chats.find((c) => c.agentId === agentId && !c.task);
+  const found = chats.find((c) => c.agentId === agentId && !c.task && !c.groupId);
   if (found) return found.id;
   return newThread(agentId, {});
 }
@@ -337,7 +354,7 @@ function newThread(agentId: string, extra: Partial<Chat>): string {
 /** Task threads holding a slot: running and not waiting on a question (a question frees the slot). */
 const busyTasks = (agentId: string) => {
   const asking = waitingChats(chats);
-  return chats.filter((c) => c.agentId === agentId && c.task && running.has(c.id) && !asking.has(c.id)).length;
+  return chats.filter((c) => c.agentId === agentId && c.task && !c.groupId && running.has(c.id) && !asking.has(c.id)).length;
 };
 
 /** Starts a task thread for the agent, or queues it when the agent already runs TASK_LIMIT tasks. */
@@ -392,12 +409,14 @@ export function removeMemory(agentId: string, memoryId: string) {
 
 export function removeChat(id: string) {
   running.get(id)?.();
+  stopGroup(id);
   chats = chats.filter((c) => c.id !== id);
   commit();
 }
 
 export function stopChat(id: string) {
   running.get(id)?.();
+  stopGroup(id);
   const c = chats.find((x) => x.id === id);
   if (c?.pending !== undefined) update(id, (x) => ({ ...x, pending: undefined, items: [...x.items, { role: "error", text: "Cancelled" }] }));
 }
@@ -499,7 +518,8 @@ function cardThreadEnded(threadId: string) {
 
 const COLUMN_NAME: Record<Column, string> = { todo: "to do", doing: "in progress", review: "review", done: "done" };
 
-function boardPrompt(a: Agent): string {
+/** The board as the agent sees it; `team` for a turn in a group thread, which may not take cards. */
+function boardPrompt(a: Agent, team: boolean): string {
   const name = (id?: string) => (id ? agents.find((x) => x.id === id)?.name ?? "?" : "anybody");
   const proj = (c: Card) => (c.project ? `, project ${c.project.split("/").filter(Boolean).pop()}` : "");
   const open = cards.filter((c) => c.column !== "done").sort((p, q) => q.updated - p.updated).slice(0, BOARD_IN_PROMPT);
@@ -508,29 +528,18 @@ function boardPrompt(a: Agent): string {
     open.length
       ? `Open cards:\n${open.map((c) => `- [${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${c.agentId === a.id ? "you" : name(c.agentId)}${proj(c)}${c.jira ? `, Jira ${c.jira.key}` : ""})`).join("\n")}`
       : "The board has no open cards.",
-    [
-      "You can add, take and move cards yourself with the openterm_board tools: board_add_card, board_take_card, board_move_card and board_list. When the user asks you to add a task or card to the board, call board_add_card. Never use another service's board (Vercel, Jira, Linear) or a tasks file for it unless the user names that service.",
-      "If the openterm_board tools are missing, write these tags in your reply instead; OpenTerm reads them, acts on them and hides them:",
-      "",
-      "- Add a card: write on its own line <card title=\"short title\" for=\"agent name\">what needs doing</card>. Leave out for= when anybody can do it. The card gets the project you are working in. Example: <card title=\"Fix the flaky SSH reconnect test\">Fails about 1 in 10 runs on CI.</card>",
-      "  The user sees each card you write as a proposal and decides whether it goes on the board, so propose a card only when it is worth tracking, and do not take it in the same reply.",
-      "- Start working on a card in a new task of yours: <take card=\"id\"/>",
-      "- Move a card: <move card=\"id\" to=\"todo|doing|review|done\"/>. Use review when the user should check it, done when nothing is left.",
-      "",
-      "Use the board for work that should be tracked or handed over, not for every step.",
-    ].join("\n"),
+    boardHowTo(team),
   ].join("\n\n");
 }
 
 const ATTR = /(\w+)="([^"]*)"/g;
 const attrs = (s: string) => Object.fromEntries([...s.matchAll(ATTR)].map((m) => [m[1].toLowerCase(), m[2]]));
 const CARD_TAG = /<card\b([^>]*)>([\s\S]*?)<\/card>/g;
-const TAKE_TAG = /<take\b([^>]*?)\/?>(?:<\/take>)?/g;
 const MOVE_TAG = /<move\b([^>]*?)\/?>(?:<\/move>)?/g;
 
 /** Reads <card>/<take>/<move> in a reply: cards become proposals for the user, takes and moves apply
- *  at once. Returns the reply without the tags and a chat item for each. */
-function applyBoard(agentId: string | undefined, text: string, project?: string): { text: string; items: CardItem[] } {
+ *  at once (takes not in a `team` turn). Returns the reply without the tags and a chat item for each. */
+function applyBoard(agentId: string | undefined, text: string, project?: string, team = false): { text: string; items: CardItem[] } {
   if (!agentId || !/<(card|take|move)\b/.test(text)) return { text, items: [] };
   const items: CardItem[] = [];
   for (const m of text.matchAll(CARD_TAG)) {
@@ -540,8 +549,7 @@ function applyBoard(agentId: string | undefined, text: string, project?: string)
     const title = (at.title ?? m[2].split("\n")[0]).trim().replace(/\s+/g, " ").slice(0, CARD_TITLE);
     if (title) items.push({ role: "card", act: "propose", title, body: (at.title ? m[2] : "").trim() || undefined, agentId: target?.id, project });
   }
-  for (const m of text.matchAll(TAKE_TAG)) {
-    const id = attrs(m[1]).card ?? "";
+  for (const id of takeIds(text, team)) {
     const card = cards.find((c) => c.id === id);
     if (card && takeCard(id, agentId)) items.push({ role: "card", act: "take", cardId: id, title: card.title });
   }
@@ -700,7 +708,7 @@ export function answerProposal(chatId: string, index: number, add: boolean) {
 }
 
 /** The agent's system instructions: who it is, its rules and what it remembers. */
-function systemPrompt(a: Agent): string {
+function systemPrompt(a: Agent, team = false): string {
   const parts = [`You are "${a.name}", an agent working in OpenTerm.`];
   if (a.instructions.trim()) parts.push(`Your instructions:\n${a.instructions.trim()}`);
   const skills = attached(a);
@@ -714,13 +722,14 @@ function systemPrompt(a: Agent): string {
     parts.push(a.memories.length
       ? `Your saved memories (${a.memories.length}):\n${a.memories.map((m) => `- ${m.text}`).join("\n")}`
       : "You have no saved memories yet.");
-    parts.push([
+    // team turns don't write memory, so they aren't told how
+    if (!team) parts.push([
       "To save a fact that will matter in later conversations (a preference, a decision, how this project works), write it on its own line as <remember>the fact</remember>.",
       `Keep each fact under ${MEMORY_TEXT} characters and self-contained. To drop a saved fact that is wrong or outdated, write <forget>its exact text</forget>.`,
       "Do not save secrets, passwords or tokens.",
     ].join(" "));
   }
-  parts.push(boardPrompt(a));
+  parts.push(boardPrompt(a, team));
   return parts.join("\n\n");
 }
 
@@ -811,6 +820,214 @@ function run(id: string, text: string, files: string[] = []) {
     if (chat.agentId) drain(chat.agentId);
     pickCards();
   });
+}
+
+// ---------- teams ----------
+// A group is a Claude orchestrator and members. A team thread keeps one CLI conversation per agent. The
+// user's message goes to the agent it starts with an @mention of, else to the orchestrator. The
+// orchestrator hands work out with the team_ask tool (board_mcp.rs): each ask comes here as `team-ask`,
+// runs as the member's turn in the same thread once mayStart allows it, and the member's last answer
+// goes back with team_reply. Team turns write no memory.
+
+/** A running orchestrator turn: the member turns started for it, and the names it was given. */
+type Lead = { members: Set<string>; names: Record<string, string> };
+/** The orchestrator turn running in each team thread. */
+const leads = new Map<string, Lead>();
+/** A turn waiting for mayStart; `request` is the team_ask it answers. */
+type Waiting = { chatId: string; agentId: string; prompt: string; lead?: Lead; request?: string };
+let waiting: Waiting[] = [];
+type TurnEnd = { answer: string; error?: string; stopped: boolean };
+
+export function saveGroup(g: Group) {
+  groups = groups.some((x) => x.id === g.id) ? groups.map((x) => (x.id === g.id ? g : x)) : [...groups, g];
+  commit();
+  // a member taken out of the group is answered at once; a changed role may let a waiting turn start
+  pump();
+}
+
+/** Removes the group and its threads. */
+export function deleteGroup(id: string) {
+  chats.filter((c) => c.groupId === id).forEach((c) => stopGroup(c.id));
+  chats = chats.filter((c) => c.groupId !== id);
+  groups = groups.filter((g) => g.id !== id);
+  commit();
+}
+
+export function newGroupChat(groupId: string): string {
+  const g = groups.find((x) => x.id === groupId)!;
+  const chat: Chat = {
+    id: crypto.randomUUID(), title: "", cwd: g.cwd, pick: "", account: null, accountName: null, mode: "default",
+    session: "", started: false, items: [], updated: Date.now(), groupId, sessions: {},
+  };
+  chats = [chat, ...chats];
+  commit();
+  return chat.id;
+}
+
+const groupOf = (chatId: string) => {
+  const chat = chats.find((c) => c.id === chatId);
+  return chat?.groupId ? groups.find((g) => g.id === chat.groupId) : undefined;
+};
+
+/** The agents with a turn running in any thread of the group: they share its folder. */
+function runningIn(g: Group): Set<string> {
+  const own = new Set(chats.filter((c) => c.groupId === g.id).map((c) => c.id));
+  const ids = [...running.keys()].filter((k) => own.has(k.slice(0, k.indexOf(":")))).map((k) => k.slice(k.indexOf(":") + 1));
+  return new Set(ids);
+}
+
+/** The user writes in a team thread: to the agent the message @mentions first, else the orchestrator. */
+export function sendGroup(chatId: string, text: string) {
+  const g = groupOf(chatId);
+  if (!g || !text.trim()) return;
+  const agentId = mentionTarget(text, g, agents) ?? g.orchestratorId;
+  if (running.has(`${chatId}:${agentId}`) || waiting.some((w) => w.chatId === chatId && w.agentId === agentId)) return;
+  update(chatId, (c) => ({
+    ...c, title: c.title || text.trim().split("\n")[0].slice(0, 80), archived: undefined,
+    items: [...c.items, { role: "user" as const, text: text.trim() }].slice(-MAX_ITEMS), updated: Date.now(),
+  }));
+  chats = [chats.find((c) => c.id === chatId)!, ...chats.filter((c) => c.id !== chatId)];
+  wait({ chatId, agentId, prompt: text.trim() });
+}
+
+function wait(w: Waiting) {
+  waiting = [...waiting, w];
+  pump();
+}
+
+/** Starts waiting turns in order; within a group, one that may not start yet holds back the ones after it. */
+function pump() {
+  const held = new Set<string>();
+  for (const w of waiting) {
+    const g = groupOf(w.chatId);
+    const agent = agents.find((a) => a.id === w.agentId);
+    if (!g || !agent || !teamRole(g, w.agentId)) {
+      waiting = waiting.filter((x) => x !== w);
+      const name = agent?.name ?? w.lead?.names[w.agentId] ?? "This agent";
+      // the orchestrator reads English; the user reads their own language
+      if (w.request) void invoke("team_reply", { request: w.request, text: `${name} is no longer in this group.` });
+      else if (chats.some((c) => c.id === w.chatId)) push(w.chatId, { role: "error", text: tr("agents.teamNotInGroup", { name }) });
+      continue;
+    }
+    if (held.has(g.id)) continue;
+    if (!mayStart(g, w.agentId, runningIn(g))) { held.add(g.id); continue; }
+    waiting = waiting.filter((x) => x !== w);
+    w.lead?.members.add(`${w.chatId}:${w.agentId}`);
+    const name = agent.name;
+    void groupTurn(w.chatId, w.agentId, w.prompt).then((end) => {
+      w.lead?.members.delete(`${w.chatId}:${w.agentId}`);
+      if (w.request) void invoke("team_reply", { request: w.request, text: memberReply(name, end) });
+    });
+  }
+}
+
+/** Runs one agent's turn in a team thread whose prompt is already in it. */
+function groupTurn(chatId: string, agentId: string, prompt: string): Promise<TurnEnd> {
+  const chat = chats.find((c) => c.id === chatId);
+  const g = groupOf(chatId);
+  const agent = agents.find((a) => a.id === agentId);
+  const role = g ? teamRole(g, agentId) : null;
+  if (!chat || !g || !agent || !role) return Promise.resolve({ answer: "", error: "This agent is no longer in this group.", stopped: false });
+  const key = `${chatId}:${agentId}`;
+  const session = chat.sessions?.[agentId] ?? { id: crypto.randomUUID(), started: false };
+  const setSession = (patch: Partial<typeof session>) =>
+    update(chatId, (c) => ({ ...c, sessions: { ...c.sessions, [agentId]: { ...(c.sessions?.[agentId] ?? session), ...patch } } }));
+  setSession({});
+  const [type, val] = agent.pick.split(":");
+  const cwd = g.cwd || workspaces.get(agent.id) || "";
+  // the answer is what this agent says after the last item that stays put (approvals and cards change)
+  const mark = [...chat.items].reverse().find((i) => i.role !== "approval" && i.role !== "card");
+  const members = g.members.flatMap((m) => {
+    const a = agents.find((x) => x.id === m.agentId);
+    return a ? [{ agentId: a.id, name: a.name }] : [];
+  });
+  const lead: Lead | undefined = role === "orchestrator" ? { members: new Set(), names: Object.fromEntries(members.map((m) => [m.agentId, m.name])) } : undefined;
+  if (lead) leads.set(chatId, lead);
+  let answered = false, error = "", stopped = false;
+  const say = (raw: string) => {
+    const { text, items } = applyBoard(agentId, raw, cwd || undefined, true);
+    if (text) push(chatId, { role: "agent", agentId, text });
+    items.forEach((it) => push(chatId, it));
+  };
+  const fail = (text: string) => { error = text; push(chatId, { role: "error", text }); };
+  const handle = runAgent({
+    prompt,
+    system: lead ? `${systemPrompt(agent, true)}\n\n${teamBrief(g, agents)}` : systemPrompt(agent, true),
+    skills: attached(agent).length > 0,
+    mcp: agent.mcp ?? [],
+    cwd,
+    permissionMode: agent.mode,
+    model: agent.model || undefined,
+    teamRole: role,
+    board: { agentId, chatId, agentName: agent.name, cwd: cwd || undefined, ...(lead ? { team: { members, maxRounds: g.maxRounds } } : {}) },
+    allow: [...(lead ? agent.allow ?? [] : g.allow), ...(chat.allow ?? [])],
+    providerId: session.account ?? (type === "id" ? val : undefined),
+    kind: session.account ? undefined : type === "kind" ? (val as Kind) : undefined,
+    sessionId: session.id,
+    resume: session.started,
+  }, (e) => {
+    switch (e.type) {
+      case "account": setSession({ account: e.id }); break;
+      case "session": setSession({ id: e.id }); break;
+      case "text": answered = true; say(e.text); setSession({ started: true }); break;
+      case "tool": push(chatId, { role: "tool", name: e.name }); setSession({ started: true }); break;
+      case "done":
+        setSession({ started: true });
+        if (e.is_error) fail(e.result);
+        else if (!answered && e.result.trim()) say(e.result);
+        break;
+      case "error": if (e.message === "Stopped") stopped = true; else fail(e.message); break;
+    }
+  });
+  running.set(key, () => { stopped = true; void handle.cancel(); });
+  commit();
+  return handle.done.catch((err) => { if (!stopped) fail(String(err)); }).then(() => {
+    running.delete(key);
+    if (lead) {
+      // nobody reads a member's answer once its orchestrator turn is over (Rust answered "stopped")
+      if (leads.get(chatId) === lead) leads.delete(chatId);
+      waiting = waiting.filter((w) => w.lead !== lead);
+      lead.members.forEach((k) => running.get(k)?.());
+    }
+    commit();
+    pump();
+    const items = chats.find((c) => c.id === chatId)?.items ?? [];
+    return { answer: answerAfter(items, agentId, mark), error: error || undefined, stopped };
+  });
+}
+
+/** The agents of a team thread with a turn running, and those waiting to start one. */
+export function teamTurns(chatId: string): { running: string[]; waiting: string[] } {
+  const pre = `${chatId}:`;
+  return {
+    running: [...running.keys()].filter((k) => k.startsWith(pre)).map((k) => k.slice(pre.length)),
+    waiting: waiting.filter((w) => w.chatId === chatId).map((w) => w.agentId),
+  };
+}
+
+/** Stops every turn of a team thread, and the ones waiting to start. */
+export function stopGroup(chatId: string) {
+  waiting = waiting.filter((w) => w.chatId !== chatId);
+  [...running].filter(([k]) => k.startsWith(`${chatId}:`)).forEach(([, stop]) => stop());
+}
+
+type TeamAsk = { request: string; chatId: string; agentId: string; task: string };
+
+/** Runs the orchestrators' asks as member turns. App starts it once. */
+export function startTeams() {
+  // asks open before a reload can't be answered any more
+  void invoke("team_reset").catch(() => {});
+  const un = listen<TeamAsk>("team-ask", ({ payload: e }) => {
+    const reply = (text: string) => void invoke("team_reply", { request: e.request, text });
+    const lead = leads.get(e.chatId);
+    const g = groupOf(e.chatId);
+    if (!lead || !g) { reply("The team thread is gone."); return; }
+    const agent = agents.find((a) => a.id === e.agentId);
+    if (!agent || !teamRole(g, e.agentId)) { reply(`${agent?.name ?? lead.names[e.agentId] ?? "This agent"} is no longer in this group.`); return; }
+    push(e.chatId, { role: "handoff", from: g.orchestratorId, to: e.agentId, task: e.task });
+    wait({ chatId: e.chatId, agentId: e.agentId, prompt: e.task, lead, request: e.request });
+  });
+  return () => { void un.then((f) => f()); };
 }
 
 /** Imports the background-queue tasks once, as task threads of the first agent. */

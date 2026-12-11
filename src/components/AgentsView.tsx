@@ -11,9 +11,10 @@ import { KINDS, useProviders } from "./Providers";
 import { AgentAvatar, ago, MODELS, MODES, Pill, ThreadView } from "./AgentsChat";
 import {
   addMemory, agentMood, archiveChat, loadSkills, type Skill, blankAgent, COLORS, importQueueTasks, mainThread, MEMORY_TEXT, nextRun, patchAgent, removeAgent, removeChat,
-  removeMemory, runRoutine, saveAgent, startTask, stopChat, TASK_LIMIT,
+  removeMemory, runRoutine, saveAgent, saveGroup, startTask, stopChat, TASK_LIMIT,
   threadStatus, useAgents, type Agent, type Chat, type Frequency, type Routine,
 } from "./agentChat";
+import { GroupFace, TeamView, useKindOf } from "./TeamView";
 import "./AgentsView.css";
 
 const TAB_LABEL = { tasks: "agents.tabTasks", routines: "agents.tabRoutines", memory: "agents.tabMemory", skills: "agents.tabSkills", connectors: "agents.tabConnectors", permissions: "agents.tabPermissions", profile: "agents.tabProfile" } as const;
@@ -39,7 +40,10 @@ function clock(ms: number) {
 
 export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }: Props) {
   const t = useT();
-  const { agents, chats, library, isRunning } = useAgents();
+  const { agents, chats, groups, library, isRunning } = useAgents();
+  const kindOf = useKindOf();
+  // a group is selected as "g:<id>"; its editor opens at once for a new group
+  const [editGroup, setEditGroup] = useState(false);
   const servers = useConnectors();
   const { list: accounts } = useProviders();
   const [sel, setSel] = useState(() => localStorage.getItem("openterm.agents.sel") ?? "");
@@ -53,12 +57,20 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [tab]);
+  const group = sel.startsWith("g:") ? groups.find((g) => `g:${g.id}` === sel) : undefined;
   const agent = agents.find((a) => a.id === sel) ?? agents[0];
 
   // the old background queue becomes task threads of the first agent, once
   useEffect(() => { invoke<Parameters<typeof importQueueTasks>[0]>("agent_tasks_list").then(importQueueTasks, () => {}); }, []);
 
-  const pick = (id: string, next?: Tab) => { setSel(id); if (next) open(next); localStorage.setItem("openterm.agents.sel", id); };
+  const pick = (id: string, next?: Tab) => { setSel(id); setEditGroup(false); if (next) open(next); localStorage.setItem("openterm.agents.sel", id); };
+  const createGroup = () => {
+    const lead = agents.find((a) => kindOf(a) === "claude");
+    const g = { id: crypto.randomUUID(), name: t("agents.newGroupName", { n: groups.length + 1 }), orchestratorId: lead?.id ?? "", members: [], maxRounds: 3, allow: [], cwd: projects[0] ?? "" };
+    saveGroup(g);
+    pick(`g:${g.id}`);
+    setEditGroup(true);
+  };
   const create = () => {
     const a = blankAgent(t("agents.newAgentName", { n: agents.length + 1 }), projects[0] ?? "", COLORS[agents.length % COLORS.length]);
     saveAgent(a);
@@ -77,6 +89,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
       <div className="ac agv">
         <aside className="ac-list">
           <button className="ac-new" title={t("agents.newAgent")} onClick={create}><Plus size={15} /> <span className="ac-new-label">{t("agents.newAgent")}</span></button>
+          <div className="agv-lists">
           <ul>
             {agents.map((a) => {
               const mine = chats.filter((c) => c.agentId === a.id);
@@ -88,7 +101,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
                 .map((c) => [...c.items].reverse().find((i) => i.role === "agent" || i.role === "error")).find(Boolean);
               const role = a.instructions.trim().split("\n")[0];
               return (
-                <li key={a.id} className={a.id === agent?.id ? "on" : ""}>
+                <li key={a.id} className={!group && a.id === agent?.id ? "on" : ""}>
                   <button className="ac-item agv-item" title={a.name} onClick={() => pick(a.id)}>
                     <span className="agv-item-face">
                       <AgentAvatar agent={a} size={46} mood={agentMood(a.id, chats)} />
@@ -111,9 +124,46 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
               );
             })}
           </ul>
+          <section className="tm-section" aria-label={t("agents.groups")}>
+            <div className="tm-section-head">
+              <span>{t("agents.groups")}</span>
+              <button className="icon-btn sm ghost" title={t("agents.newGroup")} aria-label={t("agents.newGroup")} onClick={createGroup}><Plus size={14} /></button>
+            </div>
+            {groups.length === 0 ? <p className="tm-section-empty">{t("agents.groupsEmpty")}</p> : (
+              <ul>
+                {groups.map((g) => {
+                  const mine = chats.filter((c) => c.groupId === g.id).sort((p, q) => q.updated - p.updated);
+                  const working = mine.some((c) => isRunning(c.id));
+                  const last = mine.map((c) => [...c.items].reverse().find((i) => i.role === "agent" || i.role === "error")).find(Boolean);
+                  const names = [g.orchestratorId, ...g.members.map((m) => m.agentId)].flatMap((id) => agents.filter((a) => a.id === id).map((a) => a.name));
+                  return (
+                    <li key={g.id} className={group?.id === g.id ? "on" : ""}>
+                      <button className="ac-item agv-item" title={g.name} onClick={() => pick(`g:${g.id}`)}>
+                        <span className="agv-item-face"><GroupFace group={g} agents={agents} working={working} /></span>
+                        <span className="agv-item-text">
+                          <span className="agv-item-top">
+                            <span className="agv-item-name">{g.name}</span>
+                            {mine[0]?.items.length ? <span className="agv-item-when">{clock(mine[0].updated)}</span> : null}
+                          </span>
+                          <span className="agv-item-last">
+                            {working && <i className="ac-live" />}
+                            <span>{last && "text" in last ? last.text.replace(/\s+/g, " ") : names.join(", ") || t("agents.teamNoMembers")}</span>
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+          </div>
         </aside>
 
-        {agent ? (
+        {group ? (
+          <TeamView key={group.id} group={group} agents={agents} chats={chats} isRunning={isRunning} projects={projects}
+            editing={editGroup} onEditing={setEditGroup} onDeleted={() => pick(agents[0]?.id ?? "")} />
+        ) : agent ? (
           <section className="ac-main">
             <header className="ac-head agv-head">
               <AgentAvatar agent={agent} size={38} mood={agentMood(agent.id, chats)} />

@@ -20,7 +20,7 @@
   - a member's answer to the orchestrator is cut at 8,000 characters, with the note `(cut; the full reply is in the thread)`;
   - a direct `@Member` message counts as a new user message, so the counters start fresh.
 - **Roles:**
-  - the orchestrator must be a Claude agent; it runs in `plan` mode with the board server;
+  - the orchestrator must be a Claude agent; it runs like a reader (default mode, no edits, approvals) with the board server and may call `team_ask`. Plan mode refuses MCP tools not marked read-only (found with the real CLI);
   - at most one member edits, in `acceptEdits`;
   - other Claude members run in `default` mode with `--disallowedTools Edit Write MultiEdit NotebookEdit`, and are allowed `base_allow` plus `Group.allow` (only patterns that pass `valid_pattern`);
   - Codex readers get the `read-only` sandbox; a Codex editor gets `workspace-write`.
@@ -67,14 +67,14 @@
 fn group_roles_set_modes_and_tools() {
     assert_eq!(group_mode("bypassPermissions", Some("editor")), "acceptEdits");
     assert_eq!(group_mode("acceptEdits", Some("reader")), "default");
-    assert_eq!(group_mode("acceptEdits", Some("orchestrator")), "plan");
+    assert_eq!(group_mode("acceptEdits", Some("orchestrator")), "default");
     assert_eq!(group_mode("bypassPermissions", None), "bypassPermissions");
     let r = claude_permission_args("default", true, &[], &["Bash(npm test:*)".into(), "Bash(rm:*)".into()], Some("reader"));
     let i = r.iter().position(|x| x == "--disallowedTools").expect("readers can't edit");
     assert_eq!(&r[i + 1..i + 5], ["Edit", "Write", "MultiEdit", "NotebookEdit"]);
     assert!(r.contains(&"Bash(npm test:*)".to_string()) && !r.contains(&"Bash(rm:*)".to_string()));
     assert!(r.contains(&"--permission-prompt-tool".to_string()));
-    let o = claude_permission_args("plan", true, &[], &[], Some("orchestrator"));
+    let o = claude_permission_args("default", true, &[], &[], Some("orchestrator"));
     assert!(o.contains(&"mcp__openterm_board__team_ask".to_string()));
     assert!(!claude_permission_args("default", true, &[], &[], Some("reader")).iter().any(|x| x.ends_with("team_ask")));
 }
@@ -88,12 +88,12 @@ fn codex_readers_are_read_only() {
 
 - [ ] **Step 2: Run** `cd src-tauri && cargo test --lib group_roles codex_readers`. Expected: compile error, because `group_mode` and the extra parameter don't exist yet.
 - [ ] **Step 3: Implement.**
-  - `group_mode`: editor → `acceptEdits`; reader → `default`; orchestrator → `plan`; `None` → `mode` unchanged.
+  - `group_mode`: editor → `acceptEdits`; reader → `default`; orchestrator → `default` (like a reader); `None` → `mode` unchanged.
   - In `run_turn`, use `group_mode` before building Claude or Codex arguments.
   - `codex_sandbox` must map a reader to `read-only`. Codex has no default-with-prompts, so pass the reader's effective sandbox explicitly rather than relying on `"default"`, which maps to `workspace-write`.
   - `claude_permission_args` with `Some("reader")` appends `--disallowedTools Edit Write MultiEdit NotebookEdit`.
   - With `Some("orchestrator")`, add `mcp__openterm_board__team_ask` to the allowed tools, together with `board_mcp::allowed_tools()`.
-  - Set `asks` for readers and editors. The orchestrator in `plan` doesn't ask.
+  - Set `asks` for readers and editors. The orchestrator runs like a reader: it asks, cannot edit, and also gets `team_ask`.
 - [ ] **Step 4: Run** `cargo test --lib`. Expected: all pass.
 - [ ] **Step 5: Commit** "Teams: group roles set mode, sandbox and tools".
 
@@ -269,7 +269,7 @@ fn team_ask_is_only_listed_for_orchestrators() {
 
 - [ ] **Step 1: Real CLI test.**
   - Run a stub `openterm_board` server that lists `team_ask` and answers a call after 70 s with "found 3 files".
-  - Run real `claude -p` with the orchestrator argv from `claude_permission_args("plan", true, &[], &[], Some("orchestrator"))` and a config with `"timeout": 86400000`, using the prompt "Ask the member Searcher to list the TypeScript files, then report what it said."
+  - Run real `claude -p` with the orchestrator argv from `claude_permission_args("default", true, &[], &[], Some("orchestrator"))` and a config with `"timeout": 86400000`, using the prompt "Ask the member Searcher to list the TypeScript files, then report what it said."
   - Expected: the stub logs a `team_ask` call with `agent: "Searcher"`, and the final text mentions "3 files".
 - [ ] **Step 2: Changelog.** Add an entry `added` under 0.2.19, or under a new version if 0.2.19 has been released by then: "Agent teams: an orchestrator hands work to members with their own models and roles…" (EN and PL).
 - [ ] **Step 3: Run** `cd src-tauri && cargo test --lib && cd .. && npm test && npm run build`. Expected: all pass.

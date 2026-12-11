@@ -30,8 +30,49 @@ function mockApproval(command: string, tool = "Bash") {
   return ask.request;
 }
 
+type Cb = { id: number };
+/** Preview only: open team asks per chat, and agent runs that a Stop ends. */
+const mockTeamAsks = new Map<string, string>();
+const mockRuns = new Map<string, () => void>();
+
+/** Preview only: the orchestrator of the first group thread hands `task` to the agent called `name`. Send the
+ *  lead a message first: an ask only counts while its turn runs. */
+function mockTeamAsk(name: string, task: string) {
+  const chats = JSON.parse(localStorage.getItem("openterm.chats") ?? "[]") as { id: string; groupId?: string }[];
+  const agents = JSON.parse(localStorage.getItem("openterm.agents.v1") ?? "[]") as { id: string; name: string }[];
+  const chat = chats.find((c) => c.groupId);
+  const agent = agents.find((a) => a.name.toLowerCase() === name.toLowerCase());
+  if (!chat) return "no group chat";
+  if (!agent) return "no such agent";
+  const request = crypto.randomUUID();
+  mockTeamAsks.set(request, chat.id);
+  void emit("team-ask", { request, chatId: chat.id, agentId: agent.id, task });
+  return request;
+}
+
+/** Preview only: a team turn. A member answers after a moment; the lead stays on while asks are open, at least 12 s. */
+function mockTeamRun(a: Record<string, unknown>) {
+  const ch = a.onEvent as Cb;
+  let idx = 0;
+  const send = (m: unknown) => (window as any).__TAURI_INTERNALS__.runCallback(ch.id, { message: m, index: idx++ });
+  const board = a.board as { chatId: string } | null;
+  const lead = a.teamRole === "orchestrator";
+  const start = Date.now();
+  return new Promise<null>((done) => {
+    let over = false;
+    const end = (m: unknown) => { if (over) return; over = true; window.clearInterval(tick); mockRuns.delete(a.runId as string); send(m); done(null); };
+    mockRuns.set(a.runId as string, () => end({ type: "error", message: "Stopped" }));
+    window.setTimeout(() => { if (!over) send({ type: "text", text: lead ? "On it. I'll split this between the team." : `Done: ${String(a.prompt).split("\n")[0]}` }); }, 700);
+    const tick = window.setInterval(() => {
+      const open = [...mockTeamAsks.values()].some((c) => c === board?.chatId);
+      if (lead ? Date.now() - start > 12000 && !open : Date.now() - start > 2500) end({ type: "done", result: "", is_error: false, cost_usd: 0, duration_ms: Date.now() - start });
+    }, 300);
+  });
+}
+
 export function installDevMock() {
   (window as unknown as { __approval: typeof mockApproval }).__approval = mockApproval;
+  (window as unknown as { __teamAsk: typeof mockTeamAsk }).__teamAsk = mockTeamAsk;
   // ?shot: skip onboarding so a fresh headless browser lands on the main view (README screenshots)
   if (location.search.includes("shot")) localStorage.setItem("openterm.onboarded", "true");
   mockWindows("main");
@@ -182,6 +223,10 @@ case "providers_list": return [
         if (q) mockAudit.unshift({ at: Math.floor(Date.now() / 1000), agent_id: q.agentId, agent: "", chat_id: q.chatId, tool: q.tool, input: q.input, risk: q.risk.level, decision: a.decision, reason: a.reason ?? null });
         return null;
       }
+      case "team_reset": mockTeamAsks.clear(); return null;
+      case "team_reply": mockTeamAsks.delete(a.request as string); return null;
+      case "agent_run": return a.teamRole ? mockTeamRun(a) : null;
+      case "agent_cancel": mockRuns.get(a.runId as string)?.(); return null;
       case "agent_audit_read": return mockAudit.filter((e) => !a.agentId || e.agent_id === a.agentId);
       case "mcp_status": case "mcp_configure":
         return { enabled: !!a.enabled, running: !!a.enabled, port: 47200, token: "openterm_demo", url: "http://127.0.0.1:47200/mcp", error: null };

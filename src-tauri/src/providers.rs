@@ -490,9 +490,35 @@ fn record_usage(app: &AppHandle, id: &str, usage: &Usage) {
     }
 }
 
-fn runs() -> &'static Mutex<HashMap<String, watch::Sender<bool>>> {
-    static R: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
+/// A running `agent_run` turn: its cancel switch, and whether it is a group (team) turn.
+struct Run {
+    cancel: watch::Sender<bool>,
+    team: bool,
+}
+
+type Runs = HashMap<String, Run>;
+
+fn runs() -> &'static Mutex<Runs> {
+    static R: OnceLock<Mutex<Runs>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cancels the team turns in `map`; returns how many.
+fn cancel_team(map: &Runs) -> usize {
+    let mut n = 0;
+    for r in map.values().filter(|r| r.team) {
+        let _ = r.cancel.send(true);
+        n += 1;
+    }
+    n
+}
+
+/// Stops every running team turn. A reload loses the page that tracked them, and an editor left
+/// running could edit beside the next one.
+pub fn cancel_team_runs() {
+    if let Ok(r) = runs().lock() {
+        cancel_team(&r);
+    }
 }
 
 /// Picks the account for a run: the most headroom when the kind is pooled (fewer running
@@ -694,7 +720,7 @@ pub async fn agent_run(
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
-    runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
+    runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), Run { cancel: tx, team: team_role.is_some() });
     let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
@@ -716,7 +742,7 @@ pub(crate) async fn run_turn(
     let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
     // the board tools, for this turn only; the token is dropped with `_board`
-    let _board = board.and_then(|b| crate::board_mcp::register(app, b));
+    let _board = board.and_then(|b| crate::board_mcp::register(app, crate::board_mcp::BoardRun { group: team_role.is_some(), ..b }));
     let board_ep = _board.as_ref().map(|a| (a.url.clone(), a.token.clone()));
     // removed when the turn ends
     let mut _mcp_file = None;
@@ -863,8 +889,8 @@ pub(crate) async fn run_turn(
 
 #[tauri::command]
 pub fn agent_cancel(run_id: String) -> Result<(), String> {
-    if let Some(tx) = runs().lock().map_err(|e| e.to_string())?.get(&run_id) {
-        let _ = tx.send(true);
+    if let Some(r) = runs().lock().map_err(|e| e.to_string())?.get(&run_id) {
+        let _ = r.cancel.send(true);
     }
     Ok(())
 }
@@ -927,11 +953,29 @@ mod tests {
         assert!(r.contains(&"--permission-prompt-tool".to_string()));
         let o = claude_permission_args("default", true, &[], &["Bash(npm test:*)".into()], Some("orchestrator"));
         assert!(o.contains(&"mcp__openterm_board__team_ask".to_string()));
+        assert!(!allowed(&o).contains(&"mcp__openterm_board__approve".to_string()), "approve is the prompt tool, never allowed outright");
         assert!(o.contains(&"--permission-prompt-tool".to_string()) && o.contains(&"Bash(npm test:*)".to_string()));
         let i = o.iter().position(|x| x == "--disallowedTools").expect("orchestrators can't edit");
         assert_eq!(&o[i + 1..i + 5], ["Edit", "Write", "MultiEdit", "NotebookEdit"]);
         assert_eq!(codex_sandbox("default", Some("orchestrator")), "read-only");
         assert!(!claude_permission_args("default", true, &[], &[], Some("reader")).iter().any(|x| x.ends_with("team_ask")));
+    }
+
+    #[test]
+    fn reset_cancels_only_team_runs() {
+        let mut map = Runs::new();
+        let (team_tx, team_rx) = watch::channel(false);
+        let (solo_tx, solo_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
+        map.insert("team".into(), Run { cancel: team_tx, team: true });
+        map.insert("solo".into(), Run { cancel: solo_tx, team: false });
+        map.insert("done".into(), Run { cancel: done_tx, team: true });
+        // a run that ended is gone from the registry, so reset can't reach it
+        map.remove("done");
+        assert_eq!(cancel_team(&map), 1);
+        assert!(*team_rx.borrow());
+        assert!(!*solo_rx.borrow());
+        assert!(!*done_rx.borrow());
     }
 
     #[test]

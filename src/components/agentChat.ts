@@ -24,7 +24,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
-import { answerAfter, mayStart, memberReply, mentionTarget, teamRole, type Group } from "./teamState";
+import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -518,7 +518,8 @@ function cardThreadEnded(threadId: string) {
 
 const COLUMN_NAME: Record<Column, string> = { todo: "to do", doing: "in progress", review: "review", done: "done" };
 
-function boardPrompt(a: Agent): string {
+/** The board as the agent sees it; `team` for a turn in a group thread, which may not take cards. */
+function boardPrompt(a: Agent, team: boolean): string {
   const name = (id?: string) => (id ? agents.find((x) => x.id === id)?.name ?? "?" : "anybody");
   const proj = (c: Card) => (c.project ? `, project ${c.project.split("/").filter(Boolean).pop()}` : "");
   const open = cards.filter((c) => c.column !== "done").sort((p, q) => q.updated - p.updated).slice(0, BOARD_IN_PROMPT);
@@ -527,29 +528,18 @@ function boardPrompt(a: Agent): string {
     open.length
       ? `Open cards:\n${open.map((c) => `- [${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${c.agentId === a.id ? "you" : name(c.agentId)}${proj(c)}${c.jira ? `, Jira ${c.jira.key}` : ""})`).join("\n")}`
       : "The board has no open cards.",
-    [
-      "You can add, take and move cards yourself with the openterm_board tools: board_add_card, board_take_card, board_move_card and board_list. When the user asks you to add a task or card to the board, call board_add_card. Never use another service's board (Vercel, Jira, Linear) or a tasks file for it unless the user names that service.",
-      "If the openterm_board tools are missing, write these tags in your reply instead; OpenTerm reads them, acts on them and hides them:",
-      "",
-      "- Add a card: write on its own line <card title=\"short title\" for=\"agent name\">what needs doing</card>. Leave out for= when anybody can do it. The card gets the project you are working in. Example: <card title=\"Fix the flaky SSH reconnect test\">Fails about 1 in 10 runs on CI.</card>",
-      "  The user sees each card you write as a proposal and decides whether it goes on the board, so propose a card only when it is worth tracking, and do not take it in the same reply.",
-      "- Start working on a card in a new task of yours: <take card=\"id\"/>",
-      "- Move a card: <move card=\"id\" to=\"todo|doing|review|done\"/>. Use review when the user should check it, done when nothing is left.",
-      "",
-      "Use the board for work that should be tracked or handed over, not for every step.",
-    ].join("\n"),
+    boardHowTo(team),
   ].join("\n\n");
 }
 
 const ATTR = /(\w+)="([^"]*)"/g;
 const attrs = (s: string) => Object.fromEntries([...s.matchAll(ATTR)].map((m) => [m[1].toLowerCase(), m[2]]));
 const CARD_TAG = /<card\b([^>]*)>([\s\S]*?)<\/card>/g;
-const TAKE_TAG = /<take\b([^>]*?)\/?>(?:<\/take>)?/g;
 const MOVE_TAG = /<move\b([^>]*?)\/?>(?:<\/move>)?/g;
 
 /** Reads <card>/<take>/<move> in a reply: cards become proposals for the user, takes and moves apply
- *  at once. Returns the reply without the tags and a chat item for each. */
-function applyBoard(agentId: string | undefined, text: string, project?: string): { text: string; items: CardItem[] } {
+ *  at once (takes not in a `team` turn). Returns the reply without the tags and a chat item for each. */
+function applyBoard(agentId: string | undefined, text: string, project?: string, team = false): { text: string; items: CardItem[] } {
   if (!agentId || !/<(card|take|move)\b/.test(text)) return { text, items: [] };
   const items: CardItem[] = [];
   for (const m of text.matchAll(CARD_TAG)) {
@@ -559,8 +549,7 @@ function applyBoard(agentId: string | undefined, text: string, project?: string)
     const title = (at.title ?? m[2].split("\n")[0]).trim().replace(/\s+/g, " ").slice(0, CARD_TITLE);
     if (title) items.push({ role: "card", act: "propose", title, body: (at.title ? m[2] : "").trim() || undefined, agentId: target?.id, project });
   }
-  for (const m of text.matchAll(TAKE_TAG)) {
-    const id = attrs(m[1]).card ?? "";
+  for (const id of takeIds(text, team)) {
     const card = cards.find((c) => c.id === id);
     if (card && takeCard(id, agentId)) items.push({ role: "card", act: "take", cardId: id, title: card.title });
   }
@@ -740,7 +729,7 @@ function systemPrompt(a: Agent, team = false): string {
       "Do not save secrets, passwords or tokens.",
     ].join(" "));
   }
-  parts.push(boardPrompt(a));
+  parts.push(boardPrompt(a, team));
   return parts.join("\n\n");
 }
 
@@ -887,19 +876,6 @@ function runningIn(g: Group): Set<string> {
   return new Set(ids);
 }
 
-function teamBrief(g: Group): string {
-  const list = g.members.flatMap((m) => {
-    const a = agents.find((x) => x.id === m.agentId);
-    return a ? [`${a.name} (${m.role.trim() || "member"}, model ${a.model || "default"}, edits files: ${m.edits ? "yes" : "no"})`] : [];
-  });
-  return [
-    `You lead a team. Members: ${list.join("; ")}.`,
-    "Hand work out with the team_ask tool; each member answers with its result.",
-    `At most ${g.maxRounds} asks per member and 12 in total for each user message.`,
-    "Members don't see each other; pass on what they need.",
-  ].join(" ");
-}
-
 /** The user writes in a team thread: to the agent the message @mentions first, else the orchestrator. */
 export function sendGroup(chatId: string, text: string) {
   const g = groupOf(chatId);
@@ -928,9 +904,9 @@ function pump() {
     if (!g || !agent || !teamRole(g, w.agentId)) {
       waiting = waiting.filter((x) => x !== w);
       const name = agent?.name ?? w.lead?.names[w.agentId] ?? "This agent";
-      const gone = `${name} is no longer in this group.`;
-      if (w.request) void invoke("team_reply", { request: w.request, text: gone });
-      else if (chats.some((c) => c.id === w.chatId)) push(w.chatId, { role: "error", text: gone });
+      // the orchestrator reads English; the user reads their own language
+      if (w.request) void invoke("team_reply", { request: w.request, text: `${name} is no longer in this group.` });
+      else if (chats.some((c) => c.id === w.chatId)) push(w.chatId, { role: "error", text: tr("agents.teamNotInGroup", { name }) });
       continue;
     }
     if (held.has(g.id)) continue;
@@ -969,14 +945,14 @@ function groupTurn(chatId: string, agentId: string, prompt: string): Promise<Tur
   if (lead) leads.set(chatId, lead);
   let answered = false, error = "", stopped = false;
   const say = (raw: string) => {
-    const { text, items } = applyBoard(agentId, raw, cwd || undefined);
+    const { text, items } = applyBoard(agentId, raw, cwd || undefined, true);
     if (text) push(chatId, { role: "agent", agentId, text });
     items.forEach((it) => push(chatId, it));
   };
   const fail = (text: string) => { error = text; push(chatId, { role: "error", text }); };
   const handle = runAgent({
     prompt,
-    system: lead ? `${systemPrompt(agent, true)}\n\n${teamBrief(g)}` : systemPrompt(agent, true),
+    system: lead ? `${systemPrompt(agent, true)}\n\n${teamBrief(g, agents)}` : systemPrompt(agent, true),
     skills: attached(agent).length > 0,
     mcp: agent.mcp ?? [],
     cwd,

@@ -61,6 +61,9 @@ pub struct BoardRun {
     /// Set for a team's orchestrator: the members it may ask.
     #[serde(default)]
     pub team: Option<Team>,
+    /// A turn in a group thread; set by the backend from the turn's team role, never by the page.
+    #[serde(skip)]
+    pub group: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -233,9 +236,12 @@ pub fn team_reply(app: AppHandle, request: String, text: String) {
     }
 }
 
-/// Called when the page loads: asks from before a reload can no longer be answered.
+/// Called when the page loads: asks from before a reload can no longer be answered, and team turns
+/// from before it are stopped.
 #[tauri::command]
 pub fn team_reset(app: AppHandle) {
+    // team turns from before the reload: nothing shows them any more, and one may be an editor
+    crate::providers::cancel_team_runs();
     let st = app.state::<BoardMcpState>();
     let mut map = st.asks.lock().unwrap();
     for (_, p) in map.drain() {
@@ -388,7 +394,7 @@ async fn team_ask(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) ->
     let Some(team) = &run.team else { return Err("team_ask is only for a team's orchestrator.".into()) };
     let agent = args.get("agent").and_then(|v| v.as_str()).unwrap_or("").trim();
     let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let Some(member) = team.members.iter().find(|m| m.name.eq_ignore_ascii_case(agent)) else {
+    let Some(member) = member(team, agent) else {
         let names: Vec<&str> = team.members.iter().map(|m| m.name.as_str()).collect();
         return Err(format!("{agent} is not in this team. Members: {}.", names.join(", ")));
     };
@@ -412,9 +418,24 @@ async fn team_ask(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) ->
     Ok(cut_answer(&reply))
 }
 
+/// The team member an orchestrator names, ignoring case and spaces around either name.
+fn member<'a>(team: &'a Team, agent: &str) -> Option<&'a TeamMember> {
+    let agent = agent.trim();
+    team.members.iter().find(|m| m.name.trim().eq_ignore_ascii_case(agent))
+}
+
+/// Why a board tool is refused for this turn: in a group, taking a card would start an editing task
+/// beside the team's one editor.
+fn refused(run: &BoardRun, name: &str) -> Option<String> {
+    (run.group && name == "board_take_card").then(|| "Cards can't be taken in a team thread: a card starts a task that edits files, and only the team's editor edits. Propose or move cards instead.".to_string())
+}
+
 async fn ask_page(app: &AppHandle, run: &BoardRun, name: &str, args: Value) -> Result<String, String> {
     if !matches!(name, "board_list" | "board_add_card" | "board_take_card" | "board_move_card") {
         return Err(format!("unknown tool: {name}"));
+    }
+    if let Some(why) = refused(run, name) {
+        return Err(why);
     }
     let request = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
@@ -513,6 +534,25 @@ mod tests {
     fn team_ask_is_only_listed_for_orchestrators() {
         assert!(!tools(false).to_string().contains("team_ask"));
         assert!(tools(true).to_string().contains("team_ask"));
+    }
+
+    fn run(group: bool) -> BoardRun {
+        BoardRun { agent_id: "a".into(), chat_id: "c".into(), agent_name: "A".into(), cwd: None, team: None, group }
+    }
+
+    #[test]
+    fn group_turns_cannot_take_cards() {
+        let err = refused(&run(true), "board_take_card").expect("refused in a group turn");
+        assert!(err.contains("team"));
+        assert!(refused(&run(true), "board_list").is_none());
+        assert!(refused(&run(false), "board_take_card").is_none());
+    }
+
+    #[test]
+    fn members_match_by_trimmed_name() {
+        let team = Team { members: vec![TeamMember { agent_id: "c".into(), name: "Coder ".into() }], max_rounds: 3 };
+        assert_eq!(member(&team, " coder").map(|m| m.agent_id.as_str()), Some("c"));
+        assert!(member(&team, "Cod").is_none());
     }
 
     #[test]

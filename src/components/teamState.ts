@@ -98,3 +98,48 @@ export function memberReply(name: string, end: { answer: string; error?: string;
   if (end.error) return end.error;
   return end.answer.trim() ? end.answer : `${name} gave no answer.`;
 }
+
+/** Asks an orchestrator may make in total for one user message; matches TEAM_MAX_ASKS in board_mcp.rs. */
+export const TEAM_MAX_ASKS = 12;
+
+/** What the orchestrator is told about its team, after its own system prompt. */
+export function teamBrief(g: Group, agents: Agent[]): string {
+  const list = g.members.flatMap((m) => {
+    const a = agents.find((x) => x.id === m.agentId);
+    return a ? [`${a.name} (${m.role.trim() || "member"}, model ${a.model || "default"}, edits files: ${m.edits ? "yes" : "no"})`] : [];
+  });
+  return [
+    `You lead a team. Members: ${list.join("; ")}.`,
+    "Hand work out with the team_ask tool; each member answers with its result.",
+    `At most ${g.maxRounds} asks per member and ${TEAM_MAX_ASKS} in total for each user message.`,
+    "Members don't see each other; pass on what they need.",
+  ].join(" ");
+}
+
+export const TAKE_TAG = /<take\b([^>]*?)\/?>(?:<\/take>)?/g;
+
+/** The card ids a reply's <take> tags ask for. None in a team turn: a card starts a task that edits
+ *  files, and in a team only the editor edits. */
+export function takeIds(text: string, team: boolean): string[] {
+  if (team) return [];
+  return [...text.matchAll(TAKE_TAG)].map((m) => /\bcard="([^"]*)"/i.exec(m[1])?.[1] ?? "").filter(Boolean);
+}
+
+/** How an agent uses the board. A team turn may add and move cards but never take one (see takeIds). */
+export function boardHowTo(team: boolean): string {
+  return [
+    team
+      ? "You can add and move cards yourself with the openterm_board tools: board_add_card, board_move_card and board_list. You can't take cards in this team thread. When the user asks you to add a task or card to the board, call board_add_card. Never use another service's board (Vercel, Jira, Linear) or a tasks file for it unless the user names that service."
+      : "You can add, take and move cards yourself with the openterm_board tools: board_add_card, board_take_card, board_move_card and board_list. When the user asks you to add a task or card to the board, call board_add_card. Never use another service's board (Vercel, Jira, Linear) or a tasks file for it unless the user names that service.",
+    "If the openterm_board tools are missing, write these tags in your reply instead; OpenTerm reads them, acts on them and hides them:",
+    "",
+    "- Add a card: write on its own line <card title=\"short title\" for=\"agent name\">what needs doing</card>. Leave out for= when anybody can do it. The card gets the project you are working in. Example: <card title=\"Fix the flaky SSH reconnect test\">Fails about 1 in 10 runs on CI.</card>",
+    team
+      ? "  The user sees each card you write as a proposal and decides whether it goes on the board, so propose a card only when it is worth tracking."
+      : "  The user sees each card you write as a proposal and decides whether it goes on the board, so propose a card only when it is worth tracking, and do not take it in the same reply.",
+    ...(team ? [] : ["- Start working on a card in a new task of yours: <take card=\"id\"/>"]),
+    "- Move a card: <move card=\"id\" to=\"todo|doing|review|done\"/>. Use review when the user should check it, done when nothing is left.",
+    "",
+    "Use the board for work that should be tracked or handed over, not for every step.",
+  ].join("\n");
+}

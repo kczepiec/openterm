@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ChatItem } from "./agentChat";
-import { answerAfter, lastAnswer, mayStart, memberReply, mentionTarget, mentions, teamRole, validateGroup, type Group } from "./teamState";
+import { answerAfter, boardHowTo, lastAnswer, mayStart, memberReply, mentionTarget, mentions, takeIds, TEAM_MAX_ASKS, teamBrief, teamRole, validateGroup, type Group } from "./teamState";
+import locales from "../locales/agents";
 
 const agent = (id: string, name: string, pick = "kind:claude"): Agent =>
   ({ id, name, color: "", instructions: "", cwd: "", pick, mode: "default", model: "", memoryOn: false, memories: [], routines: [], created: 0 });
@@ -114,5 +115,35 @@ describe("memberReply", () => {
   it("never replies empty", () => {
     expect(memberReply("Coder", { answer: "", stopped: false })).toBe("Coder gave no answer.");
     expect(memberReply("Coder", { answer: "  \n", stopped: false })).toBe("Coder gave no answer.");
+  });
+});
+
+describe("board in team turns", () => {
+  it("doesn't tell a team turn to take cards", () => {
+    expect(boardHowTo(false)).toContain("board_take_card");
+    expect(boardHowTo(false)).toContain("<take");
+    expect(boardHowTo(true)).not.toContain("board_take_card");
+    expect(boardHowTo(true)).not.toContain("<take");
+    expect(boardHowTo(true)).toContain("board_add_card");
+  });
+  it("ignores <take> tags in a team turn", () => {
+    const reply = 'Done. <take card="c1"/> and <take card="c2"></take>';
+    expect(takeIds(reply, false)).toEqual(["c1", "c2"]);
+    expect(takeIds(reply, true)).toEqual([]);
+  });
+});
+
+describe("teamBrief", () => {
+  it("states the shared ask limit", () => {
+    const brief = teamBrief(group(), agents);
+    expect(brief).toContain(`${TEAM_MAX_ASKS} in total`);
+    expect(brief).toContain("Coder (dev, model default, edits files: yes)");
+  });
+});
+
+describe("team locale strings", () => {
+  it("has the not-in-group error in English and Polish", () => {
+    expect(locales.en.teamNotInGroup).toContain("{name}");
+    expect(locales.pl.teamNotInGroup).toContain("{name}");
   });
 });

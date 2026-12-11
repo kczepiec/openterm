@@ -42,9 +42,9 @@ but inside OpenTerm and under OpenTerm's approval rules.
 
 - macOS, Tauri 2, React 19, TypeScript. Tauri's own webview on macOS is WKWebView, which has no CDP;
   this is why the browser is a separate Chromium process.
-- Do not edit `src-tauri/src/approval.rs`, `src/components/ApprovalBox.tsx` or the permission-mode
-  code until branch `agent-choices` is merged into main. Browser tools need no change there: they are
-  ordinary MCP tools that the CLI sends through the existing `approve` prompt tool.
+- Builds on main after `agent-choices` (395f74a): `auto` mode, "Always ask" list as ask rules,
+  `suggest_patterns`. Browser tools are ordinary MCP tools on the board server, so they reuse the
+  `approve` prompt tool and the approval box as they are.
 - Design: shadows and tones only (no borders, gradients or glows), monochrome lucide icons, glass and
   flat styles, light and dark themes. All repo text in English; UI strings through i18n.
 - Secrets never on argv; no GitHub Actions; releases only through `scripts/release.sh`.

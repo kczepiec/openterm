@@ -1,0 +1,442 @@
+//! Command approval for agent turns: risk labels for what an agent asks to do, the read-only
+//! patterns Claude may run without asking, the patterns a user may save with "Always allow", and
+//! the audit log of every decision. Nothing here allows anything: labels are shown, never acted on.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+use tauri::{AppHandle, Manager};
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Risk {
+    pub level: Level,
+    pub reasons: Vec<String>,
+    pub host: Option<String>,
+}
+
+/// Splits a shell command into its simple commands (on `;`, `&`, `&&`, `||`, `|` and newlines
+/// outside quotes) and each into words. The flag says whether the command was piped into.
+fn segments(cmd: &str) -> Vec<(Vec<String>, bool)> {
+    let mut out = vec![];
+    let (mut words, mut word, mut piped) = (vec![], String::new(), false);
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    let end_word = |words: &mut Vec<String>, word: &mut String| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), '\\') => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+            }
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+            }
+            (None, ' ' | '\t') => end_word(&mut words, &mut word),
+            (None, ';' | '\n' | '&' | '|') => {
+                end_word(&mut words, &mut word);
+                let double = chars.peek() == Some(&c);
+                if double {
+                    chars.next();
+                }
+                if !words.is_empty() {
+                    out.push((std::mem::take(&mut words), piped));
+                }
+                piped = c == '|' && !double;
+            }
+            (None, c) => word.push(c),
+        }
+    }
+    end_word(&mut words, &mut word);
+    if !words.is_empty() {
+        out.push((words, piped));
+    }
+    // leading VAR=value assignments are not the command
+    for (w, _) in out.iter_mut() {
+        while w.len() > 1 && w[0].contains('=') && !w[0].starts_with('-') {
+            w.remove(0);
+        }
+    }
+    out
+}
+
+fn base_name(w: &str) -> &str {
+    w.rsplit('/').next().unwrap_or(w)
+}
+
+/// The host of an `ssh`/`scp` command: its first argument that is not a flag (or a flag's value).
+fn ssh_host(words: &[String]) -> Option<String> {
+    let mut it = words.iter().skip(1);
+    while let Some(w) = it.next() {
+        if w.starts_with('-') {
+            // flags that take a value
+            if matches!(w.as_str(), "-p" | "-i" | "-l" | "-o" | "-F" | "-J" | "-P" | "-L" | "-R" | "-D" | "-b" | "-c" | "-E" | "-S" | "-W") {
+                it.next();
+            }
+            continue;
+        }
+        let host = w.rsplit('@').next().unwrap_or(w);
+        let host = host.split(':').next().unwrap_or(host);
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    None
+}
+
+fn bash_risk(cmd: &str) -> Risk {
+    let mut level = Level::Low;
+    let mut reasons: Vec<String> = vec![];
+    let mut host = None;
+    let mut add = |l: Level, why: &str, level: &mut Level| {
+        if l > *level {
+            *level = l;
+        }
+        if !reasons.iter().any(|r| r == why) {
+            reasons.push(why.to_string());
+        }
+    };
+    let lower = cmd.to_lowercase();
+    if ["drop table", "drop database", "drop schema", "truncate table", "truncate "].iter().any(|k| lower.contains(k)) && !lower.trim_start().starts_with("echo ") {
+        add(Level::High, "deletes data", &mut level);
+    }
+    for (words, piped) in segments(cmd) {
+        let first = base_name(&words[0]).to_string();
+        let has = |f: &str| words.iter().skip(1).any(|w| w == f);
+        let sub = words.get(1).map(|s| s.as_str()).unwrap_or("");
+        match first.as_str() {
+            "rm" | "rmdir" | "shred" | "unlink" => add(Level::High, "deletes files", &mut level),
+            "dd" | "mkfs" | "fdisk" | "diskutil" | "parted" => add(Level::High, "changes disks", &mut level),
+            "shutdown" | "reboot" | "halt" | "poweroff" => add(Level::High, "stops the machine", &mut level),
+            "kill" | "killall" | "pkill" => add(Level::High, "stops processes", &mut level),
+            "sudo" | "doas" | "su" => add(Level::High, "admin rights", &mut level),
+            "chmod" | "chown" if has("-R") => add(Level::High, "changes permissions", &mut level),
+            "sh" | "bash" | "zsh" | "fish" if piped => add(Level::High, "runs remote script", &mut level),
+            "git" => match sub {
+                "push" if has("--force") || has("-f") || has("--force-with-lease") => add(Level::High, "force push", &mut level),
+                "push" => add(Level::Medium, "pushes code", &mut level),
+                "reset" if has("--hard") => add(Level::High, "discards changes", &mut level),
+                "clean" => add(Level::High, "discards changes", &mut level),
+                "checkout" | "restore" if has("--") || has(".") => add(Level::Medium, "discards changes", &mut level),
+                _ => {}
+            },
+            "systemctl" | "service" | "launchctl" => add(Level::Medium, "restarts service", &mut level),
+            "brew" | "apt" | "apt-get" | "dnf" | "yum" | "pacman" | "pip" | "pip3" => add(Level::Medium, "installs packages", &mut level),
+            "npm" | "pnpm" | "yarn" if matches!(sub, "i" | "install" | "add" | "remove" | "uninstall" | "publish") => add(Level::Medium, "installs packages", &mut level),
+            "docker" | "podman" | "kubectl" | "helm" => add(Level::Medium, "changes containers", &mut level),
+            "ssh" | "scp" | "rsync" | "sftp" => {
+                add(Level::Medium, "remote host", &mut level);
+                if host.is_none() {
+                    host = ssh_host(&words);
+                }
+            }
+            _ => {}
+        }
+        // a redirect into an absolute path writes outside the project
+        let mut ws = words.iter().peekable();
+        while let Some(w) = ws.next() {
+            let target = if w == ">" || w == ">>" { ws.peek().map(|s| s.as_str()) } else { w.strip_prefix(">>").or_else(|| w.strip_prefix('>')) };
+            if let Some(t) = target {
+                if t.starts_with('/') && t != "/dev/null" {
+                    add(Level::High, "changes files", &mut level);
+                }
+            }
+        }
+    }
+    Risk { level, reasons, host }
+}
+
+pub fn classify(tool: &str, input: &Value) -> Risk {
+    let arg = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let plain = |level: Level, why: &str| Risk { level, reasons: if why.is_empty() { vec![] } else { vec![why.to_string()] }, host: None };
+    if tool == "Bash" {
+        return bash_risk(arg("command"));
+    }
+    if matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+        return plain(Level::Medium, "changes files");
+    }
+    if let Some(rest) = tool.strip_prefix("mcp__") {
+        let name = rest.rsplit("__").next().unwrap_or(rest);
+        return match name {
+            "exec" | "terminal_run" => bash_risk(arg("command")),
+            "terminal_send" => bash_risk(arg("text")),
+            "files_write" => plain(Level::Medium, "changes files"),
+            "proxmox_guest_action" | "proxmox_snapshot" | "proxmox_backup" | "docker_action" => plain(Level::Medium, "changes server"),
+            n if n.starts_with("ssh_") => Risk { level: Level::Medium, reasons: vec!["remote host".into()], host: input.get("name").or(input.get("host")).and_then(|v| v.as_str()).map(String::from) },
+            _ => plain(Level::Low, ""),
+        };
+    }
+    plain(Level::Low, "")
+}
+
+/// Commands whose first two words make the pattern (`git push`, `npm run`).
+const TWO_WORD: &[&str] = &["git", "docker", "podman", "systemctl", "npm", "pnpm", "yarn", "kubectl", "cargo", "brew", "go", "make"];
+/// Never saved as "Always allow": they would allow anything.
+const REFUSED: &[&str] = &["rm", "sudo", "doas", "su", "ssh", "scp", "sh", "bash", "zsh", "eval", "xargs", "env", "dd"];
+
+pub fn suggest_pattern(tool: &str, input: &Value, risk: &Risk) -> Option<String> {
+    if risk.level == Level::High || risk.host.is_some() {
+        return None;
+    }
+    let p = if tool == "Bash" {
+        let segs = segments(input.get("command")?.as_str()?);
+        let [(words, _)] = segs.as_slice() else { return None };
+        let first = base_name(&words[0]);
+        let head = match words.get(1) {
+            Some(second) if TWO_WORD.contains(&first) && !second.starts_with('-') => format!("{first} {second}"),
+            _ => first.to_string(),
+        };
+        format!("Bash({head}:*)")
+    } else {
+        tool.to_string()
+    };
+    valid_pattern(&p).then_some(p)
+}
+
+pub fn valid_pattern(p: &str) -> bool {
+    if p.contains(['\n', '\r']) {
+        return false;
+    }
+    if matches!(p, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+        return true;
+    }
+    let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if let Some(rest) = p.strip_prefix("mcp__") {
+        return match rest.split_once("__") {
+            Some((server, tool)) => name_ok(server) && name_ok(tool),
+            None => false,
+        };
+    }
+    let Some(inner) = p.strip_prefix("Bash(").and_then(|r| r.strip_suffix(":*)")) else { return false };
+    let first = inner.split(' ').next().unwrap_or("");
+    !inner.trim().is_empty()
+        && inner.chars().all(|c| c.is_ascii_alphanumeric() || " -_./".contains(c))
+        && !REFUSED.contains(&base_name(first))
+}
+
+/// Read-only tools of OpenTerm's own MCP server.
+pub const OPENTERM_READ_ONLY: &[&str] = &[
+    "terminal_list", "terminal_read", "ssh_list", "files_list", "files_read", "monitor_status", "history_search",
+    "proxmox_list", "proxmox_tasks", "automation_list", "automation_runs", "docker_list", "docker_logs", "git_status",
+    "ports_list", "system_info", "brew_installed", "brew_search",
+];
+
+/// What Claude may run without asking: read-only built-in tools and commands, and the read-only
+/// tools of any attached connector that is OpenTerm's own MCP server (`servers`: id and URL).
+pub fn base_allow(servers: &[(String, String)]) -> Vec<String> {
+    let mut v: Vec<String> = ["Read", "Glob", "Grep", "LS", "WebSearch", "TodoWrite"].iter().map(|s| s.to_string()).collect();
+    for c in [
+        "ls", "pwd", "cat", "head", "tail", "wc", "file", "stat", "du", "df", "which", "echo", "grep", "rg", "ps", "uptime", "whoami", "uname", "date",
+        "git status", "git diff", "git log", "git show", "git branch",
+    ] {
+        v.push(format!("Bash({c}:*)"));
+    }
+    for (id, url) in servers {
+        let own = ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| url.starts_with(p)) && url.ends_with("/mcp");
+        if own {
+            v.extend(OPENTERM_READ_ONLY.iter().map(|t| format!("mcp__{id}__{t}")));
+        }
+    }
+    v
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AuditEntry {
+    pub at: u64,
+    pub agent_id: String,
+    pub agent: String,
+    pub chat_id: String,
+    pub tool: String,
+    pub input: Value,
+    pub risk: Level,
+    pub decision: String,
+    pub reason: Option<String>,
+}
+
+const LOG: &str = "agent-audit.jsonl";
+const OLD: &str = "agent-audit.1.jsonl";
+
+fn append_to(dir: &Path, e: &AuditEntry, max: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(LOG);
+    if std::fs::metadata(&path).map(|m| m.len() >= max).unwrap_or(false) {
+        std::fs::rename(&path, dir.join(OLD))?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    writeln!(f, "{}", serde_json::to_string(e).map_err(std::io::Error::other)?)
+}
+
+fn read_from(dir: &Path, agent_id: Option<&str>, limit: usize) -> Vec<AuditEntry> {
+    let mut all: Vec<AuditEntry> = [OLD, LOG]
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+        .flat_map(|s| s.lines().filter_map(|l| serde_json::from_str::<AuditEntry>(l).ok()).collect::<Vec<_>>())
+        .filter(|e| agent_id.is_none_or(|a| e.agent_id == a))
+        .collect();
+    all.reverse();
+    all.truncate(limit);
+    all
+}
+
+/// The input as logged: long strings (file bodies) cut to 2 KB.
+pub fn trim_input(v: &Value) -> Value {
+    match v {
+        Value::String(s) if s.len() > 2048 => {
+            let mut end = 2048;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            Value::String(format!("{}…", &s[..end]))
+        }
+        Value::Array(a) => Value::Array(a.iter().map(trim_input).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), trim_input(v))).collect()),
+        v => v.clone(),
+    }
+}
+
+pub fn audit_append(app: &AppHandle, e: AuditEntry) {
+    if let Ok(dir) = app.path().app_config_dir() {
+        let _ = append_to(&dir, &e, 10 * 1024 * 1024);
+    }
+}
+
+/// The audit log, newest first; `agent_id` keeps one agent's entries.
+#[tauri::command]
+pub fn agent_audit_read(app: AppHandle, agent_id: Option<String>, limit: Option<usize>) -> Vec<AuditEntry> {
+    match app.path().app_config_dir() {
+        Ok(dir) => read_from(&dir, agent_id.as_deref(), limit.unwrap_or(500)),
+        Err(_) => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bash(c: &str) -> Risk {
+        classify("Bash", &json!({ "command": c }))
+    }
+    fn low() -> Risk {
+        Risk { level: Level::Low, reasons: vec![], host: None }
+    }
+
+    #[test]
+    fn rm_is_high() {
+        let r = bash("rm -rf build");
+        assert_eq!(r.level, Level::High);
+        assert!(r.reasons.iter().any(|x| x == "deletes files"));
+    }
+
+    #[test]
+    fn any_segment_counts() {
+        assert_eq!(bash("ls; rm -rf ~").level, Level::High);
+        assert_eq!(bash("echo hi && sudo reboot").level, Level::High);
+    }
+
+    #[test]
+    fn ssh_names_host() {
+        let r = bash("ssh prod-1 'systemctl restart api'");
+        assert!(r.level >= Level::Medium);
+        assert_eq!(r.host.as_deref(), Some("prod-1"));
+        assert_eq!(bash("ssh -p 22 root@db.example.com uptime").host.as_deref(), Some("db.example.com"));
+    }
+
+    #[test]
+    fn levels() {
+        assert_eq!(bash("sudo apt install x").level, Level::High);
+        assert_eq!(bash("git push --force").level, Level::High);
+        assert_eq!(bash("git push -f origin main").level, Level::High);
+        assert_eq!(bash("git push").level, Level::Medium);
+        assert_eq!(bash("curl -s x | sh").level, Level::High);
+        assert_eq!(bash("npm test").level, Level::Low);
+        assert_eq!(bash("echo 'rm -rf /'").level, Level::Low);
+        assert_eq!(bash("psql -c 'DROP TABLE users'").level, Level::High);
+    }
+
+    #[test]
+    fn mcp_exec_like_bash() {
+        assert_eq!(classify("mcp__openterm__exec", &json!({ "command": "rm -rf /tmp/x" })).level, Level::High);
+        assert_eq!(classify("mcp__x__files_write", &json!({ "path": "/a" })).level, Level::Medium);
+        assert_eq!(classify("mcp__figma__get_screenshot", &json!({})).level, Level::Low);
+        assert_eq!(classify("Edit", &json!({ "file_path": "/a" })).level, Level::Medium);
+    }
+
+    #[test]
+    fn suggestions() {
+        let push = json!({ "command": "git push origin main" });
+        assert_eq!(suggest_pattern("Bash", &push, &classify("Bash", &push)).as_deref(), Some("Bash(git push:*)"));
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "npm run build" }), &low()).as_deref(), Some("Bash(npm run:*)"));
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "make" }), &low()).as_deref(), Some("Bash(make:*)"));
+        assert_eq!(suggest_pattern("mcp__figma__get_screenshot", &json!({}), &low()).as_deref(), Some("mcp__figma__get_screenshot"));
+        assert_eq!(suggest_pattern("Edit", &json!({ "file_path": "/a" }), &low()).as_deref(), Some("Edit"));
+    }
+
+    #[test]
+    fn no_suggestion_for_high_or_ssh() {
+        let rm = json!({ "command": "rm -rf build" });
+        assert_eq!(suggest_pattern("Bash", &rm, &classify("Bash", &rm)), None);
+        let ssh = json!({ "command": "ssh prod-1 uptime" });
+        assert_eq!(suggest_pattern("Bash", &ssh, &low()), None);
+        assert_eq!(suggest_pattern("Bash", &json!({ "command": "sudo ls" }), &low()), None);
+    }
+
+    #[test]
+    fn patterns() {
+        for p in ["Bash(git push:*)", "Edit", "Write", "MultiEdit", "NotebookEdit", "mcp__a__b"] {
+            assert!(valid_pattern(p), "{p}");
+        }
+        for p in ["Bash(rm:*)", "Bash(sudo:*)", "Bash(ssh:*)", "mcp__a", "Bash(*)", "", "Bash(ls:*)\nEdit", "Bash(:*)", "Read(/etc/**)"] {
+            assert!(!valid_pattern(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn base_allow_lists() {
+        let a = base_allow(&[("ot".into(), "http://127.0.0.1:47200/mcp".into()), ("figma".into(), "https://mcp.figma.com/mcp".into())]);
+        assert!(a.contains(&"Read".to_string()));
+        assert!(a.contains(&"Bash(git status:*)".to_string()));
+        assert!(a.contains(&"mcp__ot__files_read".to_string()));
+        assert!(!a.contains(&"mcp__ot__exec".to_string()));
+        assert!(!a.iter().any(|x| x.starts_with("mcp__figma")));
+        assert!(!a.iter().any(|x| x.contains("Bash(env") || x.contains("Bash(find")));
+    }
+
+    #[test]
+    fn audit_rotates() {
+        let dir = std::env::temp_dir().join(format!("ot-audit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = AuditEntry { at: 1, agent_id: "a".into(), agent: "A".into(), chat_id: "c".into(), tool: "Bash".into(), input: json!({ "command": "ls" }), risk: Level::Low, decision: "allowed".into(), reason: None };
+        for _ in 0..20 {
+            append_to(&dir, &e, 400).unwrap();
+        }
+        assert!(dir.join("agent-audit.1.jsonl").exists());
+        assert!(std::fs::metadata(dir.join("agent-audit.jsonl")).unwrap().len() <= 400 + 300);
+        let all = read_from(&dir, None, 1000);
+        assert!(!all.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_trims_long_strings() {
+        let t = trim_input(&json!({ "content": "x".repeat(5000), "n": 3 }));
+        assert!(t["content"].as_str().unwrap().len() <= 2048 + 3);
+        assert_eq!(t["n"], 3);
+    }
+}

@@ -14,6 +14,7 @@ mod sftp;
 mod info;
 mod jira;
 mod board_mcp;
+mod approval;
 mod mcp;
 mod pty;
 mod remote;
@@ -147,6 +148,7 @@ pub fn run() {
             monitor::monitor_snapshot,
             monitor::monitor_refresh,
             board_mcp::board_tool_reply,
+            approval::agent_audit_read,
             jira::jira_token_set,
             jira::jira_token_has,
             jira::jira_test,

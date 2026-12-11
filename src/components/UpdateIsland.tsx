@@ -130,9 +130,11 @@ export default function UpdateIsland() {
       void beam(from, "out");
       setPhase("downloading");
       setPct(0);
-      try { await found.install(setPct); setPhase("ready"); } catch { setPhase("error"); }
+      try { await found.install(setPct); } catch { setPhase("error"); return; }
+      setPhase("ready");
+      // The ring that went out on "Update" comes back once the download is done.
+      if (from.isConnected) void beam(from, "in", 900);
     } else if (phase === "ready") {
-      await beam(from, "in", 900);
       await found.restart();
     }
   };

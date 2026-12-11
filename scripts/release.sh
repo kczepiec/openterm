@@ -126,6 +126,11 @@ git push origin HEAD "$TAG"
 gh release create "$TAG" -R "$REPO" --title "OpenTerm $VERSION" --notes "$NOTES" \
   "$OUT/$DMG" "$OUT/$APP_TGZ" "$OUT/$APP_TGZ.sig" "$OUT/latest.json"
 
+# Tell running copies to check now (they also poll every 5 minutes). Best effort: a failure here
+# never fails the release. Topic must match RELEASE_FEED in src/components/UpdateIsland.tsx.
+curl -fsS -m 10 -H "Title: OpenTerm $VERSION" -d "OpenTerm $VERSION is out" https://ntfy.sh/openterm-releases >/dev/null \
+  && echo "→ Notified running apps" || echo "! Could not notify running apps; they will find the update on their next check"
+
 # Forget the build copy and the DMG mounts the bundler used: extra registrations of the same
 # bundle id make the Dock show a second OpenTerm icon next to the pinned one.
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister

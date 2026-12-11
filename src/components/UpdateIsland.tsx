@@ -12,6 +12,16 @@ type Found = { version: string; install: (onProgress: (p: number) => void) => Pr
 const CHECK_EVERY_MS = 5 * 60 * 1000;
 /** Also check when the window comes back to the front, at most this often. */
 const FOCUS_MIN_GAP_MS = 60 * 1000;
+/**
+ * scripts/release.sh posts to this public ntfy.sh topic right after publishing, so open apps check
+ * at once instead of waiting for the next poll. A message only triggers a check: anything installed
+ * still has to pass the updater's signature check, so a stranger posting here can't do more than
+ * cause an extra request for latest.json.
+ */
+const RELEASE_FEED = "https://ntfy.sh/openterm-releases/sse";
+/** latest.json can lag the release on GitHub's CDN for a little while: check again after these delays. */
+const PUSH_RETRIES_MS = [0, 20_000, 60_000, 180_000];
+const PUSH_MIN_GAP_MS = 30_000;
 
 /** Uses the Tauri updater plugin when it is configured; otherwise stays hidden. */
 async function checkForUpdate(): Promise<Found | null> {
@@ -51,15 +61,28 @@ export default function UpdateIsland() {
   const [pct, setPct] = useState(0);
   const [dismissed, setDismissed] = useState("");
   const btn = useRef<HTMLButtonElement>(null);
+  const foundVersion = useRef<string | null>(null);
 
   useEffect(() => {
     let last = 0;
     const run = () => {
       last = Date.now();
-      checkForUpdate().then((f) => { if (f) { setFound(f); setPhase((p) => (p === "idle" ? "available" : p)); } });
+      checkForUpdate().then((f) => { if (f) { foundVersion.current = f.version; setFound(f); setPhase((p) => (p === "idle" ? "available" : p)); } });
     };
     const onFocus = () => { if (Date.now() - last > FOCUS_MIN_GAP_MS) run(); };
     const onVisible = () => { if (document.visibilityState === "visible") onFocus(); };
+    // Release push: retry a few times until latest.json names the new version.
+    let lastPush = 0;
+    let pushTimers: ReturnType<typeof setTimeout>[] = [];
+    const feed = typeof EventSource === "undefined" ? null : new EventSource(RELEASE_FEED);
+    feed?.addEventListener("message", (ev) => {
+      try { if (JSON.parse(ev.data).event !== "message") return; } catch { return; }
+      if (Date.now() - lastPush < PUSH_MIN_GAP_MS) return;
+      lastPush = Date.now();
+      pushTimers.forEach(clearTimeout);
+      const before = foundVersion.current;
+      pushTimers = PUSH_RETRIES_MS.map((ms) => setTimeout(() => { if (foundVersion.current === before) run(); }, ms));
+    });
     const first = setTimeout(run, 4000);
     const every = setInterval(run, CHECK_EVERY_MS);
     window.addEventListener("focus", onFocus);
@@ -73,6 +96,8 @@ export default function UpdateIsland() {
       .catch(() => {}); // browser preview: no Tauri
     return () => {
       gone = true;
+      feed?.close();
+      pushTimers.forEach(clearTimeout);
       clearTimeout(first); clearInterval(every);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisible);

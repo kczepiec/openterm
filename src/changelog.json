@@ -1,5 +1,11 @@
 [
   {
+    "version": "0.2.4",
+    "changes": [
+      { "type": "improved", "en": "New versions show up within seconds of their release.", "pl": "Nowe wersje pojawiają się kilka sekund po wydaniu." }
+    ]
+  },
+  {
     "version": "0.2.3",
     "changes": [
       { "type": "improved", "en": "New versions show up within minutes: checks every 5 minutes and whenever you switch back to OpenTerm.", "pl": "Nowe wersje pojawiają się w ciągu kilku minut: sprawdzanie co 5 minut i przy każdym powrocie do OpenTerm." }

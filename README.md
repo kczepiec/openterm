@@ -32,7 +32,7 @@ Shell, SSH, Proxmox, Docker and an AI assistant that runs commands only when you
 | **Proxmox** | Clusters, VMs and containers, snapshots and tasks over the API token. |
 | **Dev tools** | Containers, listening ports, system monitor, Homebrew packages, automations and 250+ ready-made snippets. |
 | **MCP server** | Optional, `127.0.0.1` only, token-protected. Lets Claude Code or Claude Desktop drive your terminal. |
-| **Auto-update** | Signed, notarized builds delivered from GitHub Releases. |
+| **Auto-update** | Signed, notarized builds delivered from GitHub Releases. Open apps hear about a release within seconds through the public [ntfy.sh](https://ntfy.sh) topic `openterm-releases`, and check `latest.json` every 5 minutes as a fallback. |
 
 ## Install
 

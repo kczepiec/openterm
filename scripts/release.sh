@@ -42,6 +42,10 @@ fi
 [[ -n "$APPLE_SIGNING_IDENTITY" ]] || die "No 'Developer ID Application' certificate in the keychain"
 export APPLE_SIGNING_IDENTITY
 
+# The DMG bundler drives Finder on a volume named "OpenTerm"; a mounted OpenTerm disk image
+# (e.g. an installer left open from Downloads) makes that step fail.
+[[ ! -d /Volumes/OpenTerm ]] || die "Eject the mounted OpenTerm disk image first: hdiutil detach /Volumes/OpenTerm"
+
 # ---- version ----
 if [[ $# -ge 1 && -n "$1" ]]; then
   NEW="$1"

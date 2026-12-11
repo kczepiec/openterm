@@ -75,7 +75,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
       )}
       <div className="ac agv">
         <aside className="ac-list">
-          <button className="ac-new" onClick={create}><Plus size={15} /> {t("agents.newAgent")}</button>
+          <button className="ac-new" title={t("agents.newAgent")} onClick={create}><Plus size={15} /> <span className="ac-new-label">{t("agents.newAgent")}</span></button>
           <ul>
             {agents.map((a) => {
               const mine = chats.filter((c) => c.agentId === a.id);
@@ -88,7 +88,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
               const role = a.instructions.trim().split("\n")[0];
               return (
                 <li key={a.id} className={a.id === agent?.id ? "on" : ""}>
-                  <button className="ac-item agv-item" onClick={() => pick(a.id)}>
+                  <button className="ac-item agv-item" title={a.name} onClick={() => pick(a.id)}>
                     <span className="agv-item-face">
                       <AgentAvatar agent={a} size={46} mood={agentMood(a.id, chats)} />
                       {open > 0 && <span className="agv-item-badge" title={t("agents.openTasks", { count: open })}>{open > 99 ? "99+" : open}</span>}

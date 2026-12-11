@@ -4,7 +4,7 @@
     "changes": [
       { "type": "fixed", "en": "Collapsed sidebar: icons, highlights and the workspace button sit on the centre of the rail, and a scrollbar no longer cuts the highlights off.", "pl": "Zwinięty pasek boczny: ikony, podświetlenia i przycisk workspace'u stoją na środku paska, a pasek przewijania nie ucina już podświetleń." },
       { "type": "fixed", "en": "Board: in a card's task, messages no longer run into the header as you scroll.", "pl": "Tablica: w zadaniu karty wiadomości nie wjeżdżają już pod nagłówek przy przewijaniu." },
-      { "type": "improved", "en": "Agents: the list shows a larger mascot with a count of open tasks, a lock for read-only agents, the first line of the instructions, the time of the last activity and a preview of the agent's last message.", "pl": "Agenci: lista pokazuje większą maskotkę z liczbą otwartych zadań, kłódkę przy agentach tylko do odczytu, pierwszą linię instrukcji, godzinę ostatniej aktywności i podgląd ostatniej wiadomości agenta." }
+      { "type": "improved", "en": "Agents: the list shows a larger mascot with a count of open tasks, a lock for read-only agents, the first line of the instructions, the time of the last activity and a preview of the agent's last message. In a narrow window it folds to a rail of mascots.", "pl": "Agenci: lista pokazuje większą maskotkę z liczbą otwartych zadań, kłódkę przy agentach tylko do odczytu, pierwszą linię instrukcji, godzinę ostatniej aktywności i podgląd ostatniej wiadomości agenta. W wąskim oknie zwija się do paska z maskotkami." }
     ]
   },
   {

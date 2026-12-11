@@ -403,7 +403,11 @@ fn parse_claude(line: &str) -> Vec<AgentEvent> {
             }
         }
         Some("result") => vec![AgentEvent::Done {
-            result: v.get("result").and_then(Value::as_str).unwrap_or_default().into(),
+            // a run that failed to start has no result, only its errors
+            result: match v.get("result").and_then(Value::as_str) {
+                Some(r) => r.into(),
+                None => v.get("errors").and_then(Value::as_array).map(|e| e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default(),
+            },
             is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
             cost_usd: v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
             duration_ms: v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
@@ -556,6 +560,12 @@ async fn choose(app: &AppHandle, provider_id: Option<String>, kind: Option<Kind>
         .ok_or_else(|| format!("No signed-in {} account", kind.label()))
 }
 
+/// Every saved account's kind, and the kind used when none is named (for the automation runner).
+pub(crate) fn account_kinds(app: &AppHandle) -> (std::collections::HashMap<String, Kind>, Kind) {
+    let st = load(app);
+    (st.accounts.into_iter().map(|e| (e.id, e.kind)).collect(), st.settings.default_kind)
+}
+
 /// For the background task queue: a signed-in account that runs nothing right now and isn't in
 /// `reserved`. `Ok(None)` means every matching account is busy; `Err` means none is signed in.
 pub(crate) async fn free_account(
@@ -631,6 +641,7 @@ impl Drop for Running {
 }
 
 /// One agent turn, as `agent_run` and the automation runner start it.
+#[derive(Clone)]
 pub(crate) struct AgentReq {
     pub provider_id: Option<String>,
     pub kind: Option<Kind>,
@@ -656,6 +667,8 @@ pub(crate) struct AgentReq {
     pub allow: Vec<String>,
     /// Role in a group chat: "orchestrator", "reader" or "editor". Sets the turn's mode and tools.
     pub team_role: Option<String>,
+    /// A turn that may not take board cards (a flow run from a thread), as in a group turn.
+    pub no_cards: bool,
 }
 
 /// Claude's permission flags for a turn. In `default` and `acceptEdits` a turn with the board server
@@ -721,7 +734,7 @@ pub async fn agent_run(
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), Run { cancel: tx, team: team_role.is_some() });
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role, no_cards: false };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -732,6 +745,11 @@ pub async fn agent_run(
     res
 }
 
+/// The board identity a turn registers: group turns and `no_cards` turns cannot take cards.
+fn board_run(b: crate::board_mcp::BoardRun, team_role: Option<&str>, no_cards: bool) -> crate::board_mcp::BoardRun {
+    crate::board_mcp::BoardRun { group: team_role.is_some() || no_cards, ..b }
+}
+
 /// Runs one agent turn; `emit` gets every event. Setting `cancel` to true stops it.
 pub(crate) async fn run_turn(
     app: &AppHandle,
@@ -739,10 +757,10 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role, no_cards } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
     // the board tools, for this turn only; the token is dropped with `_board`
-    let _board = board.and_then(|b| crate::board_mcp::register(app, crate::board_mcp::BoardRun { group: team_role.is_some(), ..b }));
+    let _board = board.and_then(|b| crate::board_mcp::register(app, board_run(b, team_role.as_deref(), no_cards)));
     let board_ep = _board.as_ref().map(|a| (a.url.clone(), a.token.clone()));
     // removed when the turn ends
     let mut _mcp_file = None;
@@ -908,6 +926,14 @@ mod tests {
     }
 
     #[test]
+    fn no_cards_turns_refuse_cards() {
+        let b = || crate::board_mcp::BoardRun { agent_id: "a".into(), chat_id: "c".into(), agent_name: "A".into(), cwd: None, team: None, group: false };
+        assert!(board_run(b(), None, true).group);
+        assert!(board_run(b(), Some("editor"), false).group);
+        assert!(!board_run(b(), None, false).group);
+    }
+
+    #[test]
     fn asking_modes_use_the_prompt_tool() {
         for mode in ["default", "acceptEdits"] {
             let a = args(mode, true, &["Bash(git push:*)", "Bash(rm:*)"]);
@@ -1035,6 +1061,14 @@ mod tests {
         assert_eq!(parse_claude(l), vec![AgentEvent::Done { result: "ok".into(), is_error: false, cost_usd: 0.01, duration_ms: 5 }]);
         assert!(parse_claude(r#"{"type":"system","subtype":"init"}"#).is_empty());
         assert!(parse_claude("not json").is_empty());
+    }
+
+    #[test]
+    fn failed_start_reports_its_errors() {
+        // what `claude -p --resume <unknown id>` prints
+        let l = r#"{"type":"result","subtype":"error_during_execution","duration_ms":0,"is_error":true,"total_cost_usd":0,"errors":["No conversation found with session ID: 00000000-0000-4000-8000-000000000000"],"startup_failure_reason":"resume_target_not_found"}"#;
+        let msg = "No conversation found with session ID: 00000000-0000-4000-8000-000000000000";
+        assert_eq!(parse_claude(l), vec![AgentEvent::Done { result: msg.into(), is_error: true, cost_usd: 0.0, duration_ms: 0 }]);
     }
 
     #[test]

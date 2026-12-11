@@ -15,9 +15,12 @@ export const PREV_OUTPUT = "{{prev.output}}";
 export type NodeKind =
   | { kind: "command"; command: string; continue_on_error: boolean; timeout_secs?: number }
   | { kind: "condition"; test: CondTest; value?: string; provider?: string; agent_kind?: AgentKind }
-  | { kind: "agent"; prompt: string; model: string; permission: string; timeout_secs?: number; provider?: string; agent_kind?: AgentKind }
+  /** `continue`: resume the conversation of the most recent Agent node of this run on the same account and kind;
+   *  `fresh`: in an agent's thread, start a new conversation on every message. */
+  | { kind: "agent"; prompt: string; model: string; permission: string; timeout_secs?: number; provider?: string; agent_kind?: AgentKind; continue?: boolean; fresh?: boolean }
   | { kind: "notify"; title: string; body: string };
-export type WfNode = { id: string; name?: string; x: number; y: number } & NodeKind;
+/** `max_runs`: how often a loop may run the node in one run (1–10, default `MAX_RUNS`). */
+export type WfNode = { id: string; name?: string; x: number; y: number; max_runs?: number } & NodeKind;
 export type Branch = "yes" | "no" | "fail";
 /** `from` is a node id or "trigger"; no branch = the success path. */
 export interface WfEdge { from: string; to: string; branch?: Branch }
@@ -36,6 +39,10 @@ export interface Automation {
 export interface SshConn { id: string; name: string; host: string; user?: string; port?: number }
 
 export const TRIGGER_ID = "trigger";
+/** A node's run limit when it sets none (as automations.rs). */
+export const MAX_RUNS = 3;
+/** Filled in from the thread when the automation is an agent's loop rules. */
+export const MESSAGE = "{{message}}";
 /** Horizontal distance between nodes laid out in a row. */
 export const GAP_X = 340;
 
@@ -63,9 +70,10 @@ export function nodeTexts(n: WfNode): string[] {
 
 const PLACEHOLDER_RE = /\{\{([^{}\s]+)\}\}/g;
 
+/** Params a run asks for. Never `message`: it is reserved (the thread's message, empty on other runs). */
 export function findParams(nodes: WfNode[]): string[] {
   const set = new Set<string>();
-  for (const n of nodes) for (const text of nodeTexts(n)) for (const m of text.matchAll(PLACEHOLDER_RE)) if (!m[1].startsWith("prev.")) set.add(m[1]);
+  for (const n of nodes) for (const text of nodeTexts(n)) for (const m of text.matchAll(PLACEHOLDER_RE)) if (!m[1].startsWith("prev.") && m[1] !== "message") set.add(m[1]);
   return [...set];
 }
 

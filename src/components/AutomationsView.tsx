@@ -7,12 +7,13 @@ import {
 } from "lucide-react";
 import { locale, useT } from "../i18n";
 import type { TFn } from "../i18n";
-import { fill, findParams, linearCommands, migrate, ParamDialog, scheduleText, targetText } from "./automationShared";
+import { fill, findParams, linearCommands, MAX_RUNS, migrate, ParamDialog, scheduleText, targetText } from "./automationShared";
 import type { Automation, SshConn, Step } from "./automationShared";
 import WorkflowEditor from "./AutomationCanvas";
 import "./AutomationsView.css";
 
-interface StepRun { name: string; command: string; status: string; exit_code?: number | null; output: string; duration_ms: number }
+/** `run_no`: which run of its node this is, in a flow with loops. */
+interface StepRun { node_id?: string; name: string; command: string; status: string; exit_code?: number | null; output: string; duration_ms: number; run_no?: number }
 interface HostRun { target: string; steps: StepRun[] }
 interface Run {
   id: string; automation_id: string; automation_name: string; trigger: string;
@@ -83,7 +84,7 @@ const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleString(locale(), { dateStyle: "short", timeStyle: "short" });
 const fmtDur = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
 const STATUS_KEY: Record<string, string> = { running: "automations.statusRunning", ok: "automations.statusOk", failed: "automations.statusFailed", cancelled: "automations.statusCancelled" };
-const TRIGGER_KEY: Record<string, string> = { manual: "automations.trigManual", schedule: "automations.trigSchedule" };
+const TRIGGER_KEY: Record<string, string> = { manual: "automations.trigManual", schedule: "automations.trigSchedule", chat: "automations.trigChat" };
 const statusText = (t: TFn, s: string) => (STATUS_KEY[s] ? t(STATUS_KEY[s]) : s);
 const triggerText = (t: TFn, s: string) => (s === "mcp" ? "MCP" : TRIGGER_KEY[s] ? t(TRIGGER_KEY[s]) : s);
 
@@ -99,7 +100,8 @@ function StepIcon({ status }: { status: string }) {
   return <span className="auto-dot" title={status === "skipped" ? t("automations.stepSkipped") : t("automations.stepPending")} />;
 }
 
-function StepRow({ s }: { s: StepRun }) {
+/** `limit`: the node's run limit, when its automation still has it. */
+function StepRow({ s, limit }: { s: StepRun; limit?: number }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const pre = useRef<HTMLPreElement>(null);
@@ -110,7 +112,7 @@ function StepRow({ s }: { s: StepRun }) {
     <div className={`auto-step ${s.status}`}>
       <button className="auto-step-head" onClick={() => setOpen(!open)}>
         <StepIcon status={s.status} />
-        <span className="auto-step-name">{s.name}</span>
+        <span className="auto-step-name">{s.name}{s.run_no && s.run_no > 1 ? ` (${limit ? `${s.run_no}/${limit}` : s.run_no})` : ""}</span>
         <code className="auto-step-cmd mono">{s.command}</code>
         {s.status !== "pending" && s.status !== "running" && s.status !== "skipped" && <span className="dim small">{fmtDur(s.duration_ms)}</span>}
         {s.exit_code != null && s.exit_code !== 0 && <span className="tag danger">exit {s.exit_code}</span>}
@@ -121,7 +123,7 @@ function StepRow({ s }: { s: StepRun }) {
   );
 }
 
-function RunPanel({ run, onCancel }: { run: Run; onCancel?: () => void }) {
+function RunPanel({ run, auto, onCancel }: { run: Run; auto?: Automation; onCancel?: () => void }) {
   const t = useT();
   return (
     <div className="card auto-run">
@@ -138,7 +140,10 @@ function RunPanel({ run, onCancel }: { run: Run; onCancel?: () => void }) {
         {run.hosts.map((h) => (
           <div key={h.target} className="auto-host">
             <div className="auto-host-name">{h.target}</div>
-            {h.steps.map((s, i) => <StepRow key={i} s={s} />)}
+            {h.steps.map((s, i) => {
+              const n = auto?.nodes.find((x) => x.id === s.node_id);
+              return <StepRow key={i} s={s} limit={n ? n.max_runs ?? MAX_RUNS : undefined} />;
+            })}
           </div>
         ))}
       </div>
@@ -275,14 +280,15 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
 
       {tab === "list" ? (
         <>
-          {running.map((r) => <RunPanel key={r.id} run={r} onCancel={() => cancel(r.id)} />)}
+          {running.map((r) => <RunPanel key={r.id} run={r} auto={list.find((a) => a.id === r.automation_id)} onCancel={() => cancel(r.id)} />)}
           {list.length === 0 ? (
             <div className="empty big"><Workflow size={28} /><p>{t("automations.empty")}</p></div>
           ) : (
             <div className="auto-list">
               {list.map((a) => {
                 const last = lastRun(a.id);
-                const busy = running.some((r) => r.automation_id === a.id);
+                // runs from an agent's thread don't hold back a manual run (automations.rs `already_running`)
+                const busy = running.some((r) => r.automation_id === a.id && r.trigger !== "chat");
                 return (
                   <div key={a.id} className="card auto-card">
                     <div className="card-head">
@@ -339,7 +345,7 @@ export default function AutomationsView({ onCommand }: { onCommand: (command: st
               ))}
             </div>
           )}
-          {selectedRun && <RunPanel run={selectedRun} onCancel={() => cancel(selectedRun.id)} />}
+          {selectedRun && <RunPanel run={selectedRun} auto={list.find((a) => a.id === selectedRun.automation_id)} onCancel={() => cancel(selectedRun.id)} />}
         </div>
       )}
 

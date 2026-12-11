@@ -1,5 +1,11 @@
 [
   {
+    "version": "0.2.20",
+    "changes": [
+      { "type": "added", "en": "Agents: loop rules — pick an automation as an agent's own loop: steps, retries with limits, each step keeps its conversation, approvals in the thread.", "pl": "Agenci: reguły pętli — wybierz automatyzację jako własną pętlę agenta: kroki, ponowienia z limitami, każdy krok zachowuje swoją rozmowę, zatwierdzenia w wątku." }
+    ]
+  },
+  {
     "version": "0.2.19",
     "changes": [
       { "type": "added", "en": "Agent teams: an orchestrator hands work to members with their own models and roles, so you can search with a cheap model, code with a better one and review with the best. Rounds are limited, and you approve risky commands in the group thread.", "pl": "Zespoły agentów: orkiestrator przekazuje pracę członkom z własnymi modelami i rolami, więc możesz szukać tanim modelem, kodować lepszym, a sprawdzać najlepszym. Liczba rund jest ograniczona, a ryzykowne polecenia zatwierdzasz w wątku grupy." },

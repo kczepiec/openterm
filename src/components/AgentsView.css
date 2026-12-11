@@ -159,6 +159,40 @@
 .ac-thinking span:nth-child(3) { animation-delay: .3s; }
 @keyframes ac-dot { 0%, 80%, 100% { opacity: .3; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-3px); } }
 
+/* loop rules: the flow's stages, step results, and answers labelled with their step */
+.ac-flow { margin-left: 30px; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; max-width: calc(100% - 30px); padding: 4px 12px;
+  border-radius: 99px; font-size: 12px; line-height: 1.5; color: var(--text-dim); background: var(--s-sunken); }
+.ac-flow-icon { flex: none; color: var(--text-faint); }
+.ac-stage-wrap { display: inline-flex; align-items: center; gap: 6px; }
+.ac-stage-sep { color: var(--text-faint); }
+.ac-stage { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; transition: color .15s ease; }
+.ac-stage.running { font-weight: 600; color: var(--text); }
+.ac-stage.failed { color: var(--red, #f87171); }
+.ac-stage.skipped, .ac-stage.cancelled { color: var(--text-faint); }
+.ac-stage-n { font-variant-numeric: tabular-nums; }
+.ac-stage-end { color: var(--text-faint); }
+.ac-spin { flex: none; animation: ag-spin 1.1s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .ac-spin { animation: none; } }
+
+.ac-step { margin-left: 30px; display: flex; flex-direction: column; max-width: calc(100% - 30px); border-radius: 12px; transition: background-color .12s ease; }
+.ac-step.open { width: min(730px, calc(100% - 30px)); background: var(--s-sunken); }
+.ac-step-head { align-self: flex-start; display: inline-flex; align-items: center; gap: 7px; max-width: 100%; padding: 4px 12px; border-radius: 99px;
+  font-size: 12px; text-align: left; color: var(--text-dim); background: var(--s-sunken); cursor: pointer; transition: background-color .12s ease, color .12s ease; }
+.ac-step-head:hover { color: var(--text-soft); background: color-mix(in srgb, var(--s-sunken), var(--text) 5%); }
+.ac-step-head:focus-visible { outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+.ac-step.open .ac-step-head { background: transparent; }
+.ac-step-icon { flex: none; }
+.ac-step.failed .ac-step-icon { color: var(--red, #f87171); }
+.ac-step-name { flex: none; font-weight: 600; color: var(--text-soft); }
+.ac-step-first { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; }
+.ac-step-chev { flex: none; color: var(--text-faint); transition: transform .15s ease; }
+.ac-step.open .ac-step-chev { transform: rotate(90deg); }
+.ac-step-out { margin: 0; padding: 4px 14px 12px; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.55; color: var(--text-soft); }
+
+.ac-node-answer { display: flex; flex-direction: column; gap: 3px; max-width: 100%; margin-top: 4px; }
+.ac-node { margin-left: 30px; font-size: 11.5px; font-weight: 600; letter-spacing: .01em; color: var(--text-dim); }
+
 /* empty state */
 .ac-empty { margin: auto; max-width: 460px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 8px; color: var(--text-dim); }
 .ac-empty-icon { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 14px; margin-bottom: 6px; color: var(--accent);
@@ -266,6 +300,7 @@
 .agv-check { display: flex; align-items: flex-start; gap: 12px; cursor: pointer; }
 .agv-check > span:last-child { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
 .agv-check small { font-size: 12px; color: var(--text-dim); line-height: 1.5; }
+.agv-loop small { font-size: 12px; line-height: 1.5; }
 .agv-danger { color: #fff; background: var(--red, #f87171); border-color: transparent; }
 
 .ac-who-acc { font-weight: 400; color: var(--text-faint); }

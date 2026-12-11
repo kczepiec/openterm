@@ -10,10 +10,11 @@ type MockAsk = { request: string; agentId: string; chatId: string; tool: string;
 const mockAsked = new Map<string, MockAsk>();
 const mockAudit: Record<string, unknown>[] = [];
 
-/** Preview only: an agent's question, as board_mcp.rs sends it (risk guessed roughly). */
-function mockApproval(command: string, tool = "Bash") {
+/** Preview only: an agent's question, as board_mcp.rs sends it (risk guessed roughly). `at`: the thread
+ *  that asks, else the first agent thread. */
+function mockApproval(command: string, tool = "Bash", at?: { id: string; agentId: string }) {
   const chats = JSON.parse(localStorage.getItem("openterm.chats") ?? "[]") as { id: string; agentId?: string }[];
-  const chat = chats.find((c) => c.agentId) ?? chats[0];
+  const chat = at ?? chats.find((c) => c.agentId) ?? chats[0];
   if (!chat) return "no chat";
   const high = /(^|[;&| ])(rm|sudo|dd|reboot)\b|--force|reset --hard/.test(command);
   const host = /\bssh\s+(?:-\S+\s+)*(?:\S+@)?([\w.-]+)/.exec(command)?.[1] ?? null;
@@ -28,6 +29,66 @@ function mockApproval(command: string, tool = "Bash") {
   mockAsked.set(ask.request, ask);
   void emit("approval-request", ask);
   return ask.request;
+}
+
+/** Preview only: flow runs from a thread that a Stop ends, by run id. */
+const mockFlows = new Map<string, () => void>();
+
+/** Preview only: an agent's loop rules (the "Plan, do, check" automation) answering a message. Plan answers,
+ *  Do asks for an approval and answers, Check fails, the loop runs Do and Check again, and both pass. */
+function mockFlowRun(a: Record<string, unknown>) {
+  const ctx = a.ctx as { chatId: string; agentId: string };
+  const runId = crypto.randomUUID();
+  let stopped = false;
+  mockFlows.set(runId, () => { stopped = true; });
+  const base = { runId, chatId: ctx.chatId };
+  const ev = (nodeId: string, name: string, runNo: number, kind: string, extra: Record<string, unknown>) =>
+    emit("flow-event", { ...base, nodeId, name, runNo, kind, ...extra });
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** the stage now running, to mark it cancelled on a stop */
+  let cur: [string, string, number] | null = null;
+  const stage = async (id: string, name: string, runNo: number, status: string) => {
+    cur = status === "running" ? [id, name, runNo] : null;
+    await ev(id, name, runNo, "stage", { status, limit: 3, text: null });
+  };
+  void (async () => {
+    const script: (() => Promise<unknown>)[] = [
+      () => stage("plan", "Plan", 1, "running"), () => sleep(1200),
+      () => ev("plan", "Plan", 1, "answer", { text: "Plan:\n1. Read how the parser treats an empty file\n2. Add the missing case\n3. Run the tests" }),
+      () => stage("plan", "Plan", 1, "ok"),
+      () => stage("do", "Do", 1, "running"), () => sleep(700),
+      async () => {
+        const req = mockApproval("npm install --save-dev vitest", "Bash", { id: ctx.chatId, agentId: ctx.agentId });
+        while (!stopped && mockAsked.has(req)) await sleep(250);
+        // a stop drops the question, as board_mcp.rs does when the agent's run ends
+        if (mockAsked.delete(req)) await emit("approval-closed", { request: req, chatId: ctx.chatId });
+      },
+      () => ev("do", "Do", 1, "session", { session: { account: "p1", kind: "claude", id: "mock-session" } }),
+      () => ev("do", "Do", 1, "answer", { text: "Added a case for empty files in `parse_config`." }),
+      () => stage("do", "Do", 1, "ok"),
+      () => stage("check", "Check", 1, "running"), () => sleep(1100),
+      () => ev("check", "Check", 1, "step", { status: "failed", text: "$ npm test\n✗ parses an empty file\n  expected {} but got null\n\n13 passed, 1 failed" }),
+      () => stage("check", "Check", 1, "failed"),
+      () => stage("do", "Do", 2, "running"), () => sleep(1400),
+      () => ev("do", "Do", 2, "answer", { text: "Fixed: an empty file now gives an empty config instead of `null`. The test expects `{}`." }),
+      () => stage("do", "Do", 2, "ok"),
+      () => stage("check", "Check", 2, "running"), () => sleep(900),
+      () => ev("check", "Check", 2, "step", { status: "ok", text: "$ npm test\n14 passed" }),
+      () => stage("check", "Check", 2, "ok"),
+    ];
+    for (const step of script) {
+      if (stopped) break;
+      await step();
+    }
+    mockFlows.delete(runId);
+    const done = (status: string, text: string | null) => emit("flow-event", { ...base, nodeId: null, name: null, runNo: null, kind: "done", status, text });
+    if (stopped) {
+      const c = cur as [string, string, number] | null;
+      if (c) await stage(c[0], c[1], c[2], "cancelled");
+      await done("cancelled", null);
+    } else await done("ok", "Fixed: an empty file now gives an empty config instead of `null`. The test expects `{}`.");
+  })();
+  return runId;
 }
 
 type Cb = { id: number };
@@ -191,7 +252,10 @@ case "providers_list": return [
       case "proxmox_snapshots": return [{ name: "before_update", description: "przed aktualizacją", snaptime: 1760000000, vmstate: 0, parent: null }];
       case "proxmox_tasks": return [{ upid: "UPID:pve1:1:2:3:vzdump:100:root@pam!openterm:", node: "pve1", type: "vzdump", id: "100", user: "root@pam!openterm", status: "OK", starttime: 1760000000, endtime: 1760000060, running: false, ok: true }];
       case "proxmox_task_status": return { running: false, ok: true, exitstatus: "OK" };
-      case "automations_get": return [{ id: "a1", name: "Sprzątanie Dockera", description: "Co noc czyści stare obrazy", steps: [{ name: "Zajętość", command: "docker system df", continue_on_error: true }, { name: "Prune", command: "docker image prune -f", continue_on_error: false }], target: { kind: "local" }, schedule: { kind: "daily", time: "03:00" }, enabled: true }];
+      case "automation_run_thread": return mockFlowRun(a);
+      case "automation_cancel": mockFlows.get(a.runId as string)?.(); return null;
+      case "automation_reset_chat_runs": return null;
+      case "automations_get": return [MOCK_LOOP, { id: "a1", name: "Sprzątanie Dockera", description: "Co noc czyści stare obrazy", steps: [{ name: "Zajętość", command: "docker system df", continue_on_error: true }, { name: "Prune", command: "docker image prune -f", continue_on_error: false }], target: { kind: "local" }, schedule: { kind: "daily", time: "03:00" }, enabled: true }];
       case "automation_run": return "run1";
       case "automation_test": return mockTestRun(a);
       case "automation_runs": return [{ id: "run0", automation_id: "a1", automation_name: "Sprzątanie Dockera", trigger: "schedule", started: 1765000000, finished: 1765000004, status: "ok", hosts: [{ target: "Lokalnie", steps: [{ name: "Zajętość", command: "docker system df", status: "ok", exit_code: 0, output: "TYPE  SIZE\nImages  1.2GB\n", duration_ms: 850 }] }] }];
@@ -234,6 +298,17 @@ case "providers_list": return [
     }
   }, { shouldMockEvents: true });
 }
+
+/** Preview only: an automation an agent can take as its loop rules: plan, do, check, and back to do on a failed check. */
+const MOCK_LOOP = {
+  id: "a-loop", name: "Plan, do, check", description: "An agent plans, works, and fixes until the tests pass", target: { kind: "local" }, enabled: false,
+  nodes: [
+    { id: "plan", name: "Plan", x: 340, y: 0, kind: "agent", prompt: "Plan how to do this, in short steps:\n{{message}}", model: "", permission: "plan" },
+    { id: "do", name: "Do", x: 680, y: 0, kind: "agent", prompt: "Do the plan:\n{{prev.output}}", model: "", permission: "acceptEdits", continue: true },
+    { id: "check", name: "Check", x: 1020, y: 0, kind: "command", command: "npm test", continue_on_error: false, max_runs: 3 },
+  ],
+  edges: [{ from: "trigger", to: "plan" }, { from: "plan", to: "do" }, { from: "do", to: "check" }, { from: "check", to: "do", branch: "fail" }],
+};
 
 /** Walks the draft from the trigger (success / yes edges), streaming progress like the runner does. */
 async function mockTestRun(a: Record<string, unknown>) {

@@ -71,6 +71,10 @@
 .wfn-meta { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11.5px; color: var(--text-dim); }
 .wfn-meta span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wfn-warn { font-size: 11.5px; color: var(--amber, #f5b84b); }
+/* how often a loop may run the node */
+.wfn-lim { margin-left: auto; display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; color: var(--text-faint); }
+.wfn-lim + .wfn-st { margin-left: 6px; }
+.wf-lim-select.ae-select { flex: none; width: 84px; font-variant-numeric: tabular-nums; }
 
 /* output rows reach the node's right edge so their handle sits on it */
 .wfn-out { position: relative; display: flex; align-items: center; justify-content: flex-end; margin: 0 -14px; padding: 6px 22px 6px 14px;

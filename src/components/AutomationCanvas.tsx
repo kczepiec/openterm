@@ -2,20 +2,22 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  Background, BackgroundVariant, Handle, MiniMap, NodeResizer, Panel, Position, ReactFlow, ReactFlowProvider, useReactFlow, useViewport,
+  Background, BackgroundVariant, BaseEdge, getBezierPath, getSmoothStepPath, Handle, MiniMap, NodeResizer, Panel, Position, ReactFlow, ReactFlowProvider,
+  useInternalNode, useReactFlow, useViewport,
 } from "@xyflow/react";
-import type { Connection, Edge, EdgeChangeset, Node, NodeChangeset, NodeProps } from "@xyflow/react";
+import type { Connection, Edge, EdgeChangeset, EdgeProps, InternalNode, Node, NodeChangeset, NodeProps } from "@xyflow/react";
 import "@xyflow/react/dist/base.css";
 import {
   ArrowLeft, Bell, Check, ChevronDown, ChevronUp, Clock, Eraser, GitBranch, Hand, LayoutDashboard, Loader2, Map as MapIcon, Maximize,
-  Circle, Minus, Monitor, MousePointer2, MoveUpRight, Pencil, Play, Plus, Search, Server, Sparkles, Square, SquareTerminal, StickyNote,
+  Circle, Minus, Monitor, MousePointer2, MoveUpRight, Pencil, Play, Plus, Repeat, Search, Server, Sparkles, Square, SquareTerminal, StickyNote,
   Trash2, Type, X,
 } from "lucide-react";
 import { useT } from "../i18n";
 import type { TFn } from "../i18n";
 import {
-  findParams, GAP_X, nodeTexts, ParamDialog, ScheduleFields, scheduleText, TargetFields, TargetSwitch, targetText, TRIGGER_ID,
+  findParams, GAP_X, MAX_RUNS, MESSAGE, nodeTexts, ParamDialog, ScheduleFields, scheduleText, TargetFields, TargetSwitch, targetText, TRIGGER_ID,
 } from "./automationShared";
+import { backEdges, continuesFrom } from "./automationLoop";
 import type { AgentKind, Automation, Branch, CondTest, DrawKind, SshConn, WfDrawing, WfEdge, WfNode, WfNote } from "./automationShared";
 import { KINDS, UsageRings, useProviders } from "./Providers";
 import type { Provider } from "./Providers";
@@ -253,6 +255,7 @@ function StepView({ data }: NodeProps<FlowNode>) {
       <Handle type="target" position={Position.Left} />
       <header className="wfn-head">
         <Icon size={13} /><span>{kindLabel(t, n.kind)}</span>
+        <span className="wfn-lim" title={t("automations.maxRunsTitle", { count: n.max_runs ?? MAX_RUNS })}><Repeat size={11} />{n.max_runs ?? MAX_RUNS}</span>
         {run && <span className="wfn-st" data-st={run.status} title={t(`automations.st_${run.status}`)}><StatusIcon status={run.status} /></span>}
       </header>
       {n.name && <div className="wfn-name">{n.name}</div>}
@@ -260,6 +263,7 @@ function StepView({ data }: NodeProps<FlowNode>) {
         <>
           <code className="wfn-code mono">{n.command || " "}</code>
           {data.warn && <div className="wfn-warn">{data.warn}</div>}
+          {n.command.includes(MESSAGE) && <div className="wfn-warn">{t("automations.messageInCommand")}</div>}
           {run?.output && <pre className="wfn-log mono">{tail(run.output)}</pre>}
           <Handle type="source" position={Position.Right} id={OUT} className="wfh-main" />
           <div className="wfn-out wfn-out-fail">
@@ -325,13 +329,33 @@ const DRAW_TOOLS: { kind: DrawKind; icon: typeof Pencil; key: string }[] = [
 
 const nodeTypes = { trigger: TriggerView, step: StepView, note: NoteView, draw: DrawView };
 
+/** An edge: a curve, or, when it leads back to a node on the left (a loop), a path below both nodes so the
+ *  nodes don't hide it. */
+function FlowEdge({ source, target, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, markerEnd, style, interactionWidth }: EdgeProps) {
+  const from = useInternalNode(source);
+  const to = useInternalNode(target);
+  const bottom = (n?: InternalNode) => (n ? n.internals.positionAbsolute.y + (n.measured.height ?? DEFAULT_H) : -Infinity);
+  const [path] = targetX < sourceX
+    ? getSmoothStepPath({
+        sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition,
+        centerY: Math.max(bottom(from), bottom(to), sourceY, targetY) + 36, offset: 24, borderRadius: 14,
+      })
+    : getBezierPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition });
+  return <BaseEdge path={path} markerEnd={markerEnd} style={style} interactionWidth={interactionWidth} />;
+}
+
+const edgeTypes = { default: FlowEdge };
+
 /** Layered left-to-right layout: column = longest path from the trigger, rows stacked by measured height. */
 function autoLayout(a: Automation, heights: Record<string, number>): WfNode[] {
   const depth: Record<string, number> = { [TRIGGER_ID]: 0 };
-  // longest path; connecting refuses loops, the pass cap guards old data
+  // longest path over the edges that go forward; edges back into a loop are left out, and the pass cap
+  // guards a loop the trigger doesn't reach
+  const back = backEdges(a, TRIGGER_ID);
+  const forward = a.edges.filter((_, i) => !back.has(i));
   for (let pass = 0; pass <= a.nodes.length; pass++) {
     let changed = false;
-    for (const e of a.edges) {
+    for (const e of forward) {
       if (depth[e.from] == null) continue;
       const d = depth[e.from] + 1;
       if ((depth[e.to] ?? -1) < d) { depth[e.to] = d; changed = true; }
@@ -350,7 +374,7 @@ function autoLayout(a: Automation, heights: Record<string, number>): WfNode[] {
   for (const d of [...columns.keys()].sort((x, y) => x - y)) {
     const col = columns.get(d)!;
     const key = (n: WfNode) => {
-      const inc = a.edges.find((e) => e.to === n.id && placed[e.from] != null);
+      const inc = forward.find((e) => e.to === n.id && placed[e.from] != null);
       return inc ? placed[inc.from] * 10 + rank(inc.branch) : 1e9;
     };
     col.sort((x, y) => key(x) - key(y));
@@ -435,6 +459,7 @@ function Inspector({ sel, a, conns, accounts, patch, patchNode, remove, close, r
           </label>
         ) : <p className="ae-insp-hint">{t("automations.triggerManualHint")}</p>}
         {a.schedule && findParams(a.nodes).length > 0 && <div className="ae-warn">{t("automations.paramsNoSchedule")}</div>}
+        {a.nodes.some((n) => nodeTexts(n).some((x) => x.includes(MESSAGE))) && <div className="ae-warn">{t("automations.messageParam")}</div>}
         <div className="wf-insp-sec">
           <header className="ae-head"><h3>{t("automations.target")}</h3><TargetSwitch target={a.target} onChange={(target) => patch({ target })} /></header>
           <TargetFields target={a.target} conns={conns} onChange={(target) => patch({ target })} />
@@ -447,6 +472,21 @@ function Inspector({ sel, a, conns, accounts, patch, patchNode, remove, close, r
     <label className="ae-field"><span>{t("automations.stepName")}</span>
       <input className="ae-input" value={n.name ?? ""} onChange={(e) => patchNode(n.id, { name: e.target.value || undefined })} />
     </label>
+  );
+  // how often a loop may run the node; the default is left unsaved
+  const limit = (
+    <>
+      <label className="ae-field"><span>{t("automations.maxRuns")}</span>
+        <div className="ae-unit">
+          <select className="ae-input ae-select wf-lim-select" value={n.max_runs ?? MAX_RUNS}
+            onChange={(e) => { const v = Number(e.target.value); patchNode(n.id, { max_runs: v === MAX_RUNS ? undefined : v }); }}>
+            {Array.from({ length: 10 }, (_, i) => i + 1).map((v) => <option key={v} value={v}>{v}</option>)}
+          </select>
+          <span>{t("automations.maxRunsUnit")}</span>
+        </div>
+      </label>
+      <p className="ae-insp-hint">{t("automations.maxRunsHint")}</p>
+    </>
   );
   if (n.kind === "command") {
     return (
@@ -461,7 +501,9 @@ function Inspector({ sel, a, conns, accounts, patch, patchNode, remove, close, r
           <input type="checkbox" checked={n.continue_on_error} onChange={(e) => patchNode(n.id, { continue_on_error: e.target.checked })} />
           {t("automations.continueOnError")}
         </label>
+        {n.command.includes(MESSAGE) && <div className="ae-warn">{t("automations.messageInCommandLong")}</div>}
         <p className="ae-insp-hint">{t("automations.commandHint")}</p>
+        {limit}
         {runStep}
         {result}
       </>
@@ -494,6 +536,7 @@ function Inspector({ sel, a, conns, accounts, patch, patchNode, remove, close, r
           </>
         )}
         <p className="ae-insp-hint">{t(n.test === "agent" ? "automations.condAgentHint" : "automations.condHint")}</p>
+        {limit}
         {result}
       </>
     );
@@ -520,6 +563,27 @@ function Inspector({ sel, a, conns, accounts, patch, patchNode, remove, close, r
         </label>
         {n.permission === "bypassPermissions" && <div className="ae-warn">{t("automations.permBypassWarn")}</div>}
         {a.target.kind === "ssh" && <p className="ae-insp-hint">{t("automations.agentSshHint")}</p>}
+        <div className="wf-insp-sec">
+          <header className="ae-head"><h3>{t("automations.conversation")}</h3></header>
+          <label className="ae-chip" data-on={!!n.continue}>
+            <input type="checkbox" checked={!!n.continue} onChange={(e) => patchNode(n.id, { continue: e.target.checked || undefined })} />
+            {t("automations.agentContinue")}
+          </label>
+          {n.continue && (() => {
+            const from = continuesFrom(a, n.id);
+            if (!from) return null;
+            const name = from.node.name || kindLabel(t, from.node.kind);
+            return from.same
+              ? <p className="ae-insp-hint">{t("automations.agentContinues", { name })}</p>
+              : <div className="ae-warn">{t("automations.agentContinueOther", { name })}</div>;
+          })()}
+          <label className="ae-chip" data-on={!!n.fresh}>
+            <input type="checkbox" checked={!!n.fresh} onChange={(e) => patchNode(n.id, { fresh: e.target.checked || undefined })} />
+            {t("automations.agentFresh")}
+          </label>
+          <p className="ae-insp-hint">{t("automations.agentSessionHint")}</p>
+        </div>
+        {limit}
         {runStep}
         {result}
       </>
@@ -537,26 +601,13 @@ function Inspector({ sel, a, conns, accounts, patch, patchNode, remove, close, r
           <textarea className="ae-input ae-textarea" rows={3} value={n.body} onChange={(e) => patchNode(n.id, { body: e.target.value })} />
         </label>
         <p className="ae-insp-hint">{t("automations.notifyHint")}</p>
+        {limit}
         {runStep}
         {result}
       </>
     );
   }
   return null;
-}
-
-/** Would an edge from `from` to `to` close a loop? */
-function makesCycle(edges: WfEdge[], from: string, to: string) {
-  const stack = [to];
-  const seen = new Set<string>();
-  while (stack.length) {
-    const cur = stack.pop()!;
-    if (cur === from) return true;
-    if (seen.has(cur)) continue;
-    seen.add(cur);
-    for (const e of edges) if (e.from === cur) stack.push(e.to);
-  }
-  return false;
 }
 
 /** Text a search matches against, lower case. */
@@ -727,8 +778,7 @@ function Flow({ a, setA, conns, sel, setSel, live, runBlock, busy, onRunStep }: 
   const branchOf = (handle?: string | null): Branch | undefined => (handle && handle !== OUT ? (handle as Branch) : undefined);
 
   const validConnection = (c: Connection | Edge) =>
-    c.target !== TRIGGER_ID && c.source !== c.target && !isDeco(c.source) && !isDeco(c.target)
-    && !makesCycle(a.edges, c.source, c.target);
+    c.target !== TRIGGER_ID && c.source !== c.target && !isDeco(c.source) && !isDeco(c.target);
 
   // one edge per output: connecting again replaces it
   const connect = (from: string, to: string, branch?: Branch) =>
@@ -937,6 +987,7 @@ function Flow({ a, setA, conns, sel, setSel, live, runBlock, busy, onRunStep }: 
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}

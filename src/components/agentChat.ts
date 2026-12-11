@@ -25,13 +25,14 @@ import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
+import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
 export type ChatItem =
   | { role: "user"; text: string; files?: string[] }
-  /** `agentId` names the speaker in a group thread. */
-  | { role: "agent"; text: string; agentId?: string }
+  /** `agentId` names the speaker in a group thread; `node` the flow node that answered. */
+  | { role: "agent"; text: string; agentId?: string; node?: string }
   /** The orchestrator hands a task to a member (agent ids). */
   | { role: "handoff"; from: string; to: string; task: string }
   | { role: "tool"; name: string }
@@ -40,7 +41,19 @@ export type ChatItem =
   | { role: "board"; text: string }
   | CardItem
   | ApprovalItem
+  | FlowItem
+  /** A Command or Condition node's result in a flow run. */
+  | { role: "step"; name: string; text: string; ok: boolean }
   | { role: "error"; text: string };
+
+/** One node of a flow run: its last run number, and its limit (`max_runs`). */
+export type FlowStage = { nodeId: string; name: string; runNo: number; limit: number; status: "running" | "ok" | "failed" | "skipped" | "cancelled" };
+
+/** A flow run from the agent's loop rules (flowState.ts); "stopped" = cut off by a reload. */
+export type FlowItem = { role: "flow"; runId: string; stages: FlowStage[]; status: "running" | "ok" | "failed" | "cancelled" | "stopped" };
+
+/** An Agent node's CLI conversation in a thread, resumed on the next message. */
+export type NodeSession = { account: string; kind: Kind; id: string };
 
 /** An agent asks to run something not on its allow list (board_mcp.rs `approve`). */
 export type ApprovalItem = {
@@ -104,6 +117,8 @@ export type Chat = {
   groupId?: string;
   /** A team thread's CLI conversation per agent, created on the agent's first turn. `account` is the one that answered first. */
   sessions?: Record<string, { id: string; started: boolean; account?: string }>;
+  /** Each flow node's last session in this thread, by node id (the agent's loop rules). */
+  flowSessions?: Record<string, NodeSession>;
 };
 
 export type Frequency = "hour" | "day" | "weekday" | "week";
@@ -160,6 +175,8 @@ export type Agent = {
   boardAuto?: boolean;
   /** Patterns the user allowed with "Always allow" (Claude permission syntax). */
   allow?: string[];
+  /** Loop rules: the automation a message in its thread runs instead of a plain turn. */
+  loop?: string;
   created: number;
 };
 
@@ -209,7 +226,7 @@ function load<T>(key: string, fallback: T): T {
   try { const v = localStorage.getItem(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; }
 }
 
-let chats: Chat[] = closeStale(load<Chat[]>(CHATS_KEY, []));
+let chats: Chat[] = closeStale(load<Chat[]>(CHATS_KEY, [])).map((c) => ({ ...c, items: staleFlows(c.items) }));
 let agents: Agent[] = (load<Agent[] | null>(AGENTS_KEY, null) ?? migrate()).map(upgrade);
 let cards: Card[] = load<Card[]>(BOARD_KEY, []);
 let groups: Group[] = load<Group[]>(GROUPS_KEY, []);
@@ -707,8 +724,9 @@ export function answerProposal(chatId: string, index: number, add: boolean) {
   update(chatId, (c) => ({ ...c, items: c.items.map((x, i) => (i === index ? { ...it, state: add ? "added" : "skipped", cardId } : x)) }));
 }
 
-/** The agent's system instructions: who it is, its rules and what it remembers. */
-function systemPrompt(a: Agent, team = false): string {
+/** The agent's system instructions: who it is, its rules and what it remembers. `remember`: told how
+ *  to save memories (not in team turns, which write none). */
+function systemPrompt(a: Agent, team = false, remember = !team): string {
   const parts = [`You are "${a.name}", an agent working in OpenTerm.`];
   if (a.instructions.trim()) parts.push(`Your instructions:\n${a.instructions.trim()}`);
   const skills = attached(a);
@@ -723,7 +741,7 @@ function systemPrompt(a: Agent, team = false): string {
       ? `Your saved memories (${a.memories.length}):\n${a.memories.map((m) => `- ${m.text}`).join("\n")}`
       : "You have no saved memories yet.");
     // team turns don't write memory, so they aren't told how
-    if (!team) parts.push([
+    if (remember) parts.push([
       "To save a fact that will matter in later conversations (a preference, a decision, how this project works), write it on its own line as <remember>the fact</remember>.",
       `Keep each fact under ${MEMORY_TEXT} characters and self-contained. To drop a saved fact that is wrong or outdated, write <forget>its exact text</forget>.`,
       "Do not save secrets, passwords or tokens.",
@@ -750,7 +768,8 @@ function applyMemory(agentId: string | undefined, text: string): { text: string;
   return { text: text.replace(REMEMBER, "").replace(FORGET, "").replace(/\n{3,}/g, "\n\n").trim(), saved, dropped };
 }
 
-export function sendChat(id: string, text: string, files: string[] = []) {
+/** `plain`: a plain turn even when the agent has loop rules (a routine's run). */
+export function sendChat(id: string, text: string, files: string[] = [], plain = false) {
   const chat = chats.find((c) => c.id === id);
   if (!chat || running.has(id) || chat.pending !== undefined || (!text.trim() && !files.length)) return;
   const title = text.trim().split("\n")[0].slice(0, 80) || files.map((f) => f.split("/").pop()).join(", ").slice(0, 80);
@@ -760,7 +779,126 @@ export function sendChat(id: string, text: string, files: string[] = []) {
   }));
   // move the thread to the top
   chats = [chats.find((c) => c.id === id)!, ...chats.filter((c) => c.id !== id)];
-  run(id, text, files);
+  const loop = agents.find((a) => a.id === chat.agentId)?.loop;
+  // loop rules run in the agent's main conversation only; task threads and groups keep plain turns
+  if (loop && !plain && !chat.task && !chat.groupId) runFlow(id, loop, text, files);
+  else run(id, text, files);
+}
+
+/** A flow run started from a thread: its run id once Rust gave it, and events that came before. */
+type FlowRun = { runId: string | null; early: FlowEvent[] };
+/** The flow run of each thread running one, by chat id. */
+const flows = new Map<string, FlowRun>();
+
+/** Runs the agent's loop rules (automation `loop`) as this turn; a missing automation runs a plain turn. */
+function runFlow(id: string, loop: string, text: string, files: string[]) {
+  const chat = chats.find((c) => c.id === id);
+  if (!chat) return;
+  const agent = agents.find((a) => a.id === chat.agentId);
+  // the agent was removed meanwhile: a plain turn answers the way it does for a thread with no agent
+  if (!agent) { run(id, text, files); return; }
+  const fr: FlowRun = { runId: null, early: [] };
+  let stopped = false;
+  flows.set(id, fr);
+  running.set(id, () => {
+    stopped = true;
+    if (fr.runId) void invoke("automation_cancel", { runId: fr.runId }).catch(() => {});
+  });
+  commit();
+  const end = () => {
+    if (flows.get(id) === fr) flows.delete(id);
+    running.delete(id);
+    commit();
+  };
+  void (async () => {
+    let autos: { id: string }[];
+    try {
+      autos = await invoke<{ id: string }[]>("automations_get");
+    } catch (err) {
+      push(id, { role: "error", text: tr("agents.flowNoList", { error: String(err) }) });
+      end();
+      return;
+    }
+    // the automation was deleted: the agent answers with a plain turn
+    if (!autos.some((a) => a.id === loop)) {
+      end();
+      if (!stopped) run(id, text, files);
+      return;
+    }
+    if (stopped) { end(); return; }
+    const [type, val] = chat.pick.split(":");
+    const cwd = chat.cwd || workspaces.get(agent.id) || "";
+    const ctx = {
+      chatId: id, agentId: agent.id, agentName: agent.name, cwd, mode: chat.mode,
+      allow: [...(agent.allow ?? []), ...(chat.allow ?? [])],
+      // no <take> in a flow, as in team turns; memory is still applied at the end
+      system: systemPrompt(agent, true, true),
+      skills: attached(agent).length > 0, mcp: agent.mcp ?? [], files,
+      providerId: chat.account ?? (type === "id" ? val : undefined),
+      kind: chat.account ? undefined : type === "kind" ? (val as Kind) : undefined,
+      model: agent.model || undefined,
+      message: turnPrompt(text, files),
+      nodeSessions: chat.flowSessions ?? {},
+    };
+    let runId: string;
+    try {
+      runId = await invoke<string>("automation_run_thread", { id: loop, ctx });
+    } catch (err) {
+      push(id, { role: "error", text: String(err) });
+      end();
+      return;
+    }
+    fr.runId = runId;
+    push(id, { role: "flow", runId, stages: [], status: "running" });
+    // a stop pressed while the run was starting
+    if (stopped) void invoke("automation_cancel", { runId }).catch(() => {});
+    const early = fr.early.filter((e) => e.runId === runId);
+    fr.early = [];
+    early.forEach((e) => flowEvent(id, agent.id, e));
+  })();
+}
+
+/** One event of a thread's flow run. */
+function flowEvent(chatId: string, agentId: string, ev: FlowEvent) {
+  if (ev.kind === "session") {
+    update(chatId, (c) => ({ ...c, flowSessions: { ...c.flowSessions, [ev.nodeId]: ev.session } }));
+    return;
+  }
+  if (ev.kind === "answer") {
+    // cards the agent proposes or moves apply now; memory tags are hidden: <remember> in an answer that is
+    // not the last one is dropped on purpose, since memory is written once, from the final answer
+    const { text, items } = applyBoard(agentId, ev.text, chats.find((c) => c.id === chatId)?.cwd || undefined, true);
+    update(chatId, (c) => ({ ...c, items: [...applyFlowEvent(c.items, { ...ev, text: text.replace(REMEMBER, "").replace(FORGET, "").trim() }), ...items].slice(-MAX_ITEMS), updated: Date.now() }));
+    return;
+  }
+  update(chatId, (c) => ({ ...c, items: applyFlowEvent(c.items, ev).slice(-MAX_ITEMS), updated: Date.now() }));
+  if (ev.kind !== "done") return;
+  if (ev.status === "ok" && ev.text) {
+    const { saved, dropped } = applyMemory(agentId, ev.text);
+    saved.forEach((f) => push(chatId, { role: "memory", text: f }));
+    if (dropped.length) push(chatId, { role: "memory", text: `− ${dropped.join("; ")}` });
+  }
+  if (ev.status === "failed") push(chatId, { role: "error", text: ev.text?.trim() || tr("agents.flowFailed") });
+  flows.delete(chatId);
+  running.delete(chatId);
+  commit();
+}
+
+/** Shows flow runs in their threads. App starts it once. */
+export function startFlows() {
+  // runs started before a reload can't be stopped from here any more
+  void invoke("automation_reset_chat_runs").catch(() => {});
+  const un = listen<FlowEvent>("flow-event", ({ payload: e }) => {
+    const fr = flows.get(e.chatId);
+    // a run this page did not start (one from before a reload)
+    if (!fr) return;
+    const chat = chats.find((c) => c.id === e.chatId);
+    // the thread was removed mid-run (its stop already went out): forget the run
+    if (!chat?.agentId) { flows.delete(e.chatId); running.delete(e.chatId); commit(); return; }
+    if (fr.runId === null) { fr.early.push(e); return; }
+    if (e.runId === fr.runId) flowEvent(e.chatId, chat.agentId, e);
+  });
+  return () => { void un.then((f) => f()); };
 }
 
 /** Runs one turn of a thread whose user message is already in it. */
@@ -780,9 +918,7 @@ function run(id: string, text: string, files: string[] = []) {
     if (dropped.length) push(id, { role: "memory", text: `− ${dropped.join("; ")}` });
   };
   const handle = runAgent({
-    prompt: files.length
-      ? `${text.trim()}\n\nAttached files (read them as needed):\n${files.map((f) => `- ${f}`).join("\n")}`.trim()
-      : text.trim(),
+    prompt: turnPrompt(text, files),
     files,
     system: agent ? systemPrompt(agent) : undefined,
     skills: agent ? attached(agent).length > 0 : false,
@@ -1094,7 +1230,7 @@ export function runRoutine(agentId: string, routineId: string): boolean {
     const main = mainThread(agentId);
     if (running.has(main)) return false;
     update(main, (c) => ({ ...c, routine: r.id }));
-    sendChat(main, r.prompt);
+    sendChat(main, r.prompt, [], true);
   } else {
     startTask(agentId, r.prompt, r.id);
   }

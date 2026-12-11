@@ -1154,15 +1154,13 @@ async fn execute(
     status.to_string()
 }
 
-/// Fills `{{name}}` params into everything a node runs or compares. `message` (a run from a thread)
-/// fills `{{message}}`, in place of any param of that name; outside a thread it is empty unless a param
-/// fills it. Commands keep `{{message}}` as written: they read the message from `OPENTERM_MESSAGE`, so
-/// the user's text never becomes shell code.
+/// Fills `{{name}}` params into everything a node runs or compares. `message` is reserved on every
+/// run: a param of that name is dropped. `message` (a run from a thread) fills `{{message}}`; outside
+/// a thread it is empty. Commands keep `{{message}}` as written: they read the message from
+/// `OPENTERM_MESSAGE`, so neither the user's text nor a param ever becomes shell code.
 fn fill_graph(auto: &Automation, params: &HashMap<String, String>, message: Option<&str>) -> Graph {
     let mut params = params.clone();
-    if message.is_some() {
-        params.remove("message");
-    }
+    params.remove("message");
     let text = |s: &str| substitute(s, &params).replace(MESSAGE, message.unwrap_or_default());
     let nodes = auto
         .nodes
@@ -2050,9 +2048,28 @@ mod tests {
         let r = run_with(&auto, &params, Some(thread("fix it", &[])), fake_agent()).await;
         assert!(status_of(&r, "g").output.contains("got: do: fix it"), "{}", status_of(&r, "g").output);
         assert_eq!(status_of(&r, "m").output, "fix it");
-        // a manual run keeps filling a param called message
+        // outside a thread the message is empty, even with a param called message
         let r = run_with(&auto, &params, None, fake_agent()).await;
-        assert!(status_of(&r, "g").output.contains("got: do: param"));
+        let g = &status_of(&r, "g").output;
+        assert!(g.contains("got: do:") && !g.contains("param"), "{g}");
+        assert_eq!(status_of(&r, "m").output, "");
+    }
+
+    #[tokio::test]
+    async fn message_param_never_enters_commands_outside_thread() {
+        let nodes = vec![cmd("a", r#"echo "{{message}}""#)];
+        let auto = auto_with(vec![], nodes, vec![edge("trigger", "a", None)]);
+        let mut params = HashMap::new();
+        params.insert("message".to_string(), r#""; echo PWNED; echo ""#.to_string());
+        let g = fill_graph(&auto, &params, None);
+        match &g.nodes[0].kind {
+            NodeKind::Command { command, .. } => assert_eq!(command, r#"echo "{{message}}""#),
+            _ => unreachable!(),
+        }
+        let r = run_with(&auto, &params, None, fake_agent()).await;
+        let a = status_of(&r, "a");
+        assert_eq!(a.output, "{{message}}\n");
+        assert!(!a.output.contains("PWNED"));
     }
 
     #[test]

@@ -70,9 +70,10 @@ export function nodeTexts(n: WfNode): string[] {
 
 const PLACEHOLDER_RE = /\{\{([^{}\s]+)\}\}/g;
 
+/** Params a run asks for. Never `message`: it is reserved (the thread's message, empty on other runs). */
 export function findParams(nodes: WfNode[]): string[] {
   const set = new Set<string>();
-  for (const n of nodes) for (const text of nodeTexts(n)) for (const m of text.matchAll(PLACEHOLDER_RE)) if (!m[1].startsWith("prev.")) set.add(m[1]);
+  for (const n of nodes) for (const text of nodeTexts(n)) for (const m of text.matchAll(PLACEHOLDER_RE)) if (!m[1].startsWith("prev.") && m[1] !== "message") set.add(m[1]);
   return [...set];
 }
 

@@ -459,7 +459,7 @@ function Inspector({ sel, a, conns, accounts, patch, patchNode, remove, close, r
           </label>
         ) : <p className="ae-insp-hint">{t("automations.triggerManualHint")}</p>}
         {a.schedule && findParams(a.nodes).length > 0 && <div className="ae-warn">{t("automations.paramsNoSchedule")}</div>}
-        {findParams(a.nodes).includes("message") && <div className="ae-warn">{t("automations.messageParam")}</div>}
+        {a.nodes.some((n) => nodeTexts(n).some((x) => x.includes(MESSAGE))) && <div className="ae-warn">{t("automations.messageParam")}</div>}
         <div className="wf-insp-sec">
           <header className="ae-head"><h3>{t("automations.target")}</h3><TargetSwitch target={a.target} onChange={(target) => patch({ target })} /></header>
           <TargetFields target={a.target} conns={conns} onChange={(target) => patch({ target })} />

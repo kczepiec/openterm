@@ -15,7 +15,7 @@ Shell, SSH, Proxmox and Docker in one window, with Claude Code and Codex agents 
 
 <br>
 
-<img src="docs/screenshot.png" alt="OpenTerm main window" width="100%">
+<img src="docs/demo.gif" alt="OpenTerm walkthrough: terminal, SSH, monitoring, agents and board" width="100%">
 
 </div>
 

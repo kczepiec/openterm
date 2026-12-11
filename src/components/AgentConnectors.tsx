@@ -48,6 +48,8 @@ const PRESETS: Preset[] = [
   { key: "playwright", name: "Playwright", about: "presetPlaywright", draft: stdio("npx", ["-y", "@playwright/mcp@latest"]) },
   { key: "filesystem", name: "Filesystem", about: "presetFilesystem", draft: stdio("npx", ["-y", "@modelcontextprotocol/server-filesystem", "~/Documents"]) },
   { key: "fetch", name: "Fetch", about: "presetFetch", draft: stdio("uvx", ["mcp-server-fetch"]) },
+  // Figma's official remote server: reads designs and writes to the canvas; sign-in is OAuth, done once in the CLI
+  { key: "figma", name: "Figma", about: "presetFigma", draft: http("https://mcp.figma.com/mcp", false) },
   // Jira Cloud through the community mcp-atlassian server; the API token goes to the keychain
   { key: "jira", name: "Jira", about: "presetJira", draft: stdio("uvx", ["mcp-atlassian"], [
     { name: "JIRA_URL", secret: false, value: "", hint: "https://your-company.atlassian.net" },

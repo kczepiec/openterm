@@ -260,7 +260,13 @@ pub(crate) fn claude_config(servers: &[Server]) -> serde_json::Value {
                 if s.bearer {
                     headers.insert("Authorization".into(), format!("Bearer {}", secret(s, TOKEN)).into());
                 }
-                serde_json::json!({ "type": "http", "url": s.url, "headers": headers })
+                // no headers key when there are none: the entry then matches what `claude mcp add` writes,
+                // so a server signed in to with OAuth in the CLI (Figma) is recognised as the same server
+                if headers.is_empty() {
+                    serde_json::json!({ "type": "http", "url": s.url })
+                } else {
+                    serde_json::json!({ "type": "http", "url": s.url, "headers": headers })
+                }
             }
         };
         map.insert(s.id.clone(), entry);

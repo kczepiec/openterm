@@ -446,17 +446,21 @@ function boardPrompt(a: Agent): string {
   const proj = (c: Card) => (c.project ? `, project ${c.project.split("/").filter(Boolean).pop()}` : "");
   const open = cards.filter((c) => c.column !== "done").sort((p, q) => q.updated - p.updated).slice(0, BOARD_IN_PROMPT);
   return [
-    "The board is a kanban shared by the user and all agents" + (agents.length > 1 ? ` (${agents.map((x) => x.name).join(", ")})` : "") + ".",
+    "## The OpenTerm board\nThe board is a kanban in OpenTerm shared by the user and all agents" + (agents.length > 1 ? ` (${agents.map((x) => x.name).join(", ")})` : "") + ".",
     open.length
       ? `Open cards:\n${open.map((c) => `- [${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${c.agentId === a.id ? "you" : name(c.agentId)}${proj(c)})`).join("\n")}`
       : "The board has no open cards.",
     [
-      "To add a card, write on its own line <card title=\"short title\" for=\"agent name\">what needs doing</card>; leave out for= when anybody can do it. The card gets the project you are working in.",
-      "The user sees each card you write as a proposal and decides whether it goes on the board, so propose a card only when it is worth tracking and do not take it in the same reply.",
-      "To start working on a card in a new task of yours, write <take card=\"id\"/>.",
-      "To move a card, write <move card=\"id\" to=\"todo|doing|review|done\"/>: review when the user should check it, done when nothing is left.",
+      "You can add, take and move cards yourself. There is no tool for this and you need none: OpenTerm reads the tags below in the text of your reply, acts on them and hides them.",
+      "So when the user asks you to add a task or card to the board, write the tag in your reply. Do not look for a board tool, an MCP server or a tasks file, and never use another service's board (Vercel, Jira, Linear) for it unless the user names that service.",
+      "",
+      "- Add a card: write on its own line <card title=\"short title\" for=\"agent name\">what needs doing</card>. Leave out for= when anybody can do it. The card gets the project you are working in. Example: <card title=\"Fix the flaky SSH reconnect test\">Fails about 1 in 10 runs on CI.</card>",
+      "  The user sees each card you write as a proposal and decides whether it goes on the board, so propose a card only when it is worth tracking, and do not take it in the same reply.",
+      "- Start working on a card in a new task of yours: <take card=\"id\"/>",
+      "- Move a card: <move card=\"id\" to=\"todo|doing|review|done\"/>. Use review when the user should check it, done when nothing is left.",
+      "",
       "Use the board for work that should be tracked or handed over, not for every step.",
-    ].join(" "),
+    ].join("\n"),
   ].join("\n\n");
 }
 

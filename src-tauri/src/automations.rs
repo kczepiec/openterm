@@ -19,6 +19,8 @@ use tokio::sync::{mpsc, watch};
 
 const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_RUNS: usize = 100;
+/// Node visits per host before a run is stopped (loops, limit skips included).
+const MAX_VISITS: u32 = 50;
 const DEFAULT_STEP_TIMEOUT: u64 = 1800;
 /// How much of the previous step's output `{{prev.output}}` carries (its end).
 const PREV_OUTPUT_MAX: usize = 16 * 1024;
@@ -103,6 +105,9 @@ pub struct Node {
     pub x: f64,
     #[serde(default)]
     pub y: f64,
+    /// how many times the node may run in one flow (loops); default 3
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u32>,
     #[serde(flatten)]
     pub kind: NodeKind,
 }
@@ -203,6 +208,7 @@ fn migrate(mut a: Automation) -> Automation {
             name: s.name,
             x: (i + 1) as f64 * MIGRATE_GAP_X,
             y: 0.0,
+            max_runs: None,
             kind: NodeKind::Command { command: s.command, continue_on_error: s.continue_on_error, timeout_secs: s.timeout_secs },
         });
         a.edges.push(Edge { from: prev, to: id.clone(), branch: None });
@@ -225,6 +231,9 @@ pub struct StepRun {
     /// branch a condition took: yes | no
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// which run of the node this is, for nodes that can repeat
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_no: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -559,6 +568,11 @@ async fn ask_agent(
     outcome.unwrap_or_else(|| Err(crate::i18n::tr("the agent ended without an answer", "agent zakończył bez odpowiedzi").into()))
 }
 
+/// How many times a node may run in one flow: default 3, 1..=10.
+fn limit_of(n: &Node) -> u32 {
+    n.max_runs.unwrap_or(3).clamp(1, 10)
+}
+
 fn node_label(n: &Node) -> String {
     if let Some(name) = n.name.as_ref().filter(|s| !s.trim().is_empty()) {
         return name.clone();
@@ -628,7 +642,15 @@ async fn run_host(
     for (si, ni) in order.iter().enumerate() {
         slot[*ni] = si;
     }
-    let mut visited = vec![false; graph.nodes.len()];
+    // how often each node ran, and the StepRun of its latest run
+    let mut runs = vec![0u32; graph.nodes.len()];
+    let mut latest = slot.clone();
+    let mut visits = 0u32;
+    // a node can repeat when it has a limit or an edge leads back to it
+    let repeats = |ni: usize| {
+        graph.nodes[ni].max_runs.is_some()
+            || graph.edges.iter().any(|e| graph.index(&e.to) == Some(ni) && graph.index(&e.from).is_some_and(|f| slot[f] >= slot[ni]))
+    };
     let mut host_ok = true;
     // (succeeded, output) of the last node that ran
     let mut last: Option<(bool, String)> = None;
@@ -637,28 +659,68 @@ async fn run_host(
         if *cancel.borrow() {
             break;
         }
-        let si = slot[ni];
         let node = &graph.nodes[ni];
+        // writes `msg` to the node's latest StepRun and sets its status
+        let mark = |si: usize, status: &str, msg: String| {
+            upd(&run, |r| {
+                let s = &mut r.hosts[hi].steps[si];
+                append_output(&mut s.output, &format!("{msg}\n"));
+                s.status = status.into();
+            });
+            emit(
+                "automation-progress",
+                json!({"run_id": run_id, "host": plan.label, "host_index": hi, "step_index": si, "node_id": node.id, "status": status, "chunk": null}),
+            );
+        };
+        visits += 1;
+        if visits > MAX_VISITS {
+            mark(latest[ni], "failed", crate::t!("stopped: more than {MAX_VISITS} steps ran in this flow", "zatrzymano: w tym przepływie wykonało się ponad {MAX_VISITS} kroków"));
+            host_ok = false;
+            break;
+        }
+        let limit = limit_of(node);
+        if runs[ni] >= limit {
+            let n = runs[ni];
+            let msg = crate::t!("limit reached: ran {n} times", "limit osiągnięty: wykonano {n} razy");
+            if let Some(f) = graph.next(&node.id, Some(Branch::Fail)) {
+                mark(latest[ni], "skipped", msg);
+                cur = Some(f);
+            } else {
+                mark(latest[ni], "failed", msg);
+                host_ok = false;
+                break;
+            }
+            continue;
+        }
+        runs[ni] += 1;
+        let si = if runs[ni] == 1 {
+            if repeats(ni) {
+                upd(&run, |r| r.hosts[hi].steps[slot[ni]].run_no = Some(1));
+            }
+            slot[ni]
+        } else {
+            let mut idx = 0;
+            upd(&run, |r| {
+                let mut s = r.hosts[hi].steps[slot[ni]].clone();
+                s.status = "running".into();
+                s.exit_code = None;
+                s.output = String::new();
+                s.duration_ms = 0;
+                s.branch = None;
+                s.run_no = Some(runs[ni]);
+                r.hosts[hi].steps.push(s);
+                idx = r.hosts[hi].steps.len() - 1;
+            });
+            idx
+        };
+        latest[ni] = si;
         let progress = |status: &str, chunk: Option<&str>| {
             emit(
                 "automation-progress",
                 json!({"run_id": run_id, "host": plan.label, "host_index": hi, "step_index": si, "node_id": node.id, "status": status, "chunk": chunk}),
             );
         };
-        let fail = |msg: String| {
-            upd(&run, |r| {
-                let s = &mut r.hosts[hi].steps[si];
-                append_output(&mut s.output, &format!("{msg}\n"));
-                s.status = "failed".into();
-            });
-            progress("failed", None);
-        };
-        if visited[ni] {
-            fail(crate::i18n::tr("this step was already run: the flow has a loop", "ten krok już się wykonał: przepływ ma pętlę").into());
-            host_ok = false;
-            break;
-        }
-        visited[ni] = true;
+        let fail = |msg: String| mark(si, "failed", msg);
         upd(&run, |r| r.hosts[hi].steps[si].status = "running".into());
         progress("running", None);
         let start = Instant::now();
@@ -1000,6 +1062,7 @@ fn new_run(run_id: &str, auto: &Automation, trigger: &str, plans: &[HostPlan], g
                             output: String::new(),
                             duration_ms: 0,
                             branch: None,
+                            run_no: None,
                         }
                     })
                     .collect(),
@@ -1285,11 +1348,11 @@ mod tests {
     }
 
     fn cmd(id: &str, c: &str) -> Node {
-        Node { id: id.into(), name: None, x: 0.0, y: 0.0, kind: NodeKind::Command { command: c.into(), continue_on_error: false, timeout_secs: None } }
+        Node { id: id.into(), name: None, x: 0.0, y: 0.0, max_runs: None, kind: NodeKind::Command { command: c.into(), continue_on_error: false, timeout_secs: None } }
     }
 
     fn cond(id: &str, test: CondTest, value: &str) -> Node {
-        Node { id: id.into(), name: None, x: 0.0, y: 0.0, kind: NodeKind::Condition { test, value: value.into(), provider: None, agent_kind: None } }
+        Node { id: id.into(), name: None, x: 0.0, y: 0.0, max_runs: None, kind: NodeKind::Condition { test, value: value.into(), provider: None, agent_kind: None } }
     }
 
     fn edge(from: &str, to: &str, branch: Option<Branch>) -> Edge {
@@ -1352,7 +1415,7 @@ mod tests {
 
     #[tokio::test]
     async fn notify_sends_and_continues() {
-        let note = Node { id: "m".into(), name: None, x: 0.0, y: 0.0, kind: NodeKind::Notify { title: "Done".into(), body: "all good".into() } };
+        let note = Node { id: "m".into(), name: None, x: 0.0, y: 0.0, max_runs: None, kind: NodeKind::Notify { title: "Done".into(), body: "all good".into() } };
         let nodes = vec![cmd("a", "false"), note, cond("c", CondTest::ExitOk, ""), cmd("y", "echo yes"), cmd("n", "echo no")];
         let edges = vec![
             edge("trigger", "a", None),
@@ -1390,6 +1453,7 @@ mod tests {
             name: None,
             x: 0.0,
             y: 0.0,
+            max_runs: None,
             kind: NodeKind::Agent {
                 prompt: prompt.into(),
                 model: String::new(),
@@ -1418,6 +1482,7 @@ mod tests {
             name: None,
             x: 0.0,
             y: 0.0,
+            max_runs: None,
             kind: NodeKind::Condition { test: CondTest::Agent, value: "Did it greet?".into(), provider: None, agent_kind: None },
         };
         for (echo, taken, skipped) in [("echo hello", "y", "n"), ("echo bye", "n", "y")] {
@@ -1462,12 +1527,63 @@ mod tests {
         assert_eq!(r.status, "ok");
     }
 
+    fn runs_of<'a>(r: &'a Run, id: &str) -> Vec<&'a StepRun> {
+        r.hosts[0].steps.iter().filter(|s| s.node_id.as_deref() == Some(id)).collect()
+    }
+
+    fn limited(mut n: Node, max: u32) -> Node {
+        n.max_runs = Some(max);
+        n
+    }
+
     #[tokio::test]
-    async fn loop_is_stopped() {
+    async fn loop_without_failure_ends_at_the_limit() {
         let nodes = vec![cmd("a", "true"), cmd("b", "true")];
         let edges = vec![edge("trigger", "a", None), edge("a", "b", None), edge("b", "a", None)];
         let r = run_auto(auto_with(vec![], nodes, edges)).await;
         assert_eq!(r.status, "failed");
+        assert_eq!(runs_of(&r, "a").len(), 3);
+        assert_eq!(runs_of(&r, "a").iter().map(|s| s.run_no).collect::<Vec<_>>(), vec![Some(1), Some(2), Some(3)]);
+    }
+
+    #[tokio::test]
+    async fn loop_runs_until_its_limit() {
+        let nodes = vec![cmd("a", "true"), limited(cmd("b", "false"), 2)];
+        let edges = vec![edge("trigger", "a", None), edge("a", "b", None), edge("b", "a", Some(Branch::Fail))];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(r.status, "failed");
+        let b = runs_of(&r, "b");
+        assert_eq!(b.len(), 2);
+        assert_eq!((b[0].run_no, b[1].run_no), (Some(1), Some(2)));
+        assert!(b[1].output.contains("ran 2 times"), "{}", b[1].output);
+    }
+
+    #[tokio::test]
+    async fn limit_takes_the_fail_branch() {
+        let nodes = vec![limited(cmd("a", "true"), 1), cmd("b", "true"), cmd("c", "echo limit")];
+        let edges = vec![edge("trigger", "a", None), edge("a", "b", None), edge("b", "a", None), edge("a", "c", Some(Branch::Fail))];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(runs_of(&r, "a").len(), 1);
+        assert_eq!(runs_of(&r, "b").len(), 1);
+        assert_eq!(status_of(&r, "c").status, "ok");
+        assert!(status_of(&r, "a").output.contains("ran 1 times"));
+        assert_eq!(r.status, "ok");
+    }
+
+    #[tokio::test]
+    async fn fail_loop_is_capped() {
+        let nodes = vec![limited(cmd("a", "false"), 10), limited(cmd("b", "false"), 10)];
+        let edges = vec![edge("trigger", "a", None), edge("a", "b", Some(Branch::Fail)), edge("b", "a", Some(Branch::Fail))];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(r.status, "failed");
+        assert!(r.hosts[0].steps.len() <= MAX_VISITS as usize);
+    }
+
+    #[test]
+    fn old_files_have_no_run_no() {
+        let s: StepRun = serde_json::from_str(r#"{"name":"n","command":"c","status":"ok","exit_code":0,"output":"","duration_ms":1}"#).unwrap();
+        assert_eq!(s.run_no, None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("run_no"));
     }
 
     #[tokio::test]

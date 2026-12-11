@@ -150,6 +150,8 @@ pub fn run() {
             board_mcp::board_tool_reply,
             board_mcp::approval_reply,
             board_mcp::approval_reset,
+            board_mcp::team_reply,
+            board_mcp::team_reset,
             approval::agent_audit_read,
             jira::jira_token_set,
             jira::jira_token_has,

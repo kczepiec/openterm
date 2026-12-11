@@ -641,6 +641,7 @@ impl Drop for Running {
 }
 
 /// One agent turn, as `agent_run` and the automation runner start it.
+#[derive(Clone)]
 pub(crate) struct AgentReq {
     pub provider_id: Option<String>,
     pub kind: Option<Kind>,
@@ -666,6 +667,8 @@ pub(crate) struct AgentReq {
     pub allow: Vec<String>,
     /// Role in a group chat: "orchestrator", "reader" or "editor". Sets the turn's mode and tools.
     pub team_role: Option<String>,
+    /// A turn that may not take board cards (a flow run from a thread), as in a group turn.
+    pub no_cards: bool,
 }
 
 /// Claude's permission flags for a turn. In `default` and `acceptEdits` a turn with the board server
@@ -731,7 +734,7 @@ pub async fn agent_run(
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), Run { cancel: tx, team: team_role.is_some() });
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role, no_cards: false };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -742,6 +745,11 @@ pub async fn agent_run(
     res
 }
 
+/// The board identity a turn registers: group turns and `no_cards` turns cannot take cards.
+fn board_run(b: crate::board_mcp::BoardRun, team_role: Option<&str>, no_cards: bool) -> crate::board_mcp::BoardRun {
+    crate::board_mcp::BoardRun { group: team_role.is_some() || no_cards, ..b }
+}
+
 /// Runs one agent turn; `emit` gets every event. Setting `cancel` to true stops it.
 pub(crate) async fn run_turn(
     app: &AppHandle,
@@ -749,10 +757,10 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role, no_cards } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
     // the board tools, for this turn only; the token is dropped with `_board`
-    let _board = board.and_then(|b| crate::board_mcp::register(app, crate::board_mcp::BoardRun { group: team_role.is_some(), ..b }));
+    let _board = board.and_then(|b| crate::board_mcp::register(app, board_run(b, team_role.as_deref(), no_cards)));
     let board_ep = _board.as_ref().map(|a| (a.url.clone(), a.token.clone()));
     // removed when the turn ends
     let mut _mcp_file = None;
@@ -915,6 +923,14 @@ mod tests {
     }
     fn allowed(a: &[String]) -> Vec<String> {
         a.iter().skip_while(|x| *x != "--allowedTools").skip(1).take_while(|x| !x.starts_with("--")).cloned().collect()
+    }
+
+    #[test]
+    fn no_cards_turns_refuse_cards() {
+        let b = || crate::board_mcp::BoardRun { agent_id: "a".into(), chat_id: "c".into(), agent_name: "A".into(), cwd: None, team: None, group: false };
+        assert!(board_run(b(), None, true).group);
+        assert!(board_run(b(), Some("editor"), false).group);
+        assert!(!board_run(b(), None, false).group);
     }
 
     #[test]

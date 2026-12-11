@@ -101,6 +101,17 @@ case "providers_list": return [
         let idx = 0;
         return new Promise((done) => setTimeout(() => { send({ type: "delta", text: "Port 3000 jest zajęty. Sprawdź proces:\n\n```sh\nlsof -i :3000\n```\n\nPotem go zakończ:\n\n```sh\nkill -9 12345\n```" }); send({ type: "done" }); done(null); }, 300));
       }
+      // Jira: a small project whose statuses follow the board
+      case "jira_token_has": return !!(window as unknown as { __jiraToken?: boolean }).__jiraToken;
+      case "jira_token_set": (window as unknown as { __jiraToken?: boolean }).__jiraToken = !!(args as { token: string }).token; return null;
+      case "jira_test": return "Demo User · Operations";
+      case "jira_issues": return [
+        { key: "OPS-12", summary: "Renew the wildcard TLS certificate", description: "Expires on the 20th.", status: "To Do", category: "new", updated: "2026-12-11T10:00:00.000+0100" },
+        { key: "OPS-9", summary: "Move backups to the new bucket", description: "", status: "In Progress", category: "indeterminate", updated: "2026-12-10T10:00:00.000+0100" },
+        { key: "OPS-7", summary: "Review the firewall rules", description: "", status: "In Review", category: "indeterminate", updated: "2026-12-09T10:00:00.000+0100" },
+      ];
+      case "jira_move": return ({ todo: "To Do", doing: "In Progress", review: "In Review", done: "Done" } as Record<string, string>)[(args as { column: string }).column];
+      case "jira_create": return "OPS-13";
       case "proxmox_clusters": return [{ id: "c1", name: "Homelab", host: "192.168.1.10", port: 8006, token_id: "root@pam!openterm", verify_tls: false, ssh_conn: null, has_secret: true }];
       case "proxmox_test": return "Proxmox VE 8.2.4";
       case "proxmox_overview": return {

@@ -2,6 +2,8 @@
   {
     "version": "0.2.13",
     "changes": [
+      { "type": "added", "en": "Board: each workspace has its own cards and can follow one Jira project. Issues become cards, moving a card moves its issue, and Send to Jira turns a card into an issue. Only the workspace in front syncs.", "pl": "Tablica: każdy workspace ma własne karty i może śledzić jeden projekt w Jirze. Zgłoszenia stają się kartami, przesunięcie karty zmienia status zgłoszenia, a „Wyślij do Jiry” robi z karty zgłoszenie. Synchronizuje się tylko aktywny workspace." },
+      { "type": "fixed", "en": "Agents add cards to the board when you ask, instead of looking for a board tool.", "pl": "Agenci dodają karty na tablicę, gdy o to poprosisz, zamiast szukać narzędzia do tablicy." },
       { "type": "added", "en": "Agent connectors: Figma, through Figma's official server. Agents read designs and write to the canvas once you sign in to Figma in the CLI.", "pl": "Konektory agentów: Figma, przez oficjalny serwer Figmy. Agenci czytają projekty i zapisują na płótnie, gdy zalogujesz się do Figmy w CLI." },
       { "type": "added", "en": "Agent connectors: Jira. Agents can search, create and update issues once you give your site, email and an Atlassian API token.", "pl": "Konektory agentów: Jira. Agenci wyszukują, tworzą i zmieniają zgłoszenia, gdy podasz adres witryny, e-mail i token API Atlassian." },
       { "type": "fixed", "en": "Collapsed sidebar: projects, the plus buttons and the account rings line up with the icons above them.", "pl": "Zwinięty pasek boczny: projekty, plusy i pierścienie kont stoją w jednej linii z ikonami nad nimi." }

@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Bot, CircleCheck, CircleDashed, CircleX, Folder, Loader2, MessageSquare, Play, Plus, Square, Trash2, User, X } from "lucide-react";
+import { Bot, CircleCheck, CircleDashed, CircleX, ExternalLink, Folder, Loader2, MessageSquare, Play, Plus, RefreshCw, Send, Square, Trash2, User, X } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useT } from "../i18n";
 import { basename } from "../api";
 import { AgentAvatar, ago, ThreadView } from "./AgentsChat";
@@ -8,6 +10,7 @@ import {
   type Agent, type Card, type Chat, type Column,
 } from "./agentChat";
 import Select from "./Select";
+import { forgetJiraCard, issueUrl, saveJiraLink, sendToJira, syncJira, useJira, type JiraLink } from "./jiraSync";
 import "./AgentsView.css";
 import "./BoardView.css";
 
@@ -21,9 +24,13 @@ function moveTo(card: Card, column: Column) {
   else patchCard(card.id, { column });
 }
 
-export default function BoardView({ projects }: { projects: string[] }) {
+export default function BoardView({ projects, ws, wsName }: { projects: string[]; ws: string; wsName: string }) {
   const t = useT();
-  const { agents, chats, cards, isRunning } = useAgents();
+  const { agents, chats, cards: all, isRunning } = useAgents();
+  // this workspace's cards, and the ones from before workspaces, which every workspace shows
+  const cards = all.filter((c) => !c.ws || c.ws === ws);
+  const jira = useJira(ws);
+  const [jiraOpen, setJiraOpen] = useState(false);
   const [adding, setAdding] = useState<Column | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [filter, setFilter] = useState(() => localStorage.getItem(FILTER_KEY) ?? "");
@@ -38,11 +45,11 @@ export default function BoardView({ projects }: { projects: string[] }) {
   const pickFilter = (v: string) => { setFilter(v); localStorage.setItem(FILTER_KEY, v); };
 
   useEffect(() => {
-    if (!open) return;
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(null); };
+    if (!open && !jiraOpen) return;
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { setOpen(null); setJiraOpen(false); } };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [open]);
+  }, [open, jiraOpen]);
 
   // cards are dragged with pointer events (HTML drag and drop is taken by the window's file drop);
   // the dragged card ignores the pointer so the column under it can be found, so follow it on the window
@@ -79,8 +86,13 @@ export default function BoardView({ projects }: { projects: string[] }) {
   return (
     <div className="view bv">
       <header className="view-head">
-        <div><h1>{t("app.nav_board")}</h1><p>{t("board.subtitle")}</p></div>
+        <div><h1>{t("app.nav_board")}</h1><p>{wsName ? t("board.subtitleWs", { ws: wsName }) : t("board.subtitle")}</p></div>
         <div className="view-actions bv-actions">
+          <button className={`btn bv-jira${jira.status.error ? " err" : ""}`} onClick={() => setJiraOpen(true)}
+            title={jira.status.error ?? (jira.link?.on ? t("board.jiraSynced", { project: jira.link.project }) : t("board.jiraConnect"))}>
+            {jira.status.busy ? <Loader2 size={13} className="spin" /> : <JiraMark />}
+            {jira.link?.on ? jira.link.project : "Jira"}
+          </button>
           <ProjectPicker all projects={allProjects} value={filter} onChange={pickFilter} />
           <button className="btn primary" onClick={() => setAdding("todo")}><Plus size={14} /> {t("board.newCard")}</button>
         </div>
@@ -115,9 +127,12 @@ export default function BoardView({ projects }: { projects: string[] }) {
           })}
         </div>
 
-        <div className={`agv-scrim${card ? " on" : ""}`} onClick={() => setOpen(null)} />
+        <div className={`agv-scrim${card || jiraOpen ? " on" : ""}`} onClick={() => { setOpen(null); setJiraOpen(false); }} />
         <aside className={`agv-drawer bv-drawer${card ? " on" : ""}`} inert={!card} aria-hidden={!card}>
-          {card && <CardPanel key={card.id} card={card} agents={agents} chats={chats} projects={allProjects} isRunning={isRunning} onClose={() => setOpen(null)} />}
+          {card && <CardPanel key={card.id} card={card} ws={ws} link={jira.link} agents={agents} chats={chats} projects={allProjects} isRunning={isRunning} onClose={() => setOpen(null)} />}
+        </aside>
+        <aside className={`agv-drawer bv-drawer${jiraOpen ? " on" : ""}`} inert={!jiraOpen} aria-hidden={!jiraOpen}>
+          {jiraOpen && <JiraPanel key={ws} ws={ws} wsName={wsName} onClose={() => setJiraOpen(false)} />}
         </aside>
       </div>
     </div>
@@ -196,7 +211,12 @@ function CardTile({ card, agents, chats, showProject, dragging, selected, ...han
     <div className={`bv-card ${card.column}${dragging ? " dragging" : ""}${selected ? " on" : ""}${st === "running" ? " live" : ""}`} role="button" tabIndex={0}
       style={dragging ? { transform: `translate(${dragging.dx}px, ${dragging.dy}px) rotate(1.5deg)` } : undefined}
       {...handlers}>
-      {showProject && card.project && <span className="bv-proj"><Folder size={11} />{basename(card.project)}</span>}
+      {(card.jira || (showProject && card.project)) && (
+        <span className="bv-chips">
+          {card.jira && <span className="bv-key" title={card.jira.status}><JiraMark size={10} />{card.jira.key}</span>}
+          {showProject && card.project && <span className="bv-proj"><Folder size={11} />{basename(card.project)}</span>}
+        </span>
+      )}
       <span className="bv-card-title">{card.title}</span>
       {card.body && <span className="bv-card-body">{card.body}</span>}
       <span className="bv-card-foot">
@@ -212,10 +232,17 @@ function CardTile({ card, agents, chats, showProject, dragging, selected, ...han
   );
 }
 
-function CardPanel({ card, agents, chats, projects, isRunning, onClose }: {
-  card: Card; agents: Agent[]; chats: Chat[]; projects: string[]; isRunning: (id: string) => boolean; onClose: () => void;
+function CardPanel({ card, ws, link, agents, chats, projects, isRunning, onClose }: {
+  card: Card; ws: string; link?: JiraLink; agents: Agent[]; chats: Chat[]; projects: string[]; isRunning: (id: string) => boolean; onClose: () => void;
 }) {
   const t = useT();
+  const [sending, setSending] = useState(false);
+  const [jiraError, setJiraError] = useState("");
+  const send = async () => {
+    setSending(true); setJiraError("");
+    try { await sendToJira(card, ws); } catch (e) { setJiraError(String(e)); }
+    setSending(false);
+  };
   const [title, setTitle] = useState(card.title);
   const [body, setBody] = useState(card.body);
   const [showTask, setShowTask] = useState(false);
@@ -258,8 +285,24 @@ function CardPanel({ card, agents, chats, projects, isRunning, onClose }: {
               <dt>{t("board.column")}</dt>
               <dd><ColumnPicker value={card.column} onChange={(c) => moveTo(card, c)} /></dd>
               <dt>{t("board.added")}</dt>
-              <dd className="bv-prop-text">{by ? <><AgentAvatar agent={by} size={18} />{by.name}</> : t("board.you")}</dd>
+              <dd className="bv-prop-text">{by ? <><AgentAvatar agent={by} size={18} />{by.name}</> : card.by === "jira" ? <><JiraMark />Jira</> : t("board.you")}</dd>
+              {(card.jira || link?.on) && <>
+                <dt>Jira</dt>
+                <dd className="bv-prop-text">
+                  {card.jira ? (
+                    <>
+                      <span className="bv-key"><JiraMark size={10} />{card.jira.key}</span>
+                      {card.jira.status && <span className="dim">{card.jira.status}</span>}
+                      {link && <button className="icon-btn sm ghost" title={t("board.jiraOpen")} aria-label={t("board.jiraOpen")}
+                        onClick={() => openUrl(issueUrl(link, card.jira!.key)).catch(() => {})}><ExternalLink size={13} /></button>}
+                    </>
+                  ) : (
+                    <button className="btn sm" disabled={sending} onClick={send}>{sending ? <Loader2 size={13} className="spin" /> : <Send size={13} />} {t("board.jiraSend", { project: link!.project })}</button>
+                  )}
+                </dd>
+              </>}
             </dl>
+            {jiraError && <p className="ag-error">{jiraError}</p>}
 
             <div className="bv-run">
               {busy && agent ? (
@@ -281,10 +324,86 @@ function CardPanel({ card, agents, chats, projects, isRunning, onClose }: {
             </div>
 
             <div className="ag-actions">
-              <button className="btn sm ghost-danger" onClick={() => { removeCard(card.id); onClose(); }}><Trash2 size={13} /> {t("board.remove")}</button>
+              <button className="btn sm ghost-danger" onClick={() => { forgetJiraCard(card); removeCard(card.id); onClose(); }}><Trash2 size={13} /> {t("board.remove")}</button>
             </div>
           </div>
         )}
+      </div>
+    </>
+  );
+}
+
+/** Jira's mark, drawn small in one colour like the other icons. */
+function JiraMark({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className="bv-jira-mark">
+      <path d="M11.53 2 4 9.53a1.5 1.5 0 0 0 0 2.12l7.53 7.53 3.18-3.18-5.47-5.47 5.47-5.47L11.53 2Z" opacity=".55" />
+      <path d="M12.47 4.82 9.3 8l5.47 5.47-5.47 5.47L12.47 22 20 14.47a1.5 1.5 0 0 0 0-2.12L12.47 4.82Z" />
+    </svg>
+  );
+}
+
+/** Links this workspace's board to one Jira project. The API token goes to the secret store. */
+function JiraPanel({ ws, wsName, onClose }: { ws: string; wsName: string; onClose: () => void }) {
+  const t = useT();
+  const { link, status } = useJira(ws);
+  const [site, setSite] = useState(link?.site ?? "");
+  const [email, setEmail] = useState(link?.email ?? "");
+  const [project, setProject] = useState(link?.project ?? "");
+  const [token, setToken] = useState("");
+  const [hasToken, setHasToken] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  useEffect(() => { invoke<boolean>("jira_token_has", { ws }).then(setHasToken).catch(() => {}); }, [ws]);
+
+  const ready = site.trim() && email.trim() && project.trim() && (hasToken || token.trim());
+  const connect = async () => {
+    setBusy(true); setMsg(null);
+    try {
+      if (token.trim()) { await invoke("jira_token_set", { ws, token }); setHasToken(true); setToken(""); }
+      const who = await invoke<string>("jira_test", { ws, site, email, project });
+      saveJiraLink(ws, { site: site.trim(), email: email.trim(), project: project.trim().toUpperCase(), on: true, ignored: link?.ignored });
+      setMsg({ ok: true, text: t("board.jiraOk", { who }) });
+      await syncJira(ws);
+    } catch (e) { setMsg({ ok: false, text: String(e) }); }
+    setBusy(false);
+  };
+  const disconnect = async () => {
+    await invoke("jira_token_set", { ws, token: "" }).catch(() => {});
+    saveJiraLink(ws, null);
+    setHasToken(false); setMsg(null);
+  };
+
+  return (
+    <>
+      <header className="agv-drawer-head">
+        <span className="bv-drawer-title"><JiraMark size={15} /> {t("board.jiraTitle", { ws: wsName })}</span>
+        <button className="icon-btn sm ghost" title={t("board.close")} aria-label={t("board.close")} onClick={onClose}><X size={15} /></button>
+      </header>
+      <div className="agv-drawer-body">
+        <div className="agv-pane bv-form">
+          <p className="bv-jira-about">{t("board.jiraAbout")}</p>
+          <label className="agv-field"><span>{t("board.jiraSite")}</span>
+            <input className="agv-input agv-mono" value={site} spellCheck={false} placeholder="https://your-company.atlassian.net" onChange={(e) => setSite(e.target.value)} /></label>
+          <label className="agv-field"><span>{t("board.jiraEmail")}</span>
+            <input className="agv-input" value={email} spellCheck={false} placeholder="you@company.com" onChange={(e) => setEmail(e.target.value)} /></label>
+          <label className="agv-field"><span>{t("board.jiraToken")}</span>
+            <input className="agv-input agv-mono" type="password" autoComplete="off" value={token} spellCheck={false}
+              placeholder={hasToken ? t("agents.mcpKeep") : "id.atlassian.com → Security → API tokens"} onChange={(e) => setToken(e.target.value)} /></label>
+          <label className="agv-field"><span>{t("board.jiraProject")}</span>
+            <input className="agv-input agv-mono" value={project} spellCheck={false} placeholder="OPS" onChange={(e) => setProject(e.target.value.toUpperCase())} /></label>
+
+          {msg && <p className={msg.ok ? "bv-jira-ok" : "ag-error"}>{msg.text}</p>}
+          {!msg && status.error && <p className="ag-error">{status.error}</p>}
+          {link?.on && status.at && !status.error && <p className="bv-jira-ok">{t("board.jiraLast", { when: ago(status.at, t) })}</p>}
+
+          <div className="ag-actions">
+            <button className="btn sm primary" disabled={!ready || busy} onClick={connect}>{busy ? <Loader2 size={13} className="spin" /> : <JiraMark />} {link?.on ? t("board.jiraSave") : t("board.jiraConnect")}</button>
+            {link?.on && <button className="btn sm" disabled={status.busy} onClick={() => syncJira(ws)}><RefreshCw size={13} /> {t("board.jiraSyncNow")}</button>}
+            <span className="spacer" />
+            {(link || hasToken) && <button className="btn sm ghost-danger" onClick={disconnect}>{t("board.jiraDisconnect")}</button>}
+          </div>
+        </div>
       </div>
     </>
   );

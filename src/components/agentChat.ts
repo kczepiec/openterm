@@ -145,10 +145,14 @@ export type Card = {
   thread?: string;
   /** Project folder the work happens in; unset means the agent's own project. */
   project?: string;
-  /** "user" or the id of the agent that added it. */
+  /** "user", "jira" or the id of the agent that added it. */
   by: string;
   created: number;
   updated: number;
+  /** The workspace whose board shows it; unset (cards from before workspaces) shows in every one. */
+  ws?: string;
+  /** The Jira issue the card mirrors: its key, the status last seen and Jira's `updated` last applied. */
+  jira?: { key: string; status: string; seen: string };
 };
 
 export const COLORS = ["#7c8cf8", "#d97757", "#4fb286", "#e0a93b", "#c26bd1", "#4aa8d8", "#e2637a", "#8f9aa8"];
@@ -370,11 +374,22 @@ function cardId(): string {
   }
 }
 
-export function addCard(c: { title: string; body?: string; column?: Column; agentId?: string; project?: string; by?: string }): string | null {
+export const getCards = () => cards;
+
+/** The workspace in front: new cards belong to it. App keeps it current. */
+let boardWs: string | undefined;
+export function setBoardWs(ws: string) { boardWs = ws; }
+
+/** Told whenever a card changes column, except for changes that came from Jira itself. */
+const moveHooks = new Set<(card: Card) => void>();
+export function onCardMove(f: (card: Card) => void) { moveHooks.add(f); return () => { moveHooks.delete(f); }; }
+const moved = (ids: string[]) => cards.filter((c) => ids.includes(c.id)).forEach((c) => moveHooks.forEach((f) => f(c)));
+
+export function addCard(c: { title: string; body?: string; column?: Column; agentId?: string; project?: string; by?: string; ws?: string; jira?: Card["jira"] }): string | null {
   const title = c.title.trim().replace(/\s+/g, " ").slice(0, CARD_TITLE);
   if (!title) return null;
   const card: Card = { id: cardId(), title, body: (c.body ?? "").trim(), column: c.column ?? "todo", agentId: c.agentId || undefined,
-    project: c.project || undefined, by: c.by ?? "user", created: Date.now(), updated: Date.now() };
+    project: c.project || undefined, by: c.by ?? "user", created: Date.now(), updated: Date.now(), ws: c.ws ?? boardWs, jira: c.jira };
   // over the cap the oldest finished cards go first
   cards = [...cards, card];
   while (cards.length > MAX_CARDS) {
@@ -386,9 +401,12 @@ export function addCard(c: { title: string; body?: string; column?: Column; agen
   return card.id;
 }
 
-export function patchCard(id: string, patch: Partial<Omit<Card, "id">>) {
+/** `quiet`: the change came from Jira, so it is not sent back there. */
+export function patchCard(id: string, patch: Partial<Omit<Card, "id">>, quiet = false) {
+  const was = cards.find((c) => c.id === id)?.column;
   cards = cards.map((c) => (c.id === id ? { ...c, ...patch, updated: Date.now() } : c));
   commit();
+  if (!quiet && patch.column && patch.column !== was) moved([id]);
   if (patch.column === "todo" || patch.agentId !== undefined) pickCards();
 }
 
@@ -412,6 +430,7 @@ export function takeCard(cardIdOrPrefix: string, agentId: string): boolean {
   const thread = startTask(agentId, prompt, undefined, card.project);
   cards = cards.map((c) => (c.id === card.id ? { ...c, agentId, thread, column: "doing", updated: Date.now() } : c));
   commit();
+  if (card.column !== "doing") moved([card.id]);
   return true;
 }
 
@@ -435,8 +454,10 @@ function pickCards() {
 /** A card's thread ended: the card waits for review. */
 function cardThreadEnded(threadId: string) {
   if (!cards.some((c) => c.thread === threadId && c.column === "doing")) return;
-  cards = cards.map((c) => (c.thread === threadId && c.column === "doing" ? { ...c, column: "review", updated: Date.now() } : c));
+  const ids = cards.filter((c) => c.thread === threadId && c.column === "doing").map((c) => c.id);
+  cards = cards.map((c) => (ids.includes(c.id) ? { ...c, column: "review", updated: Date.now() } : c));
   commit();
+  moved(ids);
 }
 
 const COLUMN_NAME: Record<Column, string> = { todo: "to do", doing: "in progress", review: "review", done: "done" };
@@ -448,7 +469,7 @@ function boardPrompt(a: Agent): string {
   return [
     "## The OpenTerm board\nThe board is a kanban in OpenTerm shared by the user and all agents" + (agents.length > 1 ? ` (${agents.map((x) => x.name).join(", ")})` : "") + ".",
     open.length
-      ? `Open cards:\n${open.map((c) => `- [${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${c.agentId === a.id ? "you" : name(c.agentId)}${proj(c)})`).join("\n")}`
+      ? `Open cards:\n${open.map((c) => `- [${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${c.agentId === a.id ? "you" : name(c.agentId)}${proj(c)}${c.jira ? `, Jira ${c.jira.key}` : ""})`).join("\n")}`
       : "The board has no open cards.",
     [
       "You can add, take and move cards yourself. There is no tool for this and you need none: OpenTerm reads the tags below in the text of your reply, acts on them and hides them.",

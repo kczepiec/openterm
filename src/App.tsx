@@ -26,6 +26,8 @@ import ProxmoxView from "./components/ProxmoxView";
 import AutomationsView from "./components/AutomationsView";
 import AgentsView from "./components/AgentsView";
 import BoardView from "./components/BoardView";
+import { getCards, setBoardWs } from "./components/agentChat";
+import { startJiraSync, syncJira } from "./components/jiraSync";
 import AiPanel from "./components/AiPanel";
 import VaultView from "./components/VaultView";
 import UpdateIsland from "./components/UpdateIsland";
@@ -132,6 +134,9 @@ export default function App() {
     }, 0);
     return () => clearTimeout(id);
   }, []);
+  // the board and its Jira sync follow the workspace in front
+  useEffect(() => startJiraSync(() => currentWsId, getCards), []);
+  useEffect(() => { setBoardWs(currentWs); void syncJira(currentWs); }, [currentWs]);
   const [fullscreen, setFullscreen] = useState(false);
   // Settings open as a dialog over the current view, never as a page.
   useEffect(() => {
@@ -715,7 +720,7 @@ export default function App() {
             {view === "automations" && <AutomationsView onCommand={(command, title) => openTab({ command, title })} />}
             {view === "agents" && <AgentsView projects={projects ?? []} onOpenTerminal={(cwd) => openTab({ cwd })}
               onOpenProviders={() => { setSettingsTab("providers"); setSettingsOpen(true); }} />}
-            {view === "board" && <BoardView projects={projects ?? []} />}
+            {view === "board" && <BoardView projects={projects ?? []} ws={currentWs} wsName={workspaces.find((w) => w.id === currentWs)?.name ?? ""} />}
             {view === "logs" && <LogsView containers={containers} onOpen={openLogs} />}
 
           </div>

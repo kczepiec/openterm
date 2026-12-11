@@ -1,6 +1,12 @@
 export default {
   en: {
     subtitle: "Work shared by you and your agents",
+    subtitleWs: "Work shared by you and your agents in {ws}",
+    jiraConnect: "Connect Jira", jiraSave: "Save", jiraSynced: "Synced with Jira project {project}", jiraTitle: "Jira for {ws}",
+    jiraAbout: "This workspace's board follows one Jira project: its open issues and the ones finished in the last 14 days become cards, moving a card moves its issue, and Send to Jira turns a card into an issue. Only the workspace in front syncs, every minute.",
+    jiraSite: "Site", jiraEmail: "Atlassian email", jiraToken: "API token", jiraProject: "Project key",
+    jiraOk: "Connected: {who}", jiraLast: "Last synced {when}", jiraSyncNow: "Sync now", jiraDisconnect: "Disconnect",
+    jiraSend: "Send to Jira ({project})", jiraOpen: "Open in Jira",
     addCard: "Add card",
     newCard: "New card",
     col_todo: "To do", col_doing: "In progress", col_review: "Review", col_done: "Done",
@@ -21,6 +27,12 @@ export default {
   },
   pl: {
     subtitle: "Praca wspólna dla Ciebie i agentów",
+    subtitleWs: "Praca wspólna dla Ciebie i agentów w {ws}",
+    jiraConnect: "Połącz Jirę", jiraSave: "Zapisz", jiraSynced: "Zsynchronizowano z projektem Jiry {project}", jiraTitle: "Jira dla {ws}",
+    jiraAbout: "Tablica tego workspace'u śledzi jeden projekt w Jirze: otwarte zgłoszenia i te zamknięte w ostatnich 14 dniach stają się kartami, przesunięcie karty zmienia status zgłoszenia, a „Wyślij do Jiry” robi z karty zgłoszenie. Synchronizuje się tylko aktywny workspace, co minutę.",
+    jiraSite: "Witryna", jiraEmail: "E-mail Atlassian", jiraToken: "Token API", jiraProject: "Klucz projektu",
+    jiraOk: "Połączono: {who}", jiraLast: "Ostatnia synchronizacja {when}", jiraSyncNow: "Synchronizuj teraz", jiraDisconnect: "Rozłącz",
+    jiraSend: "Wyślij do Jiry ({project})", jiraOpen: "Otwórz w Jirze",
     addCard: "Dodaj kartę",
     newCard: "Nowa karta",
     col_todo: "Do zrobienia", col_doing: "W toku", col_review: "Do przejrzenia", col_done: "Gotowe",

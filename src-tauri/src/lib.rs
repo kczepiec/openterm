@@ -12,6 +12,7 @@ mod providers;
 mod proxmox;
 mod sftp;
 mod info;
+mod jira;
 mod mcp;
 mod pty;
 mod remote;
@@ -142,6 +143,12 @@ pub fn run() {
             monitor::monitor_config_set,
             monitor::monitor_snapshot,
             monitor::monitor_refresh,
+            jira::jira_token_set,
+            jira::jira_token_has,
+            jira::jira_test,
+            jira::jira_issues,
+            jira::jira_move,
+            jira::jira_create,
             proxmox::proxmox_clusters,
             proxmox::proxmox_cluster_save,
             proxmox::proxmox_cluster_delete,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Agent } from "./agentChat";
-import { mayStart, mentionTarget, mentions, teamRole, validateGroup, type Group } from "./teamState";
+import type { Agent, ChatItem } from "./agentChat";
+import { lastAnswer, mayStart, mentionTarget, mentions, teamRole, validateGroup, type Group } from "./teamState";
 
 const agent = (id: string, name: string, pick = "kind:claude"): Agent =>
   ({ id, name, color: "", instructions: "", cwd: "", pick, mode: "default", model: "", memoryOn: false, memories: [], routines: [], created: 0 });
@@ -78,4 +78,19 @@ describe("mayStart", () => {
     expect(mayStart(g, "rev", new Set(["rev"]))).toBe(false);
   });
   it("refuses a non-member", () => expect(mayStart(g, "nobody", new Set())).toBe(false));
+});
+
+describe("lastAnswer", () => {
+  const items: ChatItem[] = [
+    { role: "agent", agentId: "coder", text: "old" },
+    { role: "handoff", from: "lead", to: "coder", task: "do it" },
+    { role: "tool", name: "Read" },
+    { role: "agent", agentId: "coder", text: "first" },
+    { role: "agent", agentId: "rev", text: "other" },
+    { role: "agent", agentId: "coder", text: "done" },
+  ];
+  it("returns the agent's last answer after the index", () => expect(lastAnswer(items, "coder", 1)).toBe("done"));
+  it("ignores answers up to the index", () => expect(lastAnswer(items.slice(0, 3), "coder", 1)).toBe(""));
+  it("ignores other agents", () => expect(lastAnswer(items.slice(0, 5), "rev", 4)).toBe(""));
+  it("returns empty when nothing came", () => expect(lastAnswer([], "coder", -1)).toBe(""));
 });

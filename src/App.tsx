@@ -26,7 +26,7 @@ import ProxmoxView from "./components/ProxmoxView";
 import AutomationsView from "./components/AutomationsView";
 import AgentsView from "./components/AgentsView";
 import BoardView from "./components/BoardView";
-import { getCards, setBoardWs, startApprovals, startBoardTools } from "./components/agentChat";
+import { getCards, setBoardWs, startApprovals, startBoardTools, startTeams } from "./components/agentChat";
 import { startJiraSync, syncJira } from "./components/jiraSync";
 import AiPanel from "./components/AiPanel";
 import VaultView from "./components/VaultView";
@@ -138,6 +138,7 @@ export default function App() {
   useEffect(() => startJiraSync(() => currentWsId, getCards), []);
   useEffect(() => startBoardTools(), []);
   useEffect(() => startApprovals(), []);
+  useEffect(() => startTeams(), []);
   useEffect(() => { setBoardWs(currentWs); void syncJira(currentWs); }, [currentWs]);
   const [fullscreen, setFullscreen] = useState(false);
   // Settings open as a dialog over the current view, never as a page.

@@ -1,6 +1,6 @@
 // Pure rules for agent teams (groups): who may lead, who may edit, @mentions. Kept apart from
 // agentChat.ts so they can be tested without the Tauri runtime.
-import type { Agent } from "./agentChat";
+import type { Agent, ChatItem } from "./agentChat";
 import { isRefused } from "./approvalState";
 
 export type GroupMember = { agentId: string; role: string; edits: boolean };
@@ -74,4 +74,13 @@ export function mayStart(g: Group, agentId: string, running: Set<string>): boole
   if (running.has(agentId)) return false;
   const other = role === "editor" ? "reader" : "editor";
   return ![...running].some((id) => teamRole(g, id) === other);
+}
+
+/** The text of the agent's last answer after index `since`, or "". */
+export function lastAnswer(items: ChatItem[], agentId: string, since: number): string {
+  for (let i = items.length - 1; i > since; i--) {
+    const it = items[i];
+    if (it.role === "agent" && it.agentId === agentId) return it.text;
+  }
+  return "";
 }

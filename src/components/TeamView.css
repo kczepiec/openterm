@@ -17,7 +17,8 @@
 
 /* list: the groups section under the agents */
 .agv-lists { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
-.agv-lists ul { overflow: visible; }
+/* one scroll for agents and groups together: the agent list must not scroll on its own inside it */
+.ac-list .agv-lists ul { overflow: visible; flex: none; }
 .tm-section { display: flex; flex-direction: column; gap: 6px; }
 .tm-section-head { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 0 4px 0 12px; }
 .tm-section-head > span { flex: 1; font-size: 11.5px; font-weight: 600; letter-spacing: .02em; color: var(--text-dim); }

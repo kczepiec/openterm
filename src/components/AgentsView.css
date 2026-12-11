@@ -87,7 +87,8 @@
 
 /* ---- chat ---- */
 .ag-view.chat { height: 100%; overflow: hidden; padding-bottom: 22px; }
-.ac { flex: 1; min-height: 0; display: grid; grid-template-columns: 248px minmax(0, 1fr); gap: 16px; }
+/* the one row is held to the view's height, so a long agent list scrolls instead of running past the window */
+.ac { flex: 1; min-height: 0; display: grid; grid-template-columns: 248px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 16px; }
 
 /* conversation list */
 .ac-list { display: flex; flex-direction: column; gap: 10px; min-height: 0; }

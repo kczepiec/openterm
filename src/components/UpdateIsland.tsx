@@ -8,9 +8,10 @@ import "./UpdateIsland.css";
 type Phase = "idle" | "available" | "downloading" | "ready" | "error";
 type Found = { version: string; install: (onProgress: (p: number) => void) => Promise<void>; restart: () => Promise<void> };
 
-const CHECK_EVERY_MS = 60 * 60 * 1000;
+/** latest.json is a small static file on GitHub's CDN, so frequent checks are cheap. */
+const CHECK_EVERY_MS = 5 * 60 * 1000;
 /** Also check when the window comes back to the front, at most this often. */
-const FOCUS_MIN_GAP_MS = 15 * 60 * 1000;
+const FOCUS_MIN_GAP_MS = 60 * 1000;
 
 /** Uses the Tauri updater plugin when it is configured; otherwise stays hidden. */
 async function checkForUpdate(): Promise<Found | null> {
@@ -58,10 +59,25 @@ export default function UpdateIsland() {
       checkForUpdate().then((f) => { if (f) { setFound(f); setPhase((p) => (p === "idle" ? "available" : p)); } });
     };
     const onFocus = () => { if (Date.now() - last > FOCUS_MIN_GAP_MS) run(); };
+    const onVisible = () => { if (document.visibilityState === "visible") onFocus(); };
     const first = setTimeout(run, 4000);
     const every = setInterval(run, CHECK_EVERY_MS);
     window.addEventListener("focus", onFocus);
-    return () => { clearTimeout(first); clearInterval(every); window.removeEventListener("focus", onFocus); };
+    document.addEventListener("visibilitychange", onVisible);
+    // DOM focus events are unreliable in the macOS WebView when the app is re-activated; use the native window event.
+    let unlisten: (() => void) | undefined;
+    let gone = false;
+    import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) => getCurrentWindow().onFocusChanged(({ payload }) => { if (payload) onFocus(); }))
+      .then((u) => { if (gone) u(); else unlisten = u; })
+      .catch(() => {}); // browser preview: no Tauri
+    return () => {
+      gone = true;
+      clearTimeout(first); clearInterval(every);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+      unlisten?.();
+    };
   }, []);
 
   const act = async () => {

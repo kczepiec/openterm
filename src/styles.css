@@ -762,3 +762,11 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 
 /* room for focus ring on the left without shifting content */
 .snip-main { padding-left: 6px; margin-left: -6px; }
+
+/* shared tooltip (replaces native title tooltips, which the window edge clips) */
+.ot-tip { position: fixed; z-index: 1000; max-width: 280px; padding: 5px 9px; border-radius: 7px; pointer-events: none;
+  font-size: 12px; line-height: 1.4; color: var(--text); background: var(--bg-popup); white-space: pre-line;
+  box-shadow: 0 8px 24px rgba(0,0,0,.35), 0 0 0 1px color-mix(in srgb, var(--text) 8%, transparent);
+  opacity: 0; transform: translateY(-2px); transition: opacity .12s ease, transform .12s ease; }
+.ot-tip.on { opacity: 1; transform: none; }
+@media (prefers-reduced-motion: reduce) { .ot-tip { transition: none; } }

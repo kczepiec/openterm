@@ -610,6 +610,38 @@ pub(crate) struct AgentReq {
     pub files: Vec<String>,
     /// An agent's chat turn: it gets the board tools, speaking for this agent and chat.
     pub board: Option<crate::board_mcp::BoardRun>,
+    /// Patterns the user saved with "Always allow" for this agent or chat.
+    pub allow: Vec<String>,
+}
+
+/// Claude's permission flags for a turn. In `default` and `acceptEdits` a turn with the board server
+/// asks the user (through its `approve` tool) for anything not on the read-only list or the saved
+/// patterns; attached servers are no longer allowed wholesale. `plan` stays read-only and
+/// `bypassPermissions` allows everything, as before; the board tools are always allowed, since they
+/// only propose cards or start the agent's own tasks. `servers`: each attached server's id and URL.
+pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String, String)], allow: &[String]) -> Vec<String> {
+    let asks = board && matches!(mode, "default" | "acceptEdits");
+    let mut allowed: Vec<String> = if asks {
+        let mut v = crate::approval::base_allow(servers);
+        v.extend(allow.iter().filter(|p| crate::approval::valid_pattern(p)).cloned());
+        v
+    } else if mode != "plan" {
+        servers.iter().map(|(id, _)| format!("mcp__{id}")).collect()
+    } else {
+        vec![]
+    };
+    if board {
+        allowed.push(format!("mcp__{}", crate::board_mcp::NAME));
+    }
+    let mut out = vec![];
+    if asks {
+        out.extend(["--permission-prompt-tool".to_string(), format!("mcp__{}__approve", crate::board_mcp::NAME)]);
+    }
+    if !allowed.is_empty() {
+        out.push("--allowedTools".into());
+        out.extend(allowed);
+    }
+    out
 }
 
 /// Runs one agent turn and streams its events. Give `provider_id` for a fixed account, or
@@ -632,11 +664,12 @@ pub async fn agent_run(
     mcp: Option<Vec<String>>,
     files: Option<Vec<String>>,
     board: Option<crate::board_mcp::BoardRun>,
+    allow: Option<Vec<String>>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default() };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -654,7 +687,7 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
     // the board tools, for this turn only; the token is dropped with `_board`
     let _board = board.and_then(|b| crate::board_mcp::register(app, b));
@@ -704,15 +737,8 @@ pub(crate) async fn run_turn(
                 let f = crate::agent_mcp::write_claude_config(app, &servers, board_ep.as_ref())?;
                 cmd.arg("--mcp-config").arg(&f.0);
                 _mcp_file = Some(f);
-                // attaching a server is the consent to use its tools; plan mode stays read-only, but the
-                // board tools only propose cards or start the agent's own tasks, so they stay
-                let mut allowed: Vec<String> = if mode != "plan" { servers.iter().map(|s| format!("mcp__{}", s.id)).collect() } else { vec![] };
-                if board_ep.is_some() {
-                    allowed.push(format!("mcp__{}", crate::board_mcp::NAME));
-                }
-                if !allowed.is_empty() {
-                    cmd.arg("--allowedTools").args(allowed);
-                }
+                let ids: Vec<(String, String)> = servers.iter().map(|s| (s.id.clone(), s.url.clone())).collect();
+                cmd.args(claude_permission_args(&mode, board_ep.is_some(), &ids, &allow));
             }
         }
         Kind::Codex => {
@@ -818,6 +844,50 @@ pub fn agent_cancel(run_id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(mode: &str, board: bool, allow: &[&str]) -> Vec<String> {
+        let servers = vec![("figma".to_string(), "https://mcp.figma.com/mcp".to_string())];
+        claude_permission_args(mode, board, &servers, &allow.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+    fn allowed(a: &[String]) -> Vec<String> {
+        a.iter().skip_while(|x| *x != "--allowedTools").skip(1).take_while(|x| !x.starts_with("--")).cloned().collect()
+    }
+
+    #[test]
+    fn asking_modes_use_the_prompt_tool() {
+        for mode in ["default", "acceptEdits"] {
+            let a = args(mode, true, &["Bash(git push:*)", "Bash(rm:*)"]);
+            let i = a.iter().position(|x| x == "--permission-prompt-tool").expect(mode);
+            assert_eq!(a[i + 1], "mcp__openterm_board__approve");
+            let al = allowed(&a);
+            assert!(al.contains(&"mcp__openterm_board".to_string()));
+            assert!(al.contains(&"Bash(git push:*)".to_string()));
+            assert!(!al.contains(&"Bash(rm:*)".to_string()));
+            assert!(!al.contains(&"mcp__figma".to_string()));
+            for b in crate::approval::base_allow(&[]) {
+                assert!(al.contains(&b), "{b}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan_and_bypass_keep_their_rules() {
+        let p = args("plan", true, &["Bash(git push:*)"]);
+        assert!(!p.contains(&"--permission-prompt-tool".to_string()));
+        assert_eq!(allowed(&p), vec!["mcp__openterm_board".to_string()]);
+        let b = args("bypassPermissions", true, &[]);
+        assert!(!b.contains(&"--permission-prompt-tool".to_string()));
+        let mut al = allowed(&b);
+        al.sort();
+        assert_eq!(al, vec!["mcp__figma".to_string(), "mcp__openterm_board".to_string()]);
+    }
+
+    #[test]
+    fn no_board_no_prompt_tool() {
+        let a = args("default", false, &[]);
+        assert!(!a.contains(&"--permission-prompt-tool".to_string()));
+        assert_eq!(allowed(&a), vec!["mcp__figma".to_string()]);
+    }
 
     fn entry(id: &str, five: Option<f64>, seven: Option<f64>) -> Entry {
         let w = |u: Option<f64>| u.map(|utilization| Window { utilization, resets_at: 0 });

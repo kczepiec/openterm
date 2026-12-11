@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.6",
+    "changes": [
+      { "type": "added", "en": "Agents: chat with a Claude Code or ChatGPT agent in one of your projects. Each chat remembers the conversation.", "pl": "Agenci: czat z agentem Claude Code lub ChatGPT w jednym z projektów. Każda rozmowa jest zapamiętywana." },
+      { "type": "added", "en": "Agents: a background task queue. Each signed-in account works on one task at a time; the rest wait their turn.", "pl": "Agenci: kolejka zadań w tle. Każde zalogowane konto robi jedno zadanie naraz, reszta czeka na swoją kolej." },
+      { "type": "fixed", "en": "Account usage in the sidebar now updates together with the Providers page.", "pl": "Zużycie kont na pasku bocznym odświeża się razem ze stroną Dostawców." }
+    ]
+  },
+  {
     "version": "0.2.5",
     "changes": [
       { "type": "added", "en": "Providers: connect several Claude Code and ChatGPT (Codex) accounts. Agents can spread work across them by remaining usage.", "pl": "Dostawcy: podłącz kilka kont Claude Code i ChatGPT (Codex). Agenci mogą rozkładać pracę według pozostałego limitu." },

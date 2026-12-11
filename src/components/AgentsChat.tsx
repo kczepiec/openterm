@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { ArrowUp, Brain, SquareKanban, ChevronDown, FileText, Folder, ImageIcon, Paperclip, Sparkles, Square, Wrench, X } from "lucide-react";
+import { ArrowUp, Brain, Check, SquareKanban, ChevronDown, ChevronRight, FileText, Folder, ImageIcon, Loader2, Paperclip, Sparkles, Square, Workflow, Wrench, X } from "lucide-react";
 import { useT } from "../i18n";
 import type { PermissionMode } from "./Providers";
 import { splitFences, TextBlock } from "./AiPanel";
-import { sendChat, stopChat, type Agent, type Chat, type ChatItem, type Mood } from "./agentChat";
+import { sendChat, stopChat, type Agent, type Chat, type ChatItem, type FlowItem, type Mood } from "./agentChat";
+import { stageLine } from "./flowState";
 import { CardBox, PinnedCards } from "./BoardChat";
 import { ApprovalBox } from "./ApprovalBox";
 
@@ -30,6 +31,45 @@ function toolLine(names: string[]) {
     if (last?.name === n) last.n++; else runs.push({ name: n, n: 1 });
   }
   return runs.map((r) => (r.n > 1 ? `${r.name} ×${r.n}` : r.name)).join(" · ");
+}
+
+/** A flow run's stages in one quiet line, "Plan → Do (2/3) → Check", the running one marked. */
+function FlowLine({ item }: { item: FlowItem }) {
+  const t = useT();
+  const ended = item.status === "cancelled" || item.status === "stopped";
+  return (
+    <div className={`ac-flow ${item.status}`} title={stageLine(item)}>
+      <Workflow size={12} className="ac-flow-icon" />
+      {item.stages.map((s, i) => (
+        <span key={s.nodeId} className="ac-stage-wrap">
+          {i > 0 && <span className="ac-stage-sep" aria-hidden="true">→</span>}
+          <span className={`ac-stage ${s.status}`}>
+            {s.status === "running" && <Loader2 size={11} className="ac-spin" />}
+            {s.name}{s.runNo > 1 && <span className="ac-stage-n"> ({s.runNo}/{s.limit})</span>}
+          </span>
+        </span>
+      ))}
+      {ended && <span className="ac-stage-end">· {t("agents.flowStopped")}</span>}
+    </div>
+  );
+}
+
+/** A Command or Condition node's result: folded to its name, opened on click. */
+function StepItem({ name, text, ok }: { name: string; text: string; ok: boolean }) {
+  const [open, setOpen] = useState(false);
+  const Icon = ok ? Check : X;
+  const first = text.trim().split("\n")[0];
+  return (
+    <div className={`ac-step${ok ? "" : " failed"}${open ? " open" : ""}`}>
+      <button className="ac-step-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon size={12} className="ac-step-icon" />
+        <span className="ac-step-name">{name}</span>
+        {!open && first && <span className="ac-step-first">{first}</span>}
+        <ChevronRight size={12} className="ac-step-chev" />
+      </button>
+      {open && <pre className="ac-step-out">{text.trim() || "—"}</pre>}
+    </div>
+  );
 }
 
 export function Message({ text }: { text: string }) {
@@ -220,7 +260,11 @@ export function ThreadView({ chat, agent, busy, empty, pins = true }: { chat: Ch
                     <div className="ac-who"><AgentAvatar agent={agent} size={22} mood={busy && i === all.length - 1 ? "working" : undefined} />{agent.name}
                       {chat.accountName && <span className="ac-who-acc">{chat.accountName}</span>}</div>
                     {turn.reply.map((it, j) =>
-                      it.role === "agent" ? <div key={j} className="ac-msg agent"><Message text={it.text} /></div>
+                      it.role === "agent" ? (it.node
+                        ? <div key={j} className="ac-node-answer"><span className="ac-node">{it.node}</span><div className="ac-msg agent"><Message text={it.text} /></div></div>
+                        : <div key={j} className="ac-msg agent"><Message text={it.text} /></div>)
+                      : it.role === "flow" ? <FlowLine key={j} item={it} />
+                      : it.role === "step" ? <StepItem key={j} name={it.name} text={it.text} ok={it.ok} />
                       : it.role === "tools" ? <div key={j} className="ac-tools"><Wrench size={11} /> {toolLine(it.names)}</div>
                       : it.role === "memory" ? <div key={j} className="ac-memory"><Brain size={12} /> {t("agents.remembered")}: {it.text}</div>
                       : it.role === "board" ? <div key={j} className="ac-memory"><SquareKanban size={12} /> {t("board.note")}: {it.text}</div>

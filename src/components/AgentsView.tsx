@@ -572,7 +572,11 @@ function ProfileTab({ agent, projects, onDeleted }: { agent: Agent; projects: st
   const signed = (accounts ?? []).filter((a) => a.auth.logged_in);
   const kindsUsed = KINDS.filter((k) => (accounts ?? []).some((a) => a.kind === k.id));
   const kind = d.pick.startsWith("kind:") ? d.pick.slice(5) : (accounts ?? []).find((a) => a.id === d.pick.slice(3))?.kind ?? "claude";
-  const EDITABLE = ["name", "color", "avatarSeed", "instructions", "cwd", "pick", "model", "mode"] as const;
+  const EDITABLE = ["name", "color", "avatarSeed", "instructions", "cwd", "pick", "model", "mode", "loop"] as const;
+  // automations the agent can take as its loop rules; null until read
+  const [autos, setAutos] = useState<{ id: string; name: string }[] | null>(null);
+  useEffect(() => { invoke<{ id: string; name: string }[]>("automations_get").then(setAutos).catch(() => setAutos([])); }, []);
+  const loopGone = !!d.loop && !!autos && !autos.some((x) => x.id === d.loop);
   const dirty = EDITABLE.some((k) => d[k] !== agent[k]);
   const save = () => { saveAgent({ ...agent, ...d, routines: agent.routines, memories: agent.memories, memoryOn: agent.memoryOn, boardAuto: agent.boardAuto, name: d.name.trim() || agent.name }); setSaved(true); window.setTimeout(() => setSaved(false), 1600); };
   const allProjects = d.cwd && !projects.includes(d.cwd) ? [d.cwd, ...projects] : projects;
@@ -611,6 +615,16 @@ function ProfileTab({ agent, projects, onDeleted }: { agent: Agent; projects: st
         </Pill>
       </div>
       {d.mode === "bypassPermissions" && <p className="ag-warn">{t("agents.fullWarn")}</p>}
+      <div className="agv-field agv-loop"><span>{t("agents.loopRules")}</span>
+        <div className="ac-compose-bar agv-pills">
+          <Pill icon={Repeat} label={t("agents.loopRules")} value={d.loop ?? ""} onChange={(v) => setD({ ...d, loop: v || undefined })}>
+            <option value="">{t("agents.loopNone")}</option>
+            {(autos ?? []).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            {d.loop && !autos?.some((x) => x.id === d.loop) && <option value={d.loop}>{autos ? t("agents.loopGone") : "…"}</option>}
+          </Pill>
+        </div>
+        {loopGone ? <p className="ag-warn">{t("agents.loopMissing")}</p> : <small>{t("agents.loopHint")}</small>}
+      </div>
       <label className="agv-check">
         <span className="switch"><input type="checkbox" checked={!!agent.boardAuto} onChange={(e) => patchAgent(agent.id, { boardAuto: e.target.checked })} /><span /></span>
         <span><strong>{t("board.autoTake")}</strong><small>{t("board.autoTakeHint")}</small></span>

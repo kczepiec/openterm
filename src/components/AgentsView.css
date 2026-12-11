@@ -136,11 +136,21 @@
 .ac-msg.agent { padding-left: 30px; color: var(--text); }
 .ac-msg.error { margin-left: 30px; padding: 9px 12px; border-radius: 10px; font-size: 12.5px; color: var(--red, #f87171);
   background: color-mix(in srgb, var(--red, #f87171) 10%, transparent); white-space: pre-wrap; }
+.ac-msg .md-h { margin: 14px 0 8px; font-size: 15px; font-weight: 600; letter-spacing: -.01em; color: var(--text); }
+.ac-msg h4.md-h { font-size: 14px; }
+.ac-msg .md-h:first-child { margin-top: 0; }
+.ac-msg .md-hr { border: 0; height: 1px; margin: 14px 0; background: color-mix(in srgb, var(--text) 8%, transparent); }
+.md-table { margin: 0 0 12px; max-width: 100%; overflow-x: auto; border-radius: 10px; background: var(--s-sunken); }
+.md-table table { border-collapse: collapse; font-size: 12.5px; line-height: 1.5; min-width: 100%; }
+.md-table th, .md-table td { padding: 7px 12px; text-align: left; vertical-align: top; }
+.md-table th { font-weight: 600; color: var(--text); white-space: nowrap; }
+.md-table td { color: var(--text-soft); }
+.md-table tr + tr td, .md-table tbody tr:first-child td { border-top: 1px solid color-mix(in srgb, var(--text) 7%, transparent); }
 .ac-code { margin: 0 0 10px; padding: 12px 14px; border-radius: 10px; background: var(--s-sunken); overflow-x: auto;
   font-family: var(--font-mono, ui-monospace, monospace); font-size: 12.5px; line-height: 1.55; }
 .ac-code code { padding: 0; background: none; }
 .ac-tools { margin-left: 30px; display: inline-flex; align-items: center; gap: 6px; max-width: calc(100% - 30px); padding: 3px 10px; border-radius: 99px;
-  font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--text-dim); background: var(--s-sunken);
+  font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; letter-spacing: 0; color: var(--text-dim); background: var(--s-sunken);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ac-thinking { margin-left: 30px; display: flex; gap: 4px; padding: 6px 0; }
 .ac-thinking span { width: 6px; height: 6px; border-radius: 50%; background: var(--text-faint); animation: ac-dot 1.2s ease-in-out infinite; }

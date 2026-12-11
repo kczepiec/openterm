@@ -92,7 +92,7 @@
 
 /* sidebar: one ring per account */
 .side-rings { display: grid; grid-template-columns: repeat(auto-fill, 52px); gap: 6px; padding: 0 2px; }
-.side-ring { position: relative; width: 52px; height: 52px; display: grid; place-items: center; border-radius: 12px; background: transparent;
+.side-ring { position: relative; width: 52px; height: 52px; display: grid; place-items: center; border-radius: 50%; background: transparent;
   cursor: pointer; transition: background-color .12s ease, transform .15s ease; }
 .side-ring:hover { background: var(--bg-hover); }
 .side-ring:active { transform: scale(.94); }

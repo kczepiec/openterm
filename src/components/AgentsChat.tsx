@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, ChevronDown, Folder, MessageSquarePlus, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, User, Wrench } from "lucide-react";
+import { ArrowUp, ChevronDown, Cpu, Folder, MessageSquarePlus, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, User, Wrench } from "lucide-react";
 import { useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders, type PermissionMode } from "./Providers";
 import { splitFences, TextBlock } from "./AiPanel";
-import { newChat, removeChat, sendChat, stopChat, useChats, type Chat, type ChatItem } from "./agentChat";
+import { newChat, removeChat, sendChat, setChatModel, stopChat, useChats, type Chat, type ChatItem } from "./agentChat";
 
 const MODES: { id: PermissionMode; label: string }[] = [
   { id: "acceptEdits", label: "agents.edit" },
@@ -16,6 +16,22 @@ export function Message({ text }: { text: string }) {
   return <>{splitFences(text).map((s, i) => s.kind === "code"
     ? <pre key={i} className="ac-code"><code>{s.code}</code></pre>
     : <TextBlock key={i} text={s.text} />)}</>;
+}
+
+/** Models offered per CLI; "" keeps the account's default. Claude takes aliases for the latest version. */
+const MODELS: Record<string, string[]> = {
+  claude: ["fable", "opus", "sonnet", "haiku"],
+  codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
+};
+
+/** "Bash, Bash, Read" reads as "Bash ×2 · Read". */
+function toolLine(names: string[]) {
+  const runs: { name: string; n: number }[] = [];
+  for (const n of names) {
+    const last = runs[runs.length - 1];
+    if (last?.name === n) last.n++; else runs.push({ name: n, n: 1 });
+  }
+  return runs.map((r) => (r.n > 1 ? `${r.name} ×${r.n}` : r.name)).join(" · ");
 }
 
 type Shown = ChatItem | { role: "tools"; names: string[] };
@@ -67,6 +83,7 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
   const [cwd, setCwd] = useState(() => localStorage.getItem("openterm.agents.cwd") ?? "");
   const [pick, setPick] = useState(() => localStorage.getItem("openterm.agents.account") ?? "");
   const [mode, setMode] = useState<PermissionMode>("acceptEdits");
+  const [model, setModel] = useState("");
   const scroller = useRef<HTMLDivElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
 
@@ -75,7 +92,8 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
   const project = projects.includes(cwd) ? cwd : projects[0] ?? "";
   const signed = (accounts ?? []).filter((a) => a.auth.logged_in);
   const kindsUsed = KINDS.filter((k) => (accounts ?? []).some((a) => a.kind === k.id));
-  const chatKind = (accounts ?? []).find((a) => a.id === chat?.account)?.kind ?? (chat?.pick === "kind:codex" ? "codex" : "claude");
+  const pickKind = (p: string) => p.startsWith("kind:") ? p.slice(5) : (accounts ?? []).find((a) => a.id === p.slice(3))?.kind;
+  const chatKind = (accounts ?? []).find((a) => a.id === chat?.account)?.kind ?? (chat ? pickKind(chat.pick) : pickKind(pick)) ?? "claude";
   const Mark = KINDS.find((k) => k.id === chatKind)!.icon;
 
   // follow the conversation as it grows
@@ -88,7 +106,7 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
     let id = chat?.id;
     if (!id) {
       if (!project) return;
-      id = newChat(project, pick, mode);
+      id = newChat(project, pick, mode, model);
       localStorage.setItem("openterm.agents.cwd", project);
       localStorage.setItem("openterm.agents.account", pick);
       setSelected(id);
@@ -120,7 +138,7 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
           <header className="ac-head">
             <div className="ac-head-text">
               <span className="ac-head-title">{chat.title || t("agents.untitled")}</span>
-              <span className="ac-head-sub">{basename(chat.cwd)}{chat.accountName && ` · ${chat.accountName}`} · {t(MODES.find((m) => m.id === chat.mode)?.label ?? "agents.edit")}</span>
+              <span className="ac-head-sub">{basename(chat.cwd)}{chat.accountName && ` · ${chat.accountName}`}{chat.model && ` · ${chat.model}`} · {t(MODES.find((m) => m.id === chat.mode)?.label ?? "agents.edit")}</span>
             </div>
             <button className="icon-btn ghost" title={t("agents.openTerminal")} aria-label={t("agents.openTerminal")} onClick={() => onOpenTerminal(chat.cwd)}><SquareTerminal size={16} /></button>
           </header>
@@ -144,7 +162,7 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
                       <div className="ac-who"><span className={`ac-avatar pk-mark ${chatKind}`}><Mark size={13} /></span>{chat.accountName ?? KINDS.find((k) => k.id === chatKind)!.label}</div>
                       {turn.reply.map((it, j) =>
                         it.role === "agent" ? <div key={j} className="ac-msg agent"><Message text={it.text} /></div>
-                        : it.role === "tools" ? <div key={j} className="ac-tools"><Wrench size={11} /> {it.names.join(" · ")}</div>
+                        : it.role === "tools" ? <div key={j} className="ac-tools"><Wrench size={11} /> {toolLine(it.names)}</div>
                         : <div key={j} className="ac-msg error">{(it as { text: string }).text}</div>)}
                       {busy && i === all.length - 1 && <div className="ac-thinking"><span /><span /><span /></div>}
                     </div>
@@ -172,6 +190,12 @@ export default function AgentsChat({ projects, onOpenTerminal }: { projects: str
                 {MODES.map((m) => <option key={m.id} value={m.id}>{t(m.label)}</option>)}
               </Pill>
             </>}
+            <Pill icon={Cpu} label={t("agents.model")} value={chat ? chat.model ?? "" : model}
+              onChange={(v) => (chat ? setChatModel(chat.id, v) : setModel(v))} disabled={busy}>
+              <option value="">{t("agents.modelDefault")}</option>
+              {(MODELS[chatKind] ?? []).map((m) => <option key={m} value={m}>{m}</option>)}
+              {chat?.model && !(MODELS[chatKind] ?? []).includes(chat.model) && <option value={chat.model}>{chat.model}</option>}
+            </Pill>
             {chat && <span className="ac-hint">{t("agents.enterHint")}</span>}
             <span className="spacer" />
             {busy

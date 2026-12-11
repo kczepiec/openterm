@@ -82,16 +82,33 @@ export function TextBlock({ text }: { text: string }) {
   text.split(/\n{2,}/).forEach((para, i) => {
     const lines = para.split("\n").filter((l) => l.trim());
     // a paragraph may mix plain lines and a list ("Two options:\n- a\n- b"): split it into runs
-    const kind = (l: string) => (/^\s*[-*]\s+/.test(l) ? "ul" : /^\s*\d+[.)]\s+/.test(l) ? "ol" : "p");
+    const kind = (l: string) => (/^#{1,6}\s/.test(l) ? "h" : /^\s*\|.*\|\s*$/.test(l) ? "table" : /^\s*([-*_])(\s*\1){2,}\s*$/.test(l) ? "hr"
+      : /^\s*[-*]\s+/.test(l) ? "ul" : /^\s*\d+[.)]\s+/.test(l) ? "ol" : "p");
     const runs: { kind: string; lines: string[] }[] = [];
     for (const l of lines) {
       const k = kind(l);
-      if (runs.length && runs[runs.length - 1].kind === k) runs[runs.length - 1].lines.push(l);
+      if (runs.length && runs[runs.length - 1].kind === k && k !== "h" && k !== "hr") runs[runs.length - 1].lines.push(l);
       else runs.push({ kind: k, lines: [l] });
     }
     runs.forEach((r, ri) => {
       const key = `${i}-${ri}`;
-      if (r.kind !== "p") {
+      if (r.kind === "h") {
+        const level = r.lines[0].match(/^#+/)![0].length;
+        const body = inline(r.lines[0].replace(/^#+\s*/, ""));
+        out.push(level <= 2 ? <h3 key={key} className="md-h">{body}</h3> : <h4 key={key} className="md-h">{body}</h4>);
+      } else if (r.kind === "hr") {
+        out.push(<hr key={key} className="md-hr" />);
+      } else if (r.kind === "table") {
+        const cells = (l: string) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const rows = r.lines.filter((l) => !/^\s*\|[\s:|-]+\|\s*$/.test(l)).map(cells);
+        const [head, ...body] = rows;
+        out.push(
+          <div key={key} className="md-table"><table>
+            <thead><tr>{head.map((c, j) => <th key={j}>{inline(c)}</th>)}</tr></thead>
+            <tbody>{body.map((row, j) => <tr key={j}>{row.map((c, k) => <td key={k}>{inline(c)}</td>)}</tr>)}</tbody>
+          </table></div>,
+        );
+      } else if (r.kind !== "p") {
         const items = r.lines.map((l, j) => <li key={j}>{inline(l.replace(/^\s*([-*]|\d+[.)])\s+/, ""))}</li>);
         out.push(r.kind === "ol" ? <ol key={key}>{items}</ol> : <ul key={key}>{items}</ul>);
       } else {

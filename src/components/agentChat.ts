@@ -20,6 +20,8 @@ export type Chat = {
   account: string | null;
   accountName: string | null;
   mode: PermissionMode;
+  /** CLI model name or alias; empty means the account's default. */
+  model?: string;
   session: string;
   started: boolean;
   items: ChatItem[];
@@ -61,9 +63,13 @@ export function useChats() {
   return { chats, isRunning: (id: string) => running.has(id) };
 }
 
-export function newChat(cwd: string, pick: string, mode: PermissionMode): string {
+export function setChatModel(id: string, model: string) {
+  update(id, (c) => ({ ...c, model }));
+}
+
+export function newChat(cwd: string, pick: string, mode: PermissionMode, model = ""): string {
   const chat: Chat = {
-    id: crypto.randomUUID(), title: "", cwd, pick, account: null, accountName: null, mode,
+    id: crypto.randomUUID(), title: "", cwd, pick, account: null, accountName: null, mode, model,
     session: crypto.randomUUID(), started: false, items: [], updated: Date.now(),
   };
   chats = [chat, ...chats];
@@ -96,6 +102,7 @@ export function sendChat(id: string, text: string) {
     prompt: text.trim(),
     cwd: chat.cwd,
     permissionMode: chat.mode,
+    model: chat.model || undefined,
     providerId: chat.account ?? (type === "id" ? val : undefined),
     kind: chat.account ? undefined : type === "kind" ? (val as Kind) : undefined,
     sessionId: chat.session,

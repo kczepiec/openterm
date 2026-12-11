@@ -3,13 +3,15 @@
 
 /* overlapped mascots */
 .tm-face { position: relative; flex: none; display: block; }
-.tm-face .agv-avatar { position: absolute; box-shadow: 0 0 0 2px var(--bg-elev); }
-.tm-face.n1 .agv-avatar { inset: 0; }
-.tm-face.n2 .agv-avatar:nth-child(1) { left: 0; top: 0; }
-.tm-face.n2 .agv-avatar:nth-child(2) { right: 0; bottom: 0; }
-.tm-face.n3 .agv-avatar:nth-child(1) { left: 0; top: 0; z-index: 1; }
-.tm-face.n3 .agv-avatar:nth-child(2) { right: 0; top: 18%; }
-.tm-face.n3 .agv-avatar:nth-child(3) { left: 18%; bottom: 0; z-index: 2; }
+/* each mascot sits on a raised tone, so overlapped ones stay apart without a ring */
+.tm-slot { display: grid; border-radius: 30%; background: var(--s-raised); box-shadow: var(--sh-1); }
+.tm-face .tm-slot { position: absolute; }
+.tm-face.n1 .tm-slot { inset: 0; background: transparent; box-shadow: none; }
+.tm-face.n2 .tm-slot:nth-child(1) { left: 0; top: 0; }
+.tm-face.n2 .tm-slot:nth-child(2) { right: 0; bottom: 0; }
+.tm-face.n3 .tm-slot:nth-child(1) { left: 0; top: 0; z-index: 1; }
+.tm-face.n3 .tm-slot:nth-child(2) { right: 0; top: 18%; }
+.tm-face.n3 .tm-slot:nth-child(3) { left: 18%; bottom: 0; z-index: 2; }
 .tm-face-none { position: absolute; inset: 0; display: grid; place-items: center; border-radius: 30%; color: var(--text-dim);
   background: color-mix(in srgb, var(--text) 7%, transparent); }
 
@@ -27,8 +29,7 @@
 
 /* header: the team side by side */
 .tm-stack { flex: none; display: flex; align-items: center; }
-.tm-stack > .agv-avatar { box-shadow: 0 0 0 2px var(--bg-elev); }
-.tm-stack > .agv-avatar + .agv-avatar { margin-left: -9px; }
+.tm-stack > .tm-slot + .tm-slot { margin-left: -8px; }
 .tm-head { align-items: center; }
 .tm-members { display: flex; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
 .tm-member { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px 0 7px; border-radius: 99px; font-size: 11.5px;
@@ -81,7 +82,7 @@
 .tm-to { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--text-faint); }
 .tm-to .tm-chip { font-size: 11.5px; }
 .tm-menu { position: absolute; left: 8px; bottom: calc(100% + 6px); z-index: 3; min-width: 240px; max-width: calc(100% - 16px); list-style: none; margin: 0; padding: 5px;
-  border-radius: 12px; background: var(--bg-popup); box-shadow: 0 12px 32px -8px rgb(0 0 0 / .4), 0 2px 6px rgb(0 0 0 / .14); }
+  border-radius: 12px; background: var(--s-raised); box-shadow: var(--sh-2); }
 .tm-menu button { width: 100%; display: flex; align-items: center; gap: 9px; padding: 6px 10px 6px 6px; border-radius: 8px; font-size: 13px; text-align: left;
   color: var(--text); background: transparent; }
 .tm-menu button.on, .tm-menu button:hover { background: color-mix(in srgb, var(--text) 7%, transparent); }
@@ -97,14 +98,14 @@ p.tm-note { margin: -8px 0 0; }
 .tm-pick { display: flex; align-items: center; gap: 10px; padding: 8px 10px; cursor: pointer; font-size: 13px; color: var(--text); }
 .tm-pick-name { flex: 1; min-width: 0; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tm-pick-more { display: flex; align-items: center; gap: 12px; padding: 0 10px 10px 48px; }
-.tm-pick-more .agv-input { flex: 1; min-width: 0; padding: 7px 10px; font-size: 12.5px; background: var(--bg-elev); }
+.tm-pick-more .agv-input { flex: 1; min-width: 0; padding: 7px 10px; font-size: 12.5px; background: var(--s-raised); }
 .tm-edit-switch { flex: none; display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-soft); cursor: pointer; }
 .tm-edit-switch .switch { transform: scale(.85); }
 .tm-seg { display: inline-flex; align-self: flex-start; gap: 2px; padding: 3px; border-radius: 10px; background: var(--s-sunken); }
 .tm-seg button { width: 34px; height: 28px; border-radius: 7px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text-dim); background: transparent;
   transition: background-color .12s ease, color .12s ease; }
 .tm-seg button:hover { color: var(--text); }
-.tm-seg button.on { color: var(--text); background: var(--bg-elev); box-shadow: 0 1px 2px rgb(0 0 0 / .18); }
+.tm-seg button.on { color: var(--text); background: var(--s-raised); box-shadow: var(--sh-1); }
 .tm-allow { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .tm-allow li { display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 10px; border-radius: 9px; color: var(--text-dim); background: var(--s-sunken); }
 .tm-allow code { flex: 1; min-width: 0; font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; }

@@ -45,7 +45,7 @@ export function GroupFace({ group, agents, size = 46, working }: { group: Group;
   return (
     <span className={`tm-face n${team.length}`} style={{ width: size, height: size }}>
       {team.length === 0 ? <span className="tm-face-none"><Users size={Math.round(size * 0.4)} /></span>
-        : team.map((a) => <AgentAvatar key={a.id} agent={a} size={one} mood={working ? "working" : undefined} />)}
+        : team.map((a) => <span key={a.id} className="tm-slot"><AgentAvatar agent={a} size={one} mood={working ? "working" : undefined} /></span>)}
     </span>
   );
 }
@@ -107,7 +107,7 @@ export function TeamView({ group, agents, chats, isRunning, projects, editing, o
     <section className="ac-main tm">
       <header className="ac-head agv-head tm-head">
         <span className="tm-stack">
-          {team.map((a) => <AgentAvatar key={a.id} agent={a} size={32} mood={chat && teamTurns(chat.id).running.includes(a.id) ? "working" : undefined} />)}
+          {team.map((a) => <span key={a.id} className="tm-slot"><AgentAvatar agent={a} size={32} mood={chat && teamTurns(chat.id).running.includes(a.id) ? "working" : undefined} /></span>)}
           {team.length === 0 && <GroupFace group={group} agents={agents} size={32} />}
         </span>
         <div className="ac-head-text">
@@ -164,6 +164,7 @@ function TeamThread({ chat, group, agents, busy, blocked }: { chat: Chat; group:
   const colorOf = (id: string) => byId.get(id)?.color ?? "var(--text-dim)";
   const nameOf = (id: string) => byId.get(id)?.name ?? "?";
   const turns = teamTurns(chat.id);
+  const leadName = byId.get(group.orchestratorId)?.name ?? t("agents.teamLead");
 
   const count = chat.items.length;
   useEffect(() => { scroller.current?.scrollTo({ top: scroller.current.scrollHeight }); }, [count, chat.id, turns.running.length]);
@@ -216,7 +217,7 @@ function TeamThread({ chat, group, agents, busy, blocked }: { chat: Chat; group:
           ? <div className="ac-empty">
               <GroupFace group={group} agents={agents} size={56} />
               <h3>{t("agents.teamEmptyTitle", { name: group.name })}</h3>
-              <p>{t("agents.teamEmpty", { lead: nameOf(group.orchestratorId) })}</p>
+              <p>{t("agents.teamEmpty", { lead: leadName })}</p>
             </div>
           : blocks(chat.items).map((b, i) =>
               b.kind === "user" ? <div key={i} className="ac-msg user tm-user"><MentionText text={b.text} names={names} colorOf={colorOf} /></div>
@@ -255,7 +256,7 @@ function TeamThread({ chat, group, agents, busy, blocked }: { chat: Chat; group:
           </ul>
         )}
         <textarea ref={area} rows={2} value={text} spellCheck={false} disabled={blocked}
-          placeholder={t("agents.teamPlaceholder", { lead: nameOf(group.orchestratorId) })}
+          placeholder={t("agents.teamPlaceholder", { lead: leadName })}
           onChange={(e) => { setText(e.target.value); setCaret(e.target.selectionStart); setHidden(false); setPick(0); }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
           onBlur={() => setHidden(true)} onFocus={() => setHidden(false)}
@@ -306,11 +307,19 @@ function Other({ item, at, chatId, asker, nameOf, colorOf }: { item: ChatItem; a
   return <div className="ac-msg error tm-line">{(item as { text: string }).text}</div>;
 }
 
+/** The group without agents that no longer exist: their members go, a missing lead is cleared. */
+function withoutMissing(g: Group, agents: Agent[]): Group {
+  const has = (id: string) => agents.some((a) => a.id === id);
+  return { ...g, orchestratorId: has(g.orchestratorId) ? g.orchestratorId : "", members: g.members.filter((m) => has(m.agentId)) };
+}
+
 /** The group's settings: name, folder, orchestrator, members with roles, round limit and allowed commands. */
 function GroupEditor({ group, agents, projects, kindOf, onDeleted }: { group: Group; agents: Agent[]; projects: string[];
   kindOf: (a: Agent) => string | undefined; onDeleted: () => void }) {
   const t = useT();
-  const [d, setD] = useState(group);
+  // agents deleted since the group was saved are taken out, so saving cleans the group
+  const [d, setD] = useState(() => withoutMissing(group, agents));
+  const cleaned = JSON.stringify(withoutMissing(group, agents)) !== JSON.stringify(group);
   const [allow, setAllow] = useState("");
   const [badAllow, setBadAllow] = useState(false);
   const [confirm, setConfirm] = useState(false);
@@ -405,6 +414,7 @@ function GroupEditor({ group, agents, projects, kindOf, onDeleted }: { group: Gr
         {badAllow ? <p className="ag-error">{t("agents.teamBadAllow")}</p> : <small className="tm-note">{t("agents.teamAllowHint")}</small>}
       </div>
 
+      {cleaned && <p className="ag-warn">{t("agents.teamCleaned")}</p>}
       {error && <p className="ag-error">{t(error)}</p>}
       <div className="ag-actions">
         {confirm

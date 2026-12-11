@@ -884,6 +884,8 @@ async fn run_host(
         progress("running", None);
         let run_no = runs[ni];
         let stage = |status: &str, text: Option<&str>| flow(node, run_no, "stage", json!({"status": status, "limit": limit, "text": text}));
+        // a node that ended because the user pressed Stop shows as cancelled, not failed
+        let end = |status: &'static str, cancel: &watch::Receiver<bool>| if status == "failed" && *cancel.borrow() { "cancelled" } else { status };
         stage("running", None);
         let start = Instant::now();
         match &node.kind {
@@ -913,7 +915,7 @@ async fn run_host(
                 });
                 progress(status, None);
                 flow(node, run_no, "step", json!({"status": status, "text": output}));
-                stage(status, None);
+                stage(end(status, &cancel), None);
                 last_out = output.clone();
                 last = Some((ok, output));
                 cur = if ok {
@@ -964,7 +966,7 @@ async fn run_host(
                             Err(e) => {
                                 fail(e.clone());
                                 flow(node, run_no, "step", json!({"status": "failed", "text": e}));
-                                stage("failed", None);
+                                stage(end("failed", &cancel), None);
                                 last_out = e;
                                 host_ok = false;
                                 break;
@@ -1087,7 +1089,7 @@ async fn run_host(
                         stage(status, None);
                         last_answer = Some(text.clone());
                     }
-                    Err(e) => stage(status, Some(e)),
+                    Err(e) => stage(end(status, &cancel), Some(e)),
                 }
                 let text = res.unwrap_or_else(|e| e);
                 last_out = text.clone();
@@ -1190,6 +1192,11 @@ fn thread_plan(ctx: &FlowCtx) -> HostPlan {
 /// Whether a new run of `automation_id` must wait for one already going.
 fn already_running(l: &HashMap<String, Live>, automation_id: &str, test: bool, chat: bool) -> bool {
     !chat && l.values().any(|x| x.automation_id == automation_id && x.test == test && !x.chat)
+}
+
+/// Ids of the live runs started from a thread.
+fn chat_runs(l: &HashMap<String, Live>) -> Vec<String> {
+    l.iter().filter(|(_, x)| x.chat).map(|(id, _)| id.clone()).collect()
 }
 
 fn start_run(app: &AppHandle, auto: &Automation, trigger: &str, params: &HashMap<String, String>) -> Result<String, String> {
@@ -1383,6 +1390,19 @@ pub fn automation_run(app: AppHandle, id: String, params: Option<HashMap<String,
 pub fn automation_run_thread(app: AppHandle, id: String, ctx: FlowCtx) -> Result<String, String> {
     let auto = load_automations(&app).into_iter().find(|a| a.id == id).ok_or(crate::i18n::tr("automation not found", "nie znaleziono automatyzacji"))?;
     launch(&app, &auto, "chat", &HashMap::new(), None, Some(ctx)).map(|(id, _)| id)
+}
+
+/// Stops every run started from a thread. The page calls it once when it loads: a reload loses the
+/// run ids, so those runs could not be stopped, and their approvals would ask for a run shown as stopped.
+#[tauri::command]
+pub fn automation_reset_chat_runs() -> Result<(), String> {
+    let l = live().lock().map_err(|e| e.to_string())?;
+    for id in chat_runs(&l) {
+        if let Some(x) = l.get(&id) {
+            let _ = x.cancel.send(true);
+        }
+    }
+    Ok(())
 }
 
 /// Editor test run of an unsaved draft (whole flow, or one step); resolves when it ends.
@@ -1625,6 +1645,17 @@ mod tests {
 
     /// The run, and every `flow-event` payload it emitted.
     async fn run_events(auto: &Automation, params: &HashMap<String, String>, ctx: Option<FlowCtx>, agent: AgentRunner) -> (Run, Vec<Value>) {
+        run_events_on(auto, params, ctx, agent, watch::channel(false).1).await
+    }
+
+    /// `run_events` with the run's stop switch given by the caller.
+    async fn run_events_on(
+        auto: &Automation,
+        params: &HashMap<String, String>,
+        ctx: Option<FlowCtx>,
+        agent: AgentRunner,
+        rx: watch::Receiver<bool>,
+    ) -> (Run, Vec<Value>) {
         let auto = migrate(auto.clone());
         let graph = Arc::new(fill_graph(&auto, params, ctx.as_ref().map(|c| c.message.as_str())));
         let plans = vec![match &ctx {
@@ -1632,7 +1663,6 @@ mod tests {
             None => HostPlan { label: "Lokalnie".into(), target: HostTarget::Local(None) },
         }];
         let run = Arc::new(Mutex::new(new_run("r", &auto, "manual", &plans, &graph)));
-        let (_tx, rx) = watch::channel(false);
         let events = Arc::new(Mutex::new(Vec::<Value>::new()));
         let events2 = events.clone();
         let emit: Emit = Arc::new(move |ev, p| {
@@ -2343,6 +2373,46 @@ mod tests {
         assert!(!already_running(&manual, "a", false, true));
         assert!(!already_running(&manual, "b", false, false));
         assert!(!already_running(&manual, "a", true, false));
+    }
+
+    #[tokio::test]
+    async fn a_stop_is_not_a_failure() {
+        // the user presses Stop while the agent works: the CLI ends with "Stopped"
+        let (tx, rx) = watch::channel(false);
+        let tx = Arc::new(tx);
+        let stopper: AgentRunner = Arc::new(move |_req: AgentReq, _cancel, mut sink: AgentSink| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                sink(AgentEvent::Account { id: "p1".into(), name: "Test".into() });
+                let _ = tx.send(true);
+                sink(AgentEvent::Error { message: "Stopped".into() });
+                Ok(())
+            })
+        });
+        let auto = auto_with(vec![], vec![agent("g", "hi"), cmd("c", "echo never")], vec![edge("trigger", "g", None), edge("g", "c", None)]);
+        let (r, ev) = run_events_on(&auto, &HashMap::new(), Some(chat_ctx("m")), stopper, rx).await;
+        assert_eq!(r.status, "cancelled");
+        let stages: Vec<&str> = of_kind(&ev, "stage").iter().map(|e| e["status"].as_str().unwrap()).collect();
+        assert_eq!(stages, vec!["running", "cancelled"]);
+        let done = of_kind(&ev, "done");
+        assert_eq!((done[0]["status"].as_str(), done[0]["text"].as_str()), (Some("cancelled"), None));
+    }
+
+    #[test]
+    fn reset_stops_only_chat_runs() {
+        let entry = |test: bool, chat: bool| Live {
+            cancel: watch::channel(false).0,
+            run: Arc::new(Mutex::new(new_run("x", &auto_with(vec![], vec![], vec![]), "manual", &[], &Graph { nodes: vec![], edges: vec![] }))),
+            automation_id: "a".into(),
+            test,
+            chat,
+        };
+        let l = HashMap::from([
+            ("chat".to_string(), entry(false, true)),
+            ("manual".to_string(), entry(false, false)),
+            ("test".to_string(), entry(true, false)),
+        ]);
+        assert_eq!(chat_runs(&l), vec!["chat".to_string()]);
     }
 
     #[test]

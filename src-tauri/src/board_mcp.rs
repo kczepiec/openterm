@@ -424,10 +424,10 @@ fn member<'a>(team: &'a Team, agent: &str) -> Option<&'a TeamMember> {
     team.members.iter().find(|m| m.name.trim().eq_ignore_ascii_case(agent))
 }
 
-/// Why a board tool is refused for this turn: in a group, taking a card would start an editing task
-/// beside the team's one editor.
+/// Why a board tool is refused for this turn: in a group (or a flow run from a thread), taking a card
+/// would start an editing task beside the conversation's own work.
 fn refused(run: &BoardRun, name: &str) -> Option<String> {
-    (run.group && name == "board_take_card").then(|| "Cards can't be taken in a team thread: a card starts a task that edits files, and only the team's editor edits. Propose or move cards instead.".to_string())
+    (run.group && name == "board_take_card").then(|| "Cards can't be taken here: a card starts a task that edits files outside this conversation. Propose or move cards instead.".to_string())
 }
 
 async fn ask_page(app: &AppHandle, run: &BoardRun, name: &str, args: Value) -> Result<String, String> {
@@ -543,7 +543,8 @@ mod tests {
     #[test]
     fn group_turns_cannot_take_cards() {
         let err = refused(&run(true), "board_take_card").expect("refused in a group turn");
-        assert!(err.contains("team"));
+        // the same refusal reaches flow runs from a thread: no word about teams
+        assert!(err.starts_with("Cards can't be taken here") && !err.contains("team"), "{err}");
         assert!(refused(&run(true), "board_list").is_none());
         assert!(refused(&run(false), "board_take_card").is_none());
     }

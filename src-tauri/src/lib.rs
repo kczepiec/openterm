@@ -132,6 +132,7 @@ pub fn run() {
             automations::automations_set,
             automations::automation_run,
             automations::automation_run_thread,
+            automations::automation_reset_chat_runs,
             automations::automation_cancel,
             automations::automation_test,
             automations::automation_runs,

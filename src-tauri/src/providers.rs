@@ -90,6 +90,9 @@ struct Store {
     settings: Settings,
     #[serde(default)]
     accounts: Vec<Entry>,
+    /// The "Always ask" list; None until the user changes it, then `approval::ASK_DEFAULTS` apply.
+    #[serde(default)]
+    ask_always: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Default)]
@@ -336,6 +339,29 @@ pub fn providers_set_settings(app: AppHandle, settings: Settings) -> Result<(), 
     let mut st = load(&app);
     st.settings = settings;
     save(&app, &st)
+}
+
+/// The "Always ask" list: the user's, or the defaults.
+fn ask_always(st: &Store) -> Vec<String> {
+    st.ask_always.clone().unwrap_or_else(|| crate::approval::ASK_DEFAULTS.iter().map(|s| s.to_string()).collect())
+}
+
+#[tauri::command]
+pub fn agent_ask_get(app: AppHandle) -> Vec<String> {
+    ask_always(&load(&app))
+}
+
+/// Saves the "Always ask" list; refuses it whole when one pattern is not valid. `None` restores the defaults.
+#[tauri::command]
+pub fn agent_ask_set(app: AppHandle, list: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    if let Some(bad) = list.iter().flatten().find(|p| !crate::approval::valid_ask_pattern(p)) {
+        return Err(format!("not a valid pattern: {}", bad.chars().take(80).collect::<String>()));
+    }
+    let _g = lock().lock().map_err(|e| e.to_string())?;
+    let mut st = load(&app);
+    st.ask_always = list.map(|l| l.into_iter().fold(vec![], |mut v: Vec<String>, p| { if !v.contains(&p) { v.push(p); } v }));
+    save(&app, &st)?;
+    Ok(ask_always(&st))
 }
 
 #[tauri::command]
@@ -655,7 +681,8 @@ pub(crate) async fn free_account(
     Ok(pick(&free, st.settings.pooled.contains(&kind)).map(|e| (e.id.clone(), e.name.clone())))
 }
 
-const PERMISSION_MODES: [&str; 4] = ["default", "acceptEdits", "plan", "bypassPermissions"];
+/// `auto`: Claude's own classifier allows what it judges safe and asks the rest (Codex: as default).
+const PERMISSION_MODES: [&str; 5] = ["default", "acceptEdits", "auto", "plan", "bypassPermissions"];
 
 /// Codex has no "default with prompts", so a group reader gets the read-only sandbox explicitly.
 fn codex_sandbox(mode: &str, team_role: Option<&str>) -> &'static str {
@@ -734,13 +761,17 @@ pub(crate) struct AgentReq {
     pub fallback_model: Option<String>,
 }
 
-/// Claude's permission flags for a turn. In `default` and `acceptEdits` a turn with the board server
-/// asks the user (through its `approve` tool) for anything not on the read-only list or the saved
-/// patterns; attached servers are no longer allowed wholesale. `plan` stays read-only and
-/// `bypassPermissions` allows everything, as before; the board tools are always allowed, since they
-/// only propose cards or start the agent's own tasks. `servers`: each attached server's id and URL.
-pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String, String)], allow: &[String], team_role: Option<&str>) -> Vec<String> {
-    let asks = board && matches!(mode, "default" | "acceptEdits");
+/// Claude's permission flags for a turn. In `default`, `acceptEdits` and `auto` a turn with the board
+/// server asks the user (through its `approve` tool) for anything not on the base list or the saved
+/// patterns, in `auto` only what Claude's classifier doesn't allow itself; attached servers are no
+/// longer allowed wholesale. `plan` stays read-only and `bypassPermissions` allows everything but
+/// the "Always ask" list (`ask`), which every mode gets as ask rules: those go to the user even
+/// when an allow rule matches. The board tools are always allowed, since they only propose cards or
+/// start the agent's own tasks. `servers`: each attached server's id and URL.
+pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String, String)], allow: &[String], team_role: Option<&str>, ask: &[String]) -> Vec<String> {
+    let asks = board && matches!(mode, "default" | "acceptEdits" | "auto");
+    // bypass asks only for the "Always ask" list; plan never runs anything to ask about
+    let prompts = asks || (board && mode == "bypassPermissions");
     let mut allowed: Vec<String> = if asks {
         let mut v = crate::approval::base_allow(servers);
         v.extend(allow.iter().filter(|p| crate::approval::valid_pattern(p)).cloned());
@@ -757,10 +788,12 @@ pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String
         }
     }
     let mut out = vec![];
-    if asks {
+    if prompts {
         out.extend(["--permission-prompt-tool".to_string(), format!("mcp__{}__approve", crate::board_mcp::NAME)]);
-        // writing forms of allowed read-only commands go to the user
-        out.extend(["--settings".to_string(), serde_json::json!({ "permissions": { "ask": crate::approval::ASK_ALWAYS } }).to_string()]);
+    }
+    // writing forms of allowed commands, and the user's "Always ask" list, go to the user
+    if let Some(s) = crate::approval::ask_settings(if asks { crate::approval::ASK_ALWAYS } else { &[] }, ask) {
+        out.extend(["--settings".to_string(), s]);
     }
     if !allowed.is_empty() {
         out.push("--allowedTools".into());
@@ -878,7 +911,9 @@ pub(crate) async fn run_turn(
             }
             // outside the MCP block: a reader's edit ban must hold even when the board failed to start
             let ids: Vec<(String, String)> = servers.iter().map(|s| (s.id.clone(), s.url.clone())).collect();
-            cmd.args(claude_permission_args(&mode, board_ep.is_some(), &ids, &allow, team_role.as_deref()));
+            // a restricted judgement turn has no shell to ask about and takes no extra settings
+            let ask = if restricted { vec![] } else { ask_always(&load(app)) };
+            cmd.args(claude_permission_args(&mode, board_ep.is_some(), &ids, &allow, team_role.as_deref(), &ask));
         }
         Kind::Codex => {
             let (mut overrides, mut env) = crate::agent_mcp::codex_overrides(&servers);
@@ -986,7 +1021,7 @@ mod tests {
 
     fn args(mode: &str, board: bool, allow: &[&str]) -> Vec<String> {
         let servers = vec![("figma".to_string(), "https://mcp.figma.com/mcp".to_string())];
-        claude_permission_args(mode, board, &servers, &allow.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None)
+        claude_permission_args(mode, board, &servers, &allow.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None, &[])
     }
     fn allowed(a: &[String]) -> Vec<String> {
         a.iter().skip_while(|x| *x != "--allowedTools").skip(1).take_while(|x| !x.starts_with("--")).cloned().collect()
@@ -1017,8 +1052,52 @@ mod tests {
     }
 
     #[test]
+    fn auto_is_a_mode() {
+        assert!(PERMISSION_MODES.contains(&"auto"));
+        assert_eq!(codex_sandbox("auto", None), codex_sandbox("default", None));
+        assert_eq!(group_mode("auto", Some("reader")), "default");
+        assert_eq!(group_mode("auto", None), "auto");
+    }
+
+    fn ask_rules(a: &[String]) -> Vec<String> {
+        let i = a.iter().position(|x| x == "--settings").expect("ask rules");
+        assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1, "one --settings");
+        let v: Value = serde_json::from_str(&a[i + 1]).unwrap();
+        v.pointer("/permissions/ask").and_then(Value::as_array).unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn every_mode_gets_the_always_ask_list() {
+        let user: Vec<String> = vec!["Bash(rm:*)".into(), "Bash(git push:*)".into(), "Bash(x\"}:*)".into()];
+        for mode in ["default", "acceptEdits", "auto", "plan", "bypassPermissions"] {
+            let a = claude_permission_args(mode, true, &[], &["Bash(git push:*)".into()], None, &user);
+            let rules = ask_rules(&a);
+            assert!(rules.contains(&"Bash(rm:*)".into()) && rules.contains(&"Bash(git push:*)".into()), "{mode}");
+            assert!(!rules.iter().any(|r| r.contains('"')), "{mode}");
+            assert_eq!(a.contains(&"--permission-prompt-tool".to_string()), mode != "plan", "{mode}");
+        }
+        // no board server: the rules still hold (Claude denies what it can't ask)
+        assert!(ask_rules(&claude_permission_args("default", false, &[], &[], None, &user)).contains(&"Bash(rm:*)".into()));
+        assert!(claude_permission_args("default", false, &[], &[], None, &[]).is_empty());
+    }
+
+    #[test]
+    fn unattended_runs_deny_rather_than_wait() {
+        // an automation run outside a thread has no board server: no prompt tool, so an Always ask
+        // command is denied at once instead of waiting for a click that never comes
+        let ask: Vec<String> = vec!["Bash(rm:*)".into(), "Bash(git push:*)".into()];
+        for mode in ["default", "acceptEdits", "auto", "bypassPermissions"] {
+            let a = claude_permission_args(mode, false, &[], &[], None, &ask);
+            assert!(!a.contains(&"--permission-prompt-tool".to_string()), "{mode}");
+            assert!(ask_rules(&a).contains(&"Bash(rm:*)".to_string()), "{mode}");
+        }
+        // a thread run or a plain agent turn has it, and gets asked
+        assert!(claude_permission_args("bypassPermissions", true, &[], &[], None, &ask).contains(&"--permission-prompt-tool".to_string()));
+    }
+
+    #[test]
     fn asking_modes_use_the_prompt_tool() {
-        for mode in ["default", "acceptEdits"] {
+        for mode in ["default", "acceptEdits", "auto"] {
             let a = args(mode, true, &["Bash(git push:*)", "Bash(rm:*)"]);
             let i = a.iter().position(|x| x == "--permission-prompt-tool").expect(mode);
             assert_eq!(a[i + 1], "mcp__openterm_board__approve");
@@ -1043,7 +1122,9 @@ mod tests {
         assert!(!p.contains(&"--permission-prompt-tool".to_string()));
         assert_eq!(allowed(&p), crate::board_mcp::allowed_tools());
         let b = args("bypassPermissions", true, &[]);
-        assert!(!b.contains(&"--permission-prompt-tool".to_string()));
+        // the prompt tool is there for the "Always ask" list only; nothing else is asked
+        assert!(b.contains(&"--permission-prompt-tool".to_string()));
+        assert!(!b.contains(&"--settings".to_string()));
         let mut al = allowed(&b);
         al.sort();
         let mut want = crate::board_mcp::allowed_tools();
@@ -1058,19 +1139,19 @@ mod tests {
         assert_eq!(group_mode("acceptEdits", Some("reader")), "default");
         assert_eq!(group_mode("acceptEdits", Some("orchestrator")), "default");
         assert_eq!(group_mode("bypassPermissions", None), "bypassPermissions");
-        let r = claude_permission_args("default", true, &[], &["Bash(npm test:*)".into(), "Bash(rm:*)".into()], Some("reader"));
+        let r = claude_permission_args("default", true, &[], &["Bash(npm test:*)".into(), "Bash(rm:*)".into()], Some("reader"), &[]);
         let i = r.iter().position(|x| x == "--disallowedTools").expect("readers can't edit");
         assert_eq!(&r[i + 1..i + 5], ["Edit", "Write", "MultiEdit", "NotebookEdit"]);
         assert!(r.contains(&"Bash(npm test:*)".to_string()) && !r.contains(&"Bash(rm:*)".to_string()));
         assert!(r.contains(&"--permission-prompt-tool".to_string()));
-        let o = claude_permission_args("default", true, &[], &["Bash(npm test:*)".into()], Some("orchestrator"));
+        let o = claude_permission_args("default", true, &[], &["Bash(npm test:*)".into()], Some("orchestrator"), &[]);
         assert!(o.contains(&"mcp__openterm_board__team_ask".to_string()));
         assert!(!allowed(&o).contains(&"mcp__openterm_board__approve".to_string()), "approve is the prompt tool, never allowed outright");
         assert!(o.contains(&"--permission-prompt-tool".to_string()) && o.contains(&"Bash(npm test:*)".to_string()));
         let i = o.iter().position(|x| x == "--disallowedTools").expect("orchestrators can't edit");
         assert_eq!(&o[i + 1..i + 5], ["Edit", "Write", "MultiEdit", "NotebookEdit"]);
         assert_eq!(codex_sandbox("default", Some("orchestrator")), "read-only");
-        assert!(!claude_permission_args("default", true, &[], &[], Some("reader")).iter().any(|x| x.ends_with("team_ask")));
+        assert!(!claude_permission_args("default", true, &[], &[], Some("reader"), &[]).iter().any(|x| x.ends_with("team_ask")));
     }
 
     #[test]
@@ -1092,9 +1173,9 @@ mod tests {
 
     #[test]
     fn readers_cannot_edit_without_board_or_servers() {
-        let r = claude_permission_args("default", false, &[], &[], Some("reader"));
+        let r = claude_permission_args("default", false, &[], &[], Some("reader"), &[]);
         assert_eq!(r, ["--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit"]);
-        assert!(claude_permission_args("default", false, &[], &[], None).is_empty());
+        assert!(claude_permission_args("default", false, &[], &[], None, &[]).is_empty());
     }
 
     #[test]

@@ -12,6 +12,7 @@ import { AgentProposalBox, CardBox, PinnedCards } from "./BoardChat";
 import { ApprovalBox } from "./ApprovalBox";
 
 export const MODES: { id: PermissionMode; label: string }[] = [
+  { id: "auto", label: "agents.auto" },
   { id: "acceptEdits", label: "agents.edit" },
   { id: "default", label: "agents.askFirst" },
   { id: "plan", label: "agents.readOnly" },

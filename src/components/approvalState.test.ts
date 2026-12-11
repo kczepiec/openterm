@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ApprovalItem, Chat } from "./agentChat";
-import { applyAnswer, closeStale, enterAllows, isRefused, saveAllow, storedInput, waitingChats } from "./approvalState";
+import { patternLabel, parsePatterns, saveAllows, suggestList } from "./approvalState";
+import { applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
   ({ role: "approval", request, tool: "Bash", input: { command: "git push" }, risk: "medium", reasons: [], state });
@@ -59,4 +60,80 @@ it("Enter never allows a high-risk question, nor one just shown", () => {
   expect(enterAllows("high", 0, 5000)).toBe(false);
   expect(enterAllows("medium", 1000, 1500)).toBe(false);
   expect(enterAllows("medium", 1000, 2200)).toBe(true);
+});
+
+describe("agent questions", () => {
+  const input = { questions: [
+    { question: "Tea or coffee?", header: "Drink", options: [{ label: "Tea", description: "Hot leaves" }, { label: "Coffee", description: "" }], multiSelect: false },
+    { question: "Which sides?", header: "Sides", options: [{ label: "Milk" }, { label: "Sugar" }], multiSelect: true },
+    { header: "broken" }, "nonsense",
+  ] };
+  const qs = askQuestions(input);
+
+  it("reads the questions and drops malformed ones", () => {
+    expect(qs.map((q) => q.question)).toEqual(["Tea or coffee?", "Which sides?"]);
+    expect(qs[0].options[0]).toEqual({ label: "Tea", description: "Hot leaves" });
+    expect(qs[1].options[1]).toEqual({ label: "Sugar", description: "" });
+    expect(qs[1].multiSelect).toBe(true);
+    expect(askQuestions({})).toEqual([]);
+  });
+
+  it("answers with a label, several labels, the user's own words or a skip", () => {
+    expect(askAnswer(qs[0], { ...emptyPick(), picked: ["Tea"] })).toBe("Tea");
+    expect(askAnswer(qs[0], { picked: ["Tea"], other: "  Water ", skipped: false })).toBe("Water");
+    expect(askAnswer(qs[1], { picked: ["Milk", "Sugar"], other: "", skipped: false })).toBe("Milk, Sugar");
+    expect(askAnswer(qs[1], { picked: ["Milk"], other: "honey", skipped: false })).toBe("Milk, honey");
+    expect(askAnswer(qs[0], { picked: ["Tea"], other: "", skipped: true })).toBe(SKIPPED);
+    expect(askAnswer(qs[0], emptyPick())).toBeNull();
+    expect(askAnswer(qs[0], { ...emptyPick(), other: "x".repeat(5000) })!.length).toBe(2000);
+  });
+
+  it("sends only when every question has an answer", () => {
+    expect(askAnswers(qs, [{ ...emptyPick(), picked: ["Tea"] }, emptyPick()])).toBeNull();
+    expect(askAnswers(qs, [{ ...emptyPick(), picked: ["Tea"] }, { ...emptyPick(), skipped: true }])).toEqual({ "Tea or coffee?": "Tea", "Which sides?": SKIPPED });
+    expect(askAnswers([], [])).toBeNull();
+  });
+
+  it("keeps the answers on the answered question, and an open one stops on load", () => {
+    const ask: ApprovalItem = { role: "approval", request: "r", tool: "AskUserQuestion", input, risk: "low", reasons: [], state: "pending" };
+    const out = applyAnswer([chat("c", [ask])], "c", "r", "answered", undefined, { "Tea or coffee?": "Tea" });
+    expect(out[0].items[0]).toMatchObject({ state: "answered", answers: { "Tea or coffee?": "Tea" } });
+    expect((closeStale([chat("c", [ask])])[0].items[0] as ApprovalItem).state).toBe("stopped");
+  });
+});
+
+describe("always allow, several patterns", () => {
+  it("offers every pattern of a compound command, and old single strings", () => {
+    expect(suggestList(["Bash(cd:*)", "Bash(git pull:*)", "Bash(tail:*)", "Bash(cd:*)"])).toEqual(["Bash(cd:*)", "Bash(git pull:*)", "Bash(tail:*)"]);
+    expect(suggestList("Bash(git push:*)")).toEqual(["Bash(git push:*)"]);
+    expect(suggestList(undefined)).toEqual([]);
+    expect(suggestList(null)).toEqual([]);
+    // one refused pattern: nothing is offered
+    expect(suggestList(["Bash(ls:*)", "Bash(rm:*)"])).toEqual([]);
+    expect(suggestList(["Bash(ls:*)", "Bash(find:*)"])).toEqual([]);
+  });
+
+  it("shows Bash patterns by their command", () => {
+    expect(patternLabel("Bash(git pull:*)")).toBe("git pull");
+    expect(patternLabel("Edit")).toBe("Edit");
+    expect(patternLabel("mcp__a__b")).toBe("mcp__a__b");
+  });
+
+  it("reads the edited field back into patterns", () => {
+    expect(parsePatterns(" Bash(git pull:*), Bash(tail:*),, Bash(tail:*) ")).toEqual(["Bash(git pull:*)", "Bash(tail:*)"]);
+    expect(parsePatterns("")).toEqual([]);
+  });
+
+  it("saves all patterns on the agent, or none when one is refused", () => {
+    const r = saveAllows([agent("x")], [chat("c", [], "x")], "c", ["Bash(cd:*)", "Bash(git pull:*)"]);
+    expect(r!.agents[0].allow).toEqual(["Bash(cd:*)", "Bash(git pull:*)"]);
+    expect(saveAllows([agent("x")], [chat("c", [], "x")], "c", ["Bash(cd:*)", "Bash(rm:*)"])).toBeNull();
+    expect(saveAllows([agent("x")], [chat("c", [], "x")], "c", [])).toBeNull();
+    for (const p of ["Bash(nohup:*)", "Bash(timeout:*)", "Bash(watch:*)"]) expect(isRefused(p), p).toBe(true);
+  });
+
+  it("keeps the saved patterns on the answered question", () => {
+    const out = applyAnswer([chat("c", [q("a")])], "c", "a", "always", undefined, undefined, ["Bash(cd:*)", "Bash(tail:*)"]);
+    expect(out[0].items[0]).toMatchObject({ state: "always", saved: ["Bash(cd:*)", "Bash(tail:*)"] });
+  });
 });

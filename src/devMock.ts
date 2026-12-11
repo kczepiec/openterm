@@ -6,7 +6,7 @@ let mockVault: { id: string; name: string; kind: string; username?: string; note
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 
-type MockAsk = { request: string; agentId: string; chatId: string; tool: string; input: Record<string, unknown>; risk: { level: string; reasons: string[]; host: string | null }; suggest: string | null; cwd: string | null };
+type MockAsk = { request: string; agentId: string; chatId: string; tool: string; input: Record<string, unknown>; risk: { level: string; reasons: string[]; host: string | null }; suggest: string[] | null; cwd: string | null };
 const mockAsked = new Map<string, MockAsk>();
 const mockAudit: Record<string, unknown>[] = [];
 
@@ -19,11 +19,10 @@ function mockApproval(command: string, tool = "Bash", at?: { id: string; agentId
   const high = /(^|[;&| ])(rm|sudo|dd|reboot)\b|--force|reset --hard/.test(command);
   const host = /\bssh\s+(?:-\S+\s+)*(?:\S+@)?([\w.-]+)/.exec(command)?.[1] ?? null;
   const reasons = [...(/\brm\b/.test(command) ? ["deletes files"] : []), ...(host ? ["remote host"] : []), ...(/git push/.test(command) && !high ? ["pushes code"] : [])];
-  const first = command.trim().split(/\s+/);
   const ask: MockAsk = {
     request: crypto.randomUUID(), agentId: chat.agentId ?? "", chatId: chat.id, tool, input: tool === "Bash" ? { command } : { file_path: command, old_string: "a", new_string: "b" },
     risk: { level: high ? "high" : host || reasons.length ? "medium" : "low", reasons, host },
-    suggest: high || host || /[;&|]/.test(command) ? null : tool === "Bash" ? `Bash(${["git", "npm", "docker"].includes(first[0]) && first[1] ? first.slice(0, 2).join(" ") : first[0]}:*)` : tool,
+    suggest: high || host ? null : tool === "Bash" ? [...new Set(command.split(/\s*(?:&&|\|\||;|\|)\s*/).map((c) => c.trim().split(/\s+/)).map((w) => `Bash(${["git", "npm", "docker"].includes(w[0]) && w[1] ? w.slice(0, 2).join(" ") : w[0]}:*)`))] : [tool],
     cwd: "/Users/demo/Projects/openterm",
   };
   mockAsked.set(ask.request, ask);
@@ -166,6 +165,54 @@ function mockPlainRun(a: Record<string, unknown>) {
   });
 }
 
+/** Preview only: the "Always ask" list (providers.rs `agent_ask_get`). */
+const mockAsk = (): string[] => JSON.parse(localStorage.getItem("openterm.mock.ask") ?? "null")
+  ?? ["Bash(rm:*)", "Bash(sudo:*)", "Bash(git push:*)", "Bash(git reset:*)", "Bash(git clean:*)", "Bash(git rebase:*)", "Bash(git branch -D:*)", "Bash(ssh:*)", "Bash(scp:*)", "Bash(dd:*)"];
+
+/** Preview only: answers to AskUserQuestion requests, by request id. */
+const mockAnswers = new Map<string, Record<string, string>>();
+
+/** Preview only: a turn whose message mentions a question: the agent asks with AskUserQuestion (two
+ *  questions, one multi-select), waits for the card's answer and replies with it. */
+function mockAskRun(a: Record<string, unknown>) {
+  const ch = a.onEvent as Cb;
+  let idx = 0;
+  const send = (m: unknown) => (window as any).__TAURI_INTERNALS__.runCallback(ch.id, { message: m, index: idx++ });
+  const board = a.board as { chatId: string; agentId: string } | null;
+  const multi = /\bquestions\b/i.test(String(a.prompt ?? ""));
+  const questions = [
+    { question: "Which database should the new service use?", header: "Database", multiSelect: false, options: [
+      { label: "PostgreSQL", description: "Relational, already runs on the prod host" },
+      { label: "SQLite", description: "One file, no server; fine for a single node" },
+      { label: "Redis", description: "In memory; fast, but data needs snapshots" },
+    ] },
+    ...(multi ? [{ question: "Which checks should run before deploy?", header: "Checks", multiSelect: true, options: [
+      { label: "Unit tests", description: "npm test" }, { label: "Type check", description: "tsc --noEmit" }, { label: "Lint", description: "eslint" },
+    ] }] : []),
+  ];
+  const request = crypto.randomUUID();
+  let over = false;
+  return new Promise<null>((done) => {
+    const end = (m: unknown) => { if (over) return; over = true; mockRuns.delete(a.runId as string); send(m); done(null); };
+    mockRuns.set(a.runId as string, () => {
+      if (mockAsked.delete(request)) void emit("approval-closed", { request, chatId: board?.chatId });
+      end({ type: "error", message: "Stopped" });
+    });
+    window.setTimeout(async () => {
+      if (!board || over) return end({ type: "done", result: "", is_error: false, cost_usd: 0, duration_ms: 400 });
+      send({ type: "text", text: "A couple of choices before I start." });
+      const ask: MockAsk = { request, agentId: board.agentId, chatId: board.chatId, tool: "AskUserQuestion", input: { questions }, risk: { level: "low", reasons: [], host: null }, suggest: null, cwd: null };
+      mockAsked.set(request, ask);
+      await emit("approval-request", ask);
+      while (!over && mockAsked.has(request)) await new Promise((r) => setTimeout(r, 250));
+      if (over) return;
+      const got = mockAnswers.get(request);
+      send({ type: "text", text: got ? Object.entries(got).map(([q, v]) => `${q} **${v}**`).join("\n") : "No answer; I'll stop here." });
+      end({ type: "done", result: "", is_error: false, cost_usd: 0, duration_ms: 1200 });
+    }, 700);
+  });
+}
+
 export function installDevMock() {
   (window as unknown as { __agentPropose: typeof mockAgentPropose }).__agentPropose = mockAgentPropose;
   (window as unknown as { __approval: typeof mockApproval }).__approval = mockApproval;
@@ -213,6 +260,8 @@ case "agent_mcp_list":
 case "agent_task_add": case "agent_task_cancel": case "agent_task_retry": case "agent_tasks_remove": return null;
 case "providers_settings": return { default_kind: "claude", pooled: ["claude"] };
 case "providers_set_settings": return null;
+case "agent_ask_get": return mockAsk();
+case "agent_ask_set": localStorage.setItem("openterm.mock.ask", JSON.stringify(a.list ?? null)); return mockAsk();
 case "providers_list": return [
   { id: "p1", kind: "claude", running: 1, name: "Claude Max", usage: { five_hour: { utilization: 0.42, resets_at: Date.now() / 1000 + 7200 }, seven_day: { utilization: 0.15, resets_at: Date.now() / 1000 + 400000 }, updated: Date.now() / 1000 }, auth: { logged_in: true, email: "demo@example.com", subscription: "max", method: "claude.ai", org: null } },
   { id: "p2", kind: "claude", running: 0, name: "Work", usage: { five_hour: { utilization: 0.93, resets_at: Date.now() / 1000 + 1500 }, seven_day: { utilization: 0.74, resets_at: Date.now() / 1000 + 90000 }, updated: Date.now() / 1000 }, auth: { logged_in: true, email: "work@example.com", subscription: "pro", method: "claude.ai", org: null } },
@@ -320,12 +369,13 @@ case "providers_list": return [
       case "approval_reply": {
         const q = mockAsked.get(a.request as string);
         mockAsked.delete(a.request as string);
+        if (a.answers) mockAnswers.set(a.request as string, a.answers as Record<string, string>);
         if (q) mockAudit.unshift({ at: Math.floor(Date.now() / 1000), agent_id: q.agentId, agent: "", chat_id: q.chatId, tool: q.tool, input: q.input, risk: q.risk.level, decision: a.decision, reason: a.reason ?? null });
         return null;
       }
       case "team_reset": mockTeamAsks.clear(); return null;
       case "team_reply": mockTeamAsks.delete(a.request as string); return null;
-      case "agent_run": return a.teamRole ? mockTeamRun(a) : /\bagent/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockPlainRun(a) : null;
+      case "agent_run": return a.teamRole ? mockTeamRun(a) : /\b(question|pytani)/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockAskRun(a) : /\bagent/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockPlainRun(a) : null;
       case "board_tool_reply": return null;
       case "agent_cancel": mockRuns.get(a.runId as string)?.(); return null;
       case "agent_audit_read": return mockAudit.filter((e) => !a.agentId || e.agent_id === a.agentId);

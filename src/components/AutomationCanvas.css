@@ -1,0 +1,83 @@
+/* ---- automation editor: diagram mode ---- */
+.ae[data-mode="canvas"] { max-width: 1180px; }
+.ae-modebar { display: flex; justify-content: flex-end; }
+.ae-modebar .seg button { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+
+.ae-flowwrap { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px; align-items: start; }
+.ae-flow { position: relative; height: clamp(420px, calc(100vh - 330px), 760px); border-radius: 16px; overflow: hidden;
+  background: color-mix(in srgb, var(--bg-card), #000 18%); box-shadow: inset 0 1px 3px rgba(0,0,0,.3); }
+.app.light .ae-flow { background: color-mix(in srgb, var(--bg), #000 4%); box-shadow: inset 0 1px 2px rgba(20,20,40,.06); }
+.ae-flow .react-flow { --xy-background-color: transparent; --xy-edge-stroke: color-mix(in srgb, var(--text) 22%, transparent);
+  --xy-edge-stroke-selected: color-mix(in srgb, var(--text) 40%, transparent); --xy-connectionline-stroke: var(--text-dim);
+  --xy-handle-background-color: var(--text-faint); --xy-handle-border-color: transparent; }
+.ae-flow-bg { --xy-background-pattern-color: color-mix(in srgb, var(--text) 13%, transparent);
+  --xy-background-pattern-dots-color-default: color-mix(in srgb, var(--text) 13%, transparent); }
+
+.ae-insp { gap: 12px; position: sticky; top: 0; }
+.ae-insp .ae-head { min-height: 26px; }
+.ae-insp .ae-step-tools { opacity: 1; }
+.ae-insp-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-dim); }
+.ae-insp .ae-conns { grid-template-columns: 1fr; }
+.ae-insp .ae-chip { align-self: flex-start; }
+.ae-textarea { height: auto; min-height: 88px; padding: 10px 12px; resize: vertical; line-height: 1.45; }
+
+/* nodes: fixed size so the layout can place them on rows */
+.ae-flow .react-flow__node-ae { width: 280px; height: 62px; padding: 0 12px; display: flex; align-items: center; border-radius: 15px;
+  background: var(--s-raised); box-shadow: var(--sh-2); color: var(--text); cursor: pointer;
+  transition: box-shadow .2s ease, transform .24s var(--spring), background-color .15s ease; }
+.ae-flow .react-flow__node-ae:not(:has(.aen-add)):hover { background: color-mix(in srgb, var(--s-raised), var(--text) 3%); }
+.ae-flow .react-flow__node-ae.dragging { transition: box-shadow .2s ease; box-shadow: var(--sh-3); cursor: grabbing; z-index: 10; }
+.ae-flow .react-flow__node-ae.selected { box-shadow: var(--sh-2), 0 0 0 2px color-mix(in srgb, var(--text) 28%, transparent); }
+.ae-flow .react-flow__node-ae:focus-visible { outline: none; box-shadow: var(--sh-1), 0 0 0 2px color-mix(in srgb, var(--text) 28%, transparent); }
+.ae-flow .react-flow__node-ae:has(.aen-add) { padding: 0; background: transparent; box-shadow: none; cursor: default; height: 40px; }
+
+.aen-body { display: flex; align-items: center; gap: 12px; min-width: 0; width: 100%; }
+.aen-icon { width: 34px; height: 34px; flex: none; border-radius: 10px; display: grid; place-items: center; color: var(--text);
+  background: var(--s-sunken); box-shadow: inset 0 1px 2px rgba(0,0,0,.25); }
+.aen-body .ae-num { width: 34px; height: 34px; border-radius: 10px; font-size: 13px; color: var(--text); background: var(--s-sunken);
+  box-shadow: inset 0 1px 2px rgba(0,0,0,.25); }
+/* Trigger and target: the kind is a small label, the value is what you read. */
+.aen-body:is([data-kind="trigger"], [data-kind="target"]) .aen-text { flex-direction: column-reverse; }
+.aen-body:is([data-kind="trigger"], [data-kind="target"]) .aen-title { font-size: 11px; font-weight: 500; color: var(--text-faint); }
+.aen-body:is([data-kind="trigger"], [data-kind="target"]) .aen-sub { font-size: 13px; font-weight: 600; color: var(--text); }
+.aen-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.aen-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.aen-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.aen-sub, .aen-warn { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aen-sub { color: var(--text-dim); }
+.aen-sub.mono { font-size: 11.5px; color: var(--text-dim); }
+.aen-warn { color: var(--amber, #f5b84b); }
+.aen-tag { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 99px;
+  font-size: 10.5px; color: var(--text-dim); background: var(--s-sunken); white-space: nowrap; }
+.aen-tag::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--amber, #f5b84b); }
+
+.aen-add { width: 100%; height: 40px; display: flex; align-items: center; justify-content: center; gap: 6px; border-radius: 12px; cursor: pointer;
+  font-size: 12.5px; font-weight: 500; color: var(--text-dim); background: transparent;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--text) 10%, transparent); transition: color .15s ease, background-color .15s ease; }
+.aen-add:hover { color: var(--text); background: var(--s-raised); }
+
+/* handles: small and quiet, larger while connecting */
+.ae-flow .react-flow__handle { width: 8px; height: 8px; min-width: 0; min-height: 0; border: 0; border-radius: 50%; background: var(--text-faint); opacity: 0; transition: opacity .15s ease, transform .15s ease; }
+.ae-flow .react-flow__node-ae:hover .react-flow__handle.connectable,
+.ae-flow .react-flow__node-ae.selected .react-flow__handle.connectable,
+.ae-flow .react-flow.connecting .react-flow__handle.connectable { opacity: 1; }
+.ae-flow .react-flow__handle.connectable:hover, .ae-flow .react-flow__handle.connectingto { transform: translate(-50%, var(--ty, 50%)) scale(1.5); background: var(--text-dim); }
+.ae-flow .react-flow__handle-top { --ty: -50%; }
+
+.ae-flow .react-flow__edge-path { stroke-width: 2; stroke: color-mix(in srgb, var(--text) 26%, transparent); }
+.ae-flow .aee-cont .react-flow__edge-path { stroke-dasharray: 5 4; }
+.ae-flow .aee-add .react-flow__edge-path { stroke-dasharray: 2 4; stroke: color-mix(in srgb, var(--text) 12%, transparent); }
+
+.ae-zoom { display: flex; gap: 2px; padding: 3px; margin: 10px; border-radius: 10px; background: var(--s-raised); box-shadow: var(--sh-1); }
+
+/* Narrow main area (side panels open): inspector goes under the diagram. */
+@container (max-width: 720px) {
+  .ae-flowwrap { grid-template-columns: minmax(0, 1fr); }
+  .ae-flow { height: 380px; }
+  .ae-insp { position: static; }
+}
+@container (max-width: 360px) {
+  .ae-modebar .seg { width: 100%; }
+  .ae-modebar .seg button { flex: 1; justify-content: center; }
+  .ae-flow .react-flow__node-ae { width: 240px; }
+}

@@ -2,27 +2,22 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Clock, Loader2, Pencil, Play, Plus, Square,
+  ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Clock, List, Loader2, Pencil, Play, Plus, Square,
   Terminal, Trash2, Workflow, X, FileText,
 } from "lucide-react";
 import { locale, useT } from "../i18n";
 import type { TFn } from "../i18n";
+import { fill, findParams, ScheduleFields, scheduleText, TargetFields, TargetSwitch, targetText } from "./automationShared";
+import type { Automation, SshConn, Step } from "./automationShared";
+import AutomationCanvas from "./AutomationCanvas";
 import "./AutomationsView.css";
 
-interface Step { name?: string; command: string; continue_on_error: boolean; timeout_secs?: number }
-type Target = { kind: "local"; cwd?: string } | { kind: "ssh"; conns: string[] };
-type Schedule = { kind: "interval"; minutes: number } | { kind: "daily"; time: string };
-interface Automation {
-  id: string; name: string; description?: string; steps: Step[]; target: Target;
-  schedule?: Schedule; enabled: boolean; params?: string[];
-}
 interface StepRun { name: string; command: string; status: string; exit_code?: number | null; output: string; duration_ms: number }
 interface HostRun { target: string; steps: StepRun[] }
 interface Run {
   id: string; automation_id: string; automation_name: string; trigger: string;
   started: number; finished?: number | null; status: string; hosts: HostRun[];
 }
-interface SshConn { id: string; name: string; host: string; user?: string; port?: number }
 
 const TEMPLATES: { label: string; make: (t: TFn) => Omit<Automation, "id"> }[] = [
   {
@@ -82,30 +77,7 @@ const TEMPLATES: { label: string; make: (t: TFn) => Omit<Automation, "id"> }[] =
   },
 ];
 
-const PLACEHOLDER_RE = /\{\{([^{}\s]+)\}\}/g;
-
-function findParams(steps: Step[]): string[] {
-  const set = new Set<string>();
-  for (const s of steps) for (const m of s.command.matchAll(PLACEHOLDER_RE)) set.add(m[1]);
-  return [...set];
-}
-
-function fill(cmd: string, values: Record<string, string>) {
-  return cmd.replace(PLACEHOLDER_RE, (_, k) => values[k] ?? "");
-}
-
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-
-function scheduleText(t: TFn, s?: Schedule) {
-  if (!s) return "";
-  return s.kind === "interval" ? t("automations.schedInterval", { minutes: s.minutes }) : t("automations.schedDaily", { time: s.time });
-}
-
-function targetText(t: TFn, tg: Target, conns: SshConn[]) {
-  if (tg.kind === "local") return t("automations.local");
-  if (tg.conns.length === 1) return conns.find((c) => c.id === tg.conns[0])?.name ?? t("automations.servers", { count: 1 });
-  return t("automations.servers", { count: tg.conns.length });
-}
 
 const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleString(locale(), { dateStyle: "short", timeStyle: "short" });
 const fmtDur = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
@@ -200,21 +172,37 @@ function ParamDialog({ names, title, onSubmit, onClose }: {
   );
 }
 
+type EditorMode = "canvas" | "form";
+const MODE_KEY = "openterm.automations.editorMode";
+
 function Editor({ initial, conns, onSave, onCancel }: {
   initial: Automation; conns: SshConn[]; onSave: (a: Automation) => void; onCancel: () => void;
 }) {
   const t = useT();
   const [a, setA] = useState<Automation>(initial);
-  const patch = (p: Partial<Automation>) => setA({ ...a, ...p });
-  const setStep = (i: number, p: Partial<Step>) => patch({ steps: a.steps.map((s, j) => (j === i ? { ...s, ...p } : s)) });
-  const move = (i: number, d: number) => {
-    const steps = [...a.steps];
-    const j = i + d;
-    if (j < 0 || j >= steps.length) return;
-    [steps[i], steps[j]] = [steps[j], steps[i]];
-    patch({ steps });
+  // stable identities for steps, so canvas nodes keep their state across reorders
+  const [keys, setKeys] = useState<string[]>(() => initial.steps.map(() => newId()));
+  const [mode, setModeState] = useState<EditorMode>(() => (localStorage.getItem(MODE_KEY) === "form" ? "form" : "canvas"));
+  const setMode = (m: EditorMode) => { setModeState(m); localStorage.setItem(MODE_KEY, m); };
+  const patch = (p: Partial<Automation>) => setA((cur) => ({ ...cur, ...p }));
+  const setStep = (i: number, p: Partial<Step>) => setA((cur) => ({ ...cur, steps: cur.steps.map((s, j) => (j === i ? { ...s, ...p } : s)) }));
+  const moveTo = (from: number, to: number) => {
+    if (to < 0 || to >= a.steps.length || from === to) return;
+    const reorder = <T,>(xs: T[]) => { const out = [...xs]; const [x] = out.splice(from, 1); out.splice(to, 0, x); return out; };
+    setA((cur) => ({ ...cur, steps: reorder(cur.steps) }));
+    setKeys(reorder);
   };
-  const schedKind = a.schedule?.kind ?? "none";
+  const move = (i: number, d: number) => moveTo(i, i + d);
+  const removeStep = (i: number) => {
+    setA((cur) => ({ ...cur, steps: cur.steps.filter((_, j) => j !== i) }));
+    setKeys((ks) => ks.filter((_, j) => j !== i));
+  };
+  const addStep = () => {
+    const key = newId();
+    setA((cur) => ({ ...cur, steps: [...cur.steps, { command: "", continue_on_error: false }] }));
+    setKeys((ks) => [...ks, key]);
+    return key;
+  };
   const target = a.target;
   const valid = a.name.trim() && a.steps.length > 0 && a.steps.every((s) => s.command.trim()) &&
     (target.kind === "local" || target.conns.length > 0) &&
@@ -230,7 +218,13 @@ function Editor({ initial, conns, onSave, onCancel }: {
   };
 
   return (
-    <div className="ae">
+    <div className="ae" data-mode={mode}>
+      <div className="ae-modebar">
+        <div className="seg compact">
+          <button className={mode === "canvas" ? "on" : ""} onClick={() => setMode("canvas")}><Workflow size={13} /> {t("automations.viewCanvas")}</button>
+          <button className={mode === "form" ? "on" : ""} onClick={() => setMode("form")}><List size={13} /> {t("automations.viewForm")}</button>
+        </div>
+      </div>
       <section className="ae-card ae-basics">
         <label className="ae-field"><span>{t("automations.name")}</span>
           <input className="ae-input" autoFocus value={a.name} onChange={(e) => patch({ name: e.target.value })} />
@@ -240,35 +234,15 @@ function Editor({ initial, conns, onSave, onCancel }: {
         </label>
       </section>
 
+      {mode === "canvas" ? (
+        <AutomationCanvas a={a} keys={keys} conns={conns} onPatch={patch} onStep={setStep} onMove={moveTo} onRemove={removeStep} onAdd={addStep} />
+      ) : (<>
       <section className="ae-card">
         <header className="ae-head">
           <h3>{t("automations.target")}</h3>
-          <div className="seg compact">
-            <button className={target.kind === "local" ? "on" : ""} onClick={() => patch({ target: { kind: "local" } })}>{t("automations.local")}</button>
-            <button className={target.kind === "ssh" ? "on" : ""} onClick={() => patch({ target: { kind: "ssh", conns: [] } })}>{t("automations.sshServers")}</button>
-          </div>
+          <TargetSwitch target={target} onChange={(tg) => patch({ target: tg })} />
         </header>
-        {target.kind === "local" ? (
-          <label className="ae-field"><span>{t("automations.cwd")}</span>
-            <input className="ae-input mono" placeholder="~/Projects/app" value={target.cwd ?? ""}
-              onChange={(e) => patch({ target: { kind: "local", cwd: e.target.value || undefined } })} />
-          </label>
-        ) : conns.length === 0 ? (
-          <div className="ae-empty">{t("automations.noConns")}</div>
-        ) : (
-          <div className="ae-conns">
-            {conns.map((c) => {
-              const on = target.conns.includes(c.id);
-              return (
-                <label key={c.id} className="ae-conn" data-on={on}>
-                  <input type="checkbox" checked={on}
-                    onChange={(e) => patch({ target: { kind: "ssh", conns: e.target.checked ? [...target.conns, c.id] : target.conns.filter((x) => x !== c.id) } })} />
-                  <span className="ae-conn-text"><b>{c.name}</b><small className="mono">{c.user ? `${c.user}@` : ""}{c.host}</small></span>
-                </label>
-              );
-            })}
-          </div>
-        )}
+        <TargetFields target={target} conns={conns} onChange={(tg) => patch({ target: tg })} />
       </section>
 
       <section className="ae-card">
@@ -278,7 +252,7 @@ function Editor({ initial, conns, onSave, onCancel }: {
         </header>
         <ol className="ae-steps">
           {a.steps.map((s, i) => (
-            <li key={i} className="ae-step">
+            <li key={keys[i]} className="ae-step">
               <div className="ae-step-row">
                 <span className="ae-num">{i + 1}</span>
                 <input className="ae-step-name" placeholder={t("automations.stepName")} value={s.name ?? ""} onChange={(e) => setStep(i, { name: e.target.value || undefined })} />
@@ -289,7 +263,7 @@ function Editor({ initial, conns, onSave, onCancel }: {
                 <div className="ae-step-tools">
                   <button className="icon-btn sm" title={t("automations.moveUp")} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp size={14} /></button>
                   <button className="icon-btn sm" title={t("automations.moveDown")} disabled={i === a.steps.length - 1} onClick={() => move(i, 1)}><ArrowDown size={14} /></button>
-                  <button className="icon-btn sm" title={t("automations.removeStep")} disabled={a.steps.length === 1} onClick={() => patch({ steps: a.steps.filter((_, j) => j !== i) })}><Trash2 size={14} /></button>
+                  <button className="icon-btn sm" title={t("automations.removeStep")} disabled={a.steps.length === 1} onClick={() => removeStep(i)}><Trash2 size={14} /></button>
                 </div>
               </div>
               <div className="ae-cmd">
@@ -299,7 +273,7 @@ function Editor({ initial, conns, onSave, onCancel }: {
             </li>
           ))}
         </ol>
-        <button className="ae-add" onClick={() => patch({ steps: [...a.steps, { command: "", continue_on_error: false }] })}><Plus size={14} /> {t("automations.addStep")}</button>
+        <button className="ae-add" onClick={() => addStep()}><Plus size={14} /> {t("automations.addStep")}</button>
       </section>
 
       <section className="ae-card">
@@ -311,30 +285,12 @@ function Editor({ initial, conns, onSave, onCancel }: {
             </label>
           )}
         </header>
-        <div className="ae-sched">
-          <select className="ae-input ae-select" value={schedKind} onChange={(e) => {
-            const k = e.target.value;
-            patch({ schedule: k === "interval" ? { kind: "interval", minutes: 60 } : k === "daily" ? { kind: "daily", time: "03:00" } : undefined });
-          }}>
-            <option value="none">{t("automations.schedNone")}</option>
-            <option value="interval">{t("automations.schedEveryN")}</option>
-            <option value="daily">{t("automations.schedDailyAt")}</option>
-          </select>
-          {a.schedule?.kind === "interval" && (
-            <div className="ae-unit">
-              <input type="number" min={1} className="ae-input" value={a.schedule.minutes}
-                onChange={(e) => patch({ schedule: { kind: "interval", minutes: Math.max(0, Number(e.target.value) || 0) } })} />
-              <span>{t("automations.minutesUnit")}</span>
-            </div>
-          )}
-          {a.schedule?.kind === "daily" && (
-            <input type="time" className="ae-input ae-time" value={a.schedule.time} onChange={(e) => patch({ schedule: { kind: "daily", time: e.target.value } })} />
-          )}
-        </div>
+        <ScheduleFields schedule={a.schedule} onChange={(schedule) => patch({ schedule })} />
         {a.schedule && findParams(a.steps).length > 0 && (
           <div className="ae-warn">{t("automations.paramsNoSchedule")}</div>
         )}
       </section>
+      </>)}
 
       <footer className="ae-foot">
         <button className="btn" onClick={onCancel}>{t("common.cancel")}</button>

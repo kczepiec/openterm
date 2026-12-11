@@ -274,3 +274,11 @@
 .agv-mems .icon-btn { grid-column: 2; grid-row: 1 / span 2; opacity: 0; transition: opacity .12s ease; }
 .agv-mems li:hover .icon-btn, .agv-mems .icon-btn:focus-visible { opacity: 1; }
 .agv-mems .icon-btn:hover { color: var(--red, #f87171); }
+.agv-skill-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.agv-skill-bar .ac-hint { margin: 0; max-width: 460px; line-height: 1.5; }
+.agv-found { display: flex; flex-direction: column; gap: 6px; padding: 12px 12px 8px; border-radius: 12px; background: var(--s-sunken); }
+.agv-found-head { display: flex; align-items: center; gap: 8px; font-size: 13px; padding-left: 4px; }
+.agv-found .agv-mems li { grid-template-columns: minmax(0, 1fr) auto; }
+.agv-found .agv-mem-act { grid-column: 2; grid-row: 1 / span 2; opacity: 1; }
+.agv-found .agv-mem-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agv-mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12.5px; }

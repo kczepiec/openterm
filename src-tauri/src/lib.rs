@@ -1,4 +1,5 @@
 mod agent_tasks;
+mod skills;
 mod ai;
 mod automations;
 mod brew;
@@ -46,6 +47,12 @@ pub fn run() {
             agent_tasks::agent_task_cancel,
             agent_tasks::agent_task_retry,
             agent_tasks::agent_tasks_remove,
+            skills::skills_list,
+            skills::skill_read,
+            skills::skill_save,
+            skills::skill_delete,
+            skills::skill_import,
+            skills::skills_discover,
             providers::provider_runtimes,
             providers::providers_settings,
             providers::providers_set_settings,

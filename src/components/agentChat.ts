@@ -14,6 +14,7 @@
 // Everything is kept in localStorage; runs keep going while you look elsewhere, and routines are
 // checked every 30 seconds while the app is open.
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 
 export type ChatItem =
@@ -69,6 +70,17 @@ export type Routine = {
   runIn?: "thread" | "chat";
 };
 
+export type Skill = { slug: string; name: string; description: string; path: string; files: number };
+
+let library: Skill[] = [];
+/** Reloads the skill library from disk. */
+export async function loadSkills(): Promise<Skill[]> {
+  library = await invoke<Skill[]>("skills_list").catch(() => library);
+  subs.forEach((f) => f());
+  return library;
+}
+const attached = (a: Agent) => library.filter((s) => a.skills?.includes(s.slug));
+
 export type Memory = { id: string; text: string; created: number; by: "agent" | "user" };
 
 export type Agent = {
@@ -82,6 +94,8 @@ export type Agent = {
   model: string;
   memoryOn: boolean;
   memories: Memory[];
+  /** Slugs of library skills attached to this agent. */
+  skills?: string[];
   routines: Routine[];
   created: number;
 };
@@ -156,7 +170,7 @@ export function useAgents() {
     subs.add(f);
     return () => { subs.delete(f); };
   }, []);
-  return { agents, chats, isRunning: (id: string) => running.has(id) };
+  return { agents, chats, library, isRunning: (id: string) => running.has(id) };
 }
 
 // ---------- agents ----------
@@ -270,6 +284,13 @@ export function stopChat(id: string) {
 function systemPrompt(a: Agent): string {
   const parts = [`You are "${a.name}", an agent working in OpenTerm.`];
   if (a.instructions.trim()) parts.push(`Your instructions:\n${a.instructions.trim()}`);
+  const skills = attached(a);
+  if (skills.length) {
+    parts.push([
+      "You have these skills. When a task matches one, read its SKILL.md before you start and follow it; files it mentions sit next to it.",
+      ...skills.map((s) => `- ${s.name}: ${s.description || "(no description)"} (${s.path})`),
+    ].join("\n"));
+  }
   if (a.memoryOn) {
     parts.push(a.memories.length
       ? `Your saved memories (${a.memories.length}):\n${a.memories.map((m) => `- ${m.text}`).join("\n")}`
@@ -328,6 +349,7 @@ function run(id: string, text: string) {
   const handle = runAgent({
     prompt: text.trim(),
     system: agent ? systemPrompt(agent) : undefined,
+    skills: agent ? attached(agent).length > 0 : false,
     cwd: chat.cwd,
     permissionMode: chat.mode,
     model: chat.model || undefined,
@@ -448,3 +470,4 @@ function tickRoutines() {
 
 window.setInterval(tickRoutines, 30_000);
 window.setTimeout(tickRoutines, 5_000);
+void loadSkills();

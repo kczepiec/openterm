@@ -21,7 +21,16 @@ export function installDevMock() {
       }
       case "app_set_lang": return null;
 case "provider_runtimes": return [{ kind: "claude", path: "/Users/demo/.local/bin/claude", version: "2.1.335 (Claude Code)" }, { kind: "codex", path: null, version: null }];
-case "agent_tasks_list": {
+case "skills_list":
+      return [
+        { slug: "release", name: "Release", description: "Use when preparing a release: changelog, version bump, tag", path: "~/Library/Application Support/app.openterm.terminal/skills/release/SKILL.md", files: 2 },
+        { slug: "code-review", name: "Code review", description: "Review a diff for bugs and risky changes", path: "~/Library/Application Support/app.openterm.terminal/skills/code-review/SKILL.md", files: 1 },
+      ];
+    case "skills_discover":
+      return [{ path: "~/.claude/skills/pdf", name: "pdf", description: "Read and fill PDF files", source: "Claude Code" }];
+    case "skill_read":
+      return { name: "Release", description: "Use when preparing a release", body: "# Steps\n1. Update the changelog\n2. Run scripts/release.sh" };
+    case "agent_tasks_list": {
   const now = Date.now() / 1000;
   const base = { kind: null, provider_id: null, model: null, permission_mode: "acceptEdits", cost_usd: 0, duration_ms: 0, error: "", result: "" };
   return [

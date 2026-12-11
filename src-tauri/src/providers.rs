@@ -602,6 +602,8 @@ pub(crate) struct AgentReq {
     /// Extra system instructions (an agent's role and memory). Claude gets them on every turn as an
     /// appended system prompt; Codex has no such flag, so they lead the prompt of the first turn.
     pub system: Option<String>,
+    /// The agent has skills attached: give Claude read access to the skill library.
+    pub skills: bool,
 }
 
 /// Runs one agent turn and streams its events. Give `provider_id` for a fixed account, or
@@ -620,11 +622,12 @@ pub async fn agent_run(
     session_id: Option<String>,
     resume: Option<bool>,
     system: Option<String>,
+    skills: Option<bool>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false) };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -642,7 +645,7 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills } = req;
     let system = system.filter(|s| !s.trim().is_empty());
     let mut prompt = prompt;
     let mode = permission_mode.unwrap_or_else(|| "default".into());
@@ -672,6 +675,9 @@ pub(crate) async fn run_turn(
             }
             if let Some(sys) = &system {
                 cmd.args(["--append-system-prompt", sys.as_str()]);
+            }
+            if skills {
+                cmd.arg("--add-dir").arg(crate::skills::root(app)?);
             }
         }
         Kind::Codex => {

@@ -1,19 +1,20 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Archive, ArchiveRestore, ArrowLeft, Brain, CalendarClock, Inbox, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { Archive, ArchiveRestore, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
   Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu } from "lucide-react";
 import { locale, useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders } from "./Providers";
 import { AgentAvatar, ago, MODELS, MODES, Pill, ThreadView } from "./AgentsChat";
 import {
-  addMemory, archiveChat, blankAgent, COLORS, importQueueTasks, mainThread, MEMORY_TEXT, nextRun, patchAgent, removeAgent, removeChat,
+  addMemory, archiveChat, loadSkills, type Skill, blankAgent, COLORS, importQueueTasks, mainThread, MEMORY_TEXT, nextRun, patchAgent, removeAgent, removeChat,
   removeMemory, runRoutine, saveAgent, startTask, stopChat, TASK_LIMIT,
   threadStatus, useAgents, type Agent, type Chat, type Frequency, type Routine,
 } from "./agentChat";
 import "./AgentsView.css";
 
-type Tab = "chat" | "tasks" | "routines" | "memory" | "profile";
+type Tab = "chat" | "tasks" | "routines" | "memory" | "skills" | "profile";
 type Props = { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void };
 
 const STATUS_ICON = { running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
@@ -26,7 +27,7 @@ function accountLabel(pick: string, accounts: ReturnType<typeof useProviders>["l
 
 export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }: Props) {
   const t = useT();
-  const { agents, chats, isRunning } = useAgents();
+  const { agents, chats, library, isRunning } = useAgents();
   const { list: accounts } = useProviders();
   const [sel, setSel] = useState(() => localStorage.getItem("openterm.agents.sel") ?? "");
   const [tab, setTab] = useState<Tab>("chat");
@@ -94,6 +95,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
                 ["tasks", ListTodo, t("agents.tabTasks"), chats.filter((c) => c.agentId === agent.id && c.task && isRunning(c.id)).length],
                 ["routines", CalendarClock, t("agents.tabRoutines"), agent.routines.filter((r) => r.enabled).length],
                 ["memory", Brain, t("agents.tabMemory"), 0],
+                ["skills", Puzzle, t("agents.tabSkills"), library.filter((s) => agent.skills?.includes(s.slug)).length],
                 ["profile", Settings2, t("agents.tabProfile"), 0],
               ] as const).map(([id, Icon, label, n]) => (
                 <button key={id} role="tab" aria-selected={tab === id} className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
@@ -105,6 +107,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
             {tab === "tasks" && <TasksTab agent={agent} chats={chats} isRunning={isRunning} />}
             {tab === "routines" && <RoutinesTab agent={agent} />}
             {tab === "memory" && <MemoryTab key={agent.id} agent={agent} />}
+            {tab === "skills" && <SkillsTab agent={agent} library={library} agents={agents} />}
             {tab === "profile" && <ProfileTab key={agent.id} agent={agent} projects={projects} onDeleted={() => pick(agents.find((a) => a.id !== agent.id)?.id ?? "")} />}
           </section>
         ) : (
@@ -329,6 +332,133 @@ function MemoryTab({ agent }: { agent: Agent }) {
               <button className="btn sm ghost-danger" onClick={() => patchAgent(agent.id, { memories: [] })}><Trash2 size={13} /> {t("agents.clearMemory")}</button>
             </div>
           </>}
+    </div>
+  );
+}
+
+type Draft = { slug?: string; name: string; description: string; body: string };
+type Found = { path: string; name: string; description: string; source: string };
+
+function SkillsTab({ agent, library, agents }: { agent: Agent; library: Skill[]; agents: Agent[] }) {
+  const t = useT();
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [found, setFound] = useState<Found[] | null>(null);
+  const [error, setError] = useState("");
+  const [confirm, setConfirm] = useState<string | null>(null);
+  useEffect(() => { void loadSkills(); }, []);
+  const on = new Set(agent.skills ?? []);
+  const toggle = (slug: string) => patchAgent(agent.id, { skills: on.has(slug) ? [...on].filter((s) => s !== slug) : [...on, slug] });
+  const fail = (e: unknown) => setError(String(e));
+  const attach = (s: Skill) => { patchAgent(agent.id, { skills: [...new Set([...(agent.skills ?? []), s.slug])] }); void loadSkills(); };
+
+  const edit = async (slug: string) => {
+    try { setDraft({ slug, ...(await invoke<Draft>("skill_read", { slug })) }); setFound(null); setError(""); } catch (e) { fail(e); }
+  };
+  const save = async () => {
+    if (!draft) return;
+    try {
+      const s = await invoke<Skill>("skill_save", { slug: draft.slug ?? null, name: draft.name, description: draft.description, body: draft.body });
+      if (!draft.slug) attach(s); else void loadSkills();
+      setDraft(null); setError("");
+    } catch (e) { fail(e); }
+  };
+  const importFrom = async (path: string) => {
+    try { attach(await invoke<Skill>("skill_import", { path })); setError(""); } catch (e) { fail(e); }
+  };
+  const pickFolder = async () => {
+    const dir = await openDialog({ directory: true, multiple: false });
+    if (typeof dir === "string") await importFrom(dir);
+  };
+  const remove = async (slug: string) => {
+    try {
+      await invoke("skill_delete", { slug });
+      agents.filter((a) => a.skills?.includes(slug)).forEach((a) => patchAgent(a.id, { skills: a.skills!.filter((x) => x !== slug) }));
+      setConfirm(null); void loadSkills();
+    } catch (e) { fail(e); }
+  };
+  const users = (slug: string) => agents.filter((a) => a.skills?.includes(slug)).length;
+
+  if (draft) return (
+    <div className="agv-pane agv-form">
+      <div className="agv-row">
+        <label className="agv-field grow"><span>{t("agents.skillName")}</span>
+          <input className="agv-input" value={draft.name} maxLength={64} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></label>
+      </div>
+      <label className="agv-field"><span>{t("agents.skillDescription")}</span>
+        <input className="agv-input" value={draft.description} maxLength={1024} placeholder={t("agents.skillDescriptionHint")}
+          onChange={(e) => setDraft({ ...draft, description: e.target.value })} /></label>
+      <label className="agv-field"><span>{t("agents.skillBody")}</span>
+        <textarea className="agv-area agv-mono" rows={10} value={draft.body} spellCheck={false} placeholder={t("agents.skillBodyHint")}
+          onChange={(e) => setDraft({ ...draft, body: e.target.value })} /></label>
+      {error && <p className="ag-error">{error}</p>}
+      <div className="ag-actions">
+        <span className="ac-hint">{t("agents.skillSaveHint")}</span>
+        <span className="spacer" />
+        <button className="btn sm ghost" onClick={() => { setDraft(null); setError(""); }}>{t("agents.cancel")}</button>
+        <button className="btn primary sm" disabled={!draft.name.trim()} onClick={save}>{t("agents.save")}</button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="agv-pane">
+      <div className="agv-skill-bar">
+        <p className="ac-hint">{t("agents.skillsHint", { name: agent.name })}</p>
+        <span className="spacer" />
+        <button className="btn sm" onClick={() => { setFound(null); setDraft({ name: "", description: "", body: "" }); }}><Plus size={13} /> {t("agents.newSkill")}</button>
+        <button className={`btn sm${found ? " on" : ""}`} onClick={() => found ? setFound(null) : invoke<Found[]>("skills_discover").then(setFound, fail)}><Download size={13} /> {t("agents.importSkill")}</button>
+      </div>
+      {error && <p className="ag-error">{error}</p>}
+
+      {found && (
+        <div className="agv-found">
+          <div className="agv-found-head">
+            <strong>{t("agents.foundTitle")}</strong>
+            <span className="spacer" />
+            <button className="btn sm ghost" onClick={pickFolder}><FolderInput size={13} /> {t("agents.fromFolder")}</button>
+          </div>
+          {found.length === 0
+            ? <p className="ag-none">{t("agents.foundNone")}</p>
+            : <ul className="agv-mems">
+                {found.map((f) => {
+                  const have = library.some((s) => s.name.toLowerCase() === f.name.toLowerCase());
+                  return (
+                    <li key={f.path}>
+                      <span className="agv-mem-text"><strong>{f.name}</strong>{f.description && ` — ${f.description}`}</span>
+                      <span className="agv-mem-meta">{f.source} · {f.path}</span>
+                      <button className="btn sm agv-mem-act" disabled={have} onClick={() => importFrom(f.path)}>{have ? t("agents.inLibrary") : t("agents.import")}</button>
+                    </li>
+                  );
+                })}
+              </ul>}
+        </div>
+      )}
+
+      {library.length === 0
+        ? <div className="ac-empty ag-empty"><span className="ac-empty-icon"><Puzzle size={20} /></span><h3>{t("agents.skillsEmptyTitle")}</h3><p>{t("agents.skillsEmpty")}</p></div>
+        : <ul className="ag-list">
+            {library.map((s) => (
+              <li key={s.slug} className="ag-task">
+                <div className="ag-row agv-routine">
+                  <label className="switch" title={t("agents.skillAttach")}>
+                    <input type="checkbox" checked={on.has(s.slug)} onChange={() => toggle(s.slug)} /><span />
+                  </label>
+                  <span className="ag-main">
+                    <span className="ag-title">{s.name}</span>
+                    <span className="ag-sub">{s.description || t("agents.noDescription")} · {t("agents.files", { count: s.files })}
+                      {users(s.slug) > 0 && ` · ${t("agents.usedBy", { count: users(s.slug) })}`}</span>
+                  </span>
+                  {confirm === s.slug
+                    ? <><button className="btn sm agv-danger" onClick={() => remove(s.slug)}>{t("agents.remove")}</button>
+                        <button className="btn sm ghost" onClick={() => setConfirm(null)}>{t("agents.cancel")}</button></>
+                    : <>
+                        <button className="icon-btn sm ghost" title={t("agents.edit_skill")} aria-label={t("agents.edit_skill")} onClick={() => edit(s.slug)}><Pencil size={13} /></button>
+                        <button className="icon-btn sm ghost" title={t("agents.remove")} aria-label={t("agents.remove")} onClick={() => setConfirm(s.slug)}><Trash2 size={13} /></button>
+                      </>}
+                </div>
+              </li>
+            ))}
+          </ul>}
     </div>
   );
 }

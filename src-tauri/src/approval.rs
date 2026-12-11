@@ -294,23 +294,39 @@ pub const OPENTERM_READ_ONLY: &[&str] = &[
     "ports_list", "system_info", "brew_installed", "brew_search",
 ];
 
-/// Forms of the read-only commands above that write after all (`--output=<file>`): Claude asks
-/// for them through the permission prompt even though their prefix is allowed (ask rules win over
-/// allow rules).
-pub const ASK_ALWAYS: &[&str] = &["Bash(git diff *--output*)", "Bash(git log *--output*)", "Bash(git show *--output*)"];
+/// Forms of the allowed commands below that write a file (`--output=<file>`, `-o`), run a program
+/// (`--upload-pack`) or throw local changes away: Claude asks for them through the permission prompt
+/// even though their prefix is allowed (ask rules win over allow rules).
+pub const ASK_ALWAYS: &[&str] = &[
+    "Bash(git diff *--output*)", "Bash(git log *--output*)", "Bash(git show *--output*)",
+    // `-o file` writes a file (`*-o*` also covers `--output`)
+    "Bash(sort *-o*)", "Bash(tree *-o*)",
+    // `--upload-pack=<cmd>` runs a program
+    "Bash(git fetch *--upload-pack*)", "Bash(git pull *--upload-pack*)",
+    // these throw away local changes or reset a branch
+    "Bash(git switch *--discard-changes*)", "Bash(git switch *-f*)", "Bash(git switch *--force*)", "Bash(git switch *-C*)",
+];
 
-/// What Claude may run without asking: read-only built-in tools and commands, and the read-only
+/// What Claude may run without asking: read-only built-in tools and commands, everyday file and git
+/// commands (never the ones that push, delete or rewrite: see the tests), and the read-only
 /// tools of any attached connector that is OpenTerm's own MCP server (`servers`: id and URL).
 pub fn base_allow(servers: &[(String, String)]) -> Vec<String> {
     let mut v: Vec<String> = ["Read", "Glob", "Grep", "LS", "WebSearch", "TodoWrite"].iter().map(|s| s.to_string()).collect();
     for c in [
         "ls", "pwd", "cat", "head", "tail", "wc", "file", "stat", "du", "df", "which", "echo", "grep", "rg", "ps", "uptime", "whoami", "uname", "date",
         "git status", "git diff", "git log", "git show",
+        // everyday work; files they write stay the user's to check (cp and mv overwrite)
+        "cd", "mkdir", "touch", "cp", "mv", "sort", "uniq", "cut", "tr", "diff", "basename", "dirname", "realpath", "tree", "jq", "true", "test",
+        "git add", "git commit", "git switch", "git fetch", "git pull", "git rev-parse", "git ls-files", "git blame", "git worktree list", "git merge-base",
+        "git config --get",
+        // not `git stash:*`, which would allow `drop` and `clear`
+        "git stash push", "git stash list", "git stash show", "git stash apply",
     ] {
         v.push(format!("Bash({c}:*)"));
     }
-    // `git branch:*` would also allow `git branch -D`; only the listing forms are read-only
-    v.extend(["Bash(git branch)", "Bash(git branch --show-current)"].map(String::from));
+    // `git branch:*` would also allow `git branch -D`; only the listing forms are read-only. Plain
+    // `git stash` saves changes; `git remote` only lists.
+    v.extend(["Bash(git branch)", "Bash(git branch --show-current)", "Bash(git stash)", "Bash(git remote)", "Bash(git remote -v)"].map(String::from));
     for (id, url) in servers {
         let own = ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| url.starts_with(p)) && url.ends_with("/mcp");
         if own {
@@ -546,6 +562,49 @@ mod tests {
         assert!(!a.iter().any(|x| x.contains("Bash(env") || x.contains("Bash(find")));
         assert!(!a.iter().any(|x| x.starts_with("Bash(git branch") && x.contains('*')), "git branch -D must ask");
         assert!(a.contains(&"Bash(git branch --show-current)".to_string()));
+    }
+
+    #[test]
+    fn everyday_commands_are_allowed() {
+        let a = base_allow(&[]);
+        for c in [
+            "cd", "mkdir", "touch", "cp", "mv", "sort", "uniq", "cut", "tr", "diff", "basename", "dirname", "realpath", "tree", "jq", "true", "test",
+            "git add", "git commit", "git switch", "git fetch", "git pull", "git rev-parse", "git ls-files", "git blame", "git worktree list", "git merge-base",
+            "git config --get", "git stash push", "git stash list", "git stash show", "git stash apply",
+        ] {
+            assert!(a.contains(&format!("Bash({c}:*)")), "{c}");
+        }
+        for exact in ["Bash(git stash)", "Bash(git remote)", "Bash(git remote -v)"] {
+            assert!(a.contains(&exact.to_string()), "{exact}");
+        }
+    }
+
+    #[test]
+    fn risky_commands_still_ask() {
+        let a = base_allow(&[]);
+        let starts = |p: &str| a.iter().any(|x| x.starts_with(p));
+        for p in [
+            "Bash(git push", "Bash(git reset", "Bash(git clean", "Bash(git rebase", "Bash(git checkout", "Bash(git restore", "Bash(git tag",
+            "Bash(git merge:", "Bash(git merge ", "Bash(git stash:", "Bash(git stash drop", "Bash(git stash clear", "Bash(git stash pop", "Bash(git remote:",
+            "Bash(git remote add", "Bash(git remote remove", "Bash(git config:", "Bash(git config --global", "Bash(git worktree:", "Bash(git worktree add",
+            "Bash(git worktree remove", "Bash(git branch -D", "Bash(git branch -d", "Bash(git branch -m", "Bash(git branch:", "Bash(git:", "Bash(ln", "Bash(chmod", "Bash(chown", "Bash(curl", "Bash(wget",
+        ] {
+            assert!(!starts(p), "{p}");
+        }
+        for w in REFUSED {
+            assert!(!a.iter().any(|x| x == &format!("Bash({w}:*)") || x.starts_with(&format!("Bash({w} "))), "{w}");
+        }
+        assert!(!a.iter().any(|x| x.contains('*') && x.starts_with("Bash(git branch")));
+    }
+
+    #[test]
+    fn writing_and_running_forms_ask() {
+        for p in [
+            "Bash(git diff *--output*)", "Bash(sort *-o*)", "Bash(tree *-o*)", "Bash(git fetch *--upload-pack*)", "Bash(git pull *--upload-pack*)",
+            "Bash(git switch *--discard-changes*)", "Bash(git switch *-f*)", "Bash(git switch *-C*)",
+        ] {
+            assert!(ASK_ALWAYS.contains(&p), "{p}");
+        }
     }
 
     #[test]

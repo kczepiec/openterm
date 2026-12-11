@@ -302,7 +302,7 @@ function Other({ item, at, chatId, asker, nameOf, colorOf }: { item: ChatItem; a
     </div>
   );
   if (item.role === "card") return <CardBox item={item} chatId={chatId} index={at} />;
-  if (item.role === "agent-proposal") return <AgentProposalBox item={item} chatId={chatId} index={at} />;
+  if (item.role === "agent-proposal") return <AgentProposalBox item={item} chatId={chatId} />;
   if (item.role === "memory") return <div className="ac-memory tm-line"><Brain size={12} /> {t("agents.remembered")}: {item.text}</div>;
   if (item.role === "board") return <div className="ac-memory tm-line"><SquareKanban size={12} /> {t("board.note")}: {item.text}</div>;
   return <div className="ac-msg error tm-line">{(item as { text: string }).text}</div>;

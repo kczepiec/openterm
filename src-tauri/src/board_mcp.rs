@@ -47,6 +47,8 @@ type Answer = (String, Option<String>, Option<String>);
 pub struct Pending {
     token: String,
     chat_id: String,
+    /// The tool the question is about: a saved pattern only becomes a session rule for this tool.
+    tool: String,
     tx: oneshot::Sender<Answer>,
 }
 
@@ -216,6 +218,12 @@ fn pattern_rule(p: &str) -> Option<Value> {
     })
 }
 
+/// The pattern sent with an answer, kept only when its rule is for the tool the question is about:
+/// an answer to a Write question can't add a Bash rule.
+fn pattern_for(tool: &str, pattern: Option<String>) -> Option<String> {
+    pattern.filter(|p| pattern_rule(p).is_some_and(|r| r["toolName"] == tool))
+}
+
 /// The prompt tool's answer as Claude reads it: one JSON text, the input passed back unchanged.
 /// "always" with a valid pattern also adds it as a session rule, so Claude's own matcher applies it
 /// for the rest of the turn (later turns get it through `--allowedTools`).
@@ -242,7 +250,7 @@ fn approve_answer(decision: &str, input: &Value, reason: Option<&str>, pattern: 
 #[tauri::command]
 pub fn approval_reply(app: AppHandle, request: String, decision: String, reason: Option<String>, pattern: Option<String>) {
     if let Some(p) = app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&request) {
-        let _ = p.tx.send((decision, reason, pattern));
+        let _ = p.tx.send((decision, reason, pattern_for(&p.tool, pattern)));
     }
 }
 
@@ -398,7 +406,7 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     let suggest = crate::approval::suggest_pattern(&tool, &input, &risk);
     let request = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
-    app.state::<BoardMcpState>().approvals.lock().unwrap().insert(request.clone(), Pending { token: token.into(), chat_id: run.chat_id.clone(), tx });
+    app.state::<BoardMcpState>().approvals.lock().unwrap().insert(request.clone(), Pending { token: token.into(), chat_id: run.chat_id.clone(), tool: tool.clone(), tx });
     let sent = app.emit("approval-request", json!({
         "request": request, "agentId": run.agent_id, "chatId": run.chat_id, "tool": tool, "input": input,
         "risk": risk, "suggest": suggest, "cwd": run.cwd,
@@ -581,6 +589,19 @@ mod tests {
     }
 
     #[test]
+    fn the_pattern_must_fit_the_request() {
+        assert_eq!(pattern_for("Write", Some("Write".into())), Some("Write".into()));
+        assert_eq!(pattern_for("Bash", Some("Bash(npm test:*)".into())), Some("Bash(npm test:*)".into()));
+        assert_eq!(pattern_for("mcp__s__t", Some("mcp__s__t".into())), Some("mcp__s__t".into()));
+        // a Write question answered with a Bash rule, or another tool's rule: no session rule
+        assert_eq!(pattern_for("Write", Some("Bash(npm:*)".into())), None);
+        assert_eq!(pattern_for("Bash", Some("Write".into())), None);
+        assert_eq!(pattern_for("mcp__s__t", Some("mcp__s__other".into())), None);
+        assert_eq!(pattern_for("Write", Some("Bash(rm:*)".into())), None);
+        assert_eq!(pattern_for("Write", None), None);
+    }
+
+    #[test]
     fn always_carries_the_session_rule() {
         let input = json!({ "file_path": "a.txt" });
         let a: Value = serde_json::from_str(&approve_answer("always", &input, None, Some("Write"))).unwrap();
@@ -603,7 +624,7 @@ mod tests {
     fn startup_answers_every_open_question() {
         let mut map = HashMap::new();
         let (tx, mut rx) = oneshot::channel();
-        map.insert("r".to_string(), Pending { token: "t".into(), chat_id: "c".into(), tx });
+        map.insert("r".to_string(), Pending { token: "t".into(), chat_id: "c".into(), tool: "Bash".into(), tx });
         assert_eq!(drop_all(&mut map), vec!["r".to_string()]);
         assert!(map.is_empty());
         assert_eq!(rx.try_recv().unwrap().0, "stopped");
@@ -633,7 +654,7 @@ mod tests {
         for (req, tok) in [("r1", "t1"), ("r2", "t2"), ("r3", "t1")] {
             let (tx, rx) = oneshot::channel();
             rxs.push(rx);
-            map.insert(req.to_string(), Pending { token: tok.into(), chat_id: "c".into(), tx });
+            map.insert(req.to_string(), Pending { token: tok.into(), chat_id: "c".into(), tool: "Bash".into(), tx });
         }
         let mut gone = drop_pending_for("t1", &mut map);
         gone.sort();

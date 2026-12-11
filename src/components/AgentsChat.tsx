@@ -270,7 +270,7 @@ export function ThreadView({ chat, agent, busy, empty, pins = true }: { chat: Ch
                       : it.role === "memory" ? <div key={j} className="ac-memory"><Brain size={12} /> {t("agents.remembered")}: {it.text}</div>
                       : it.role === "board" ? <div key={j} className="ac-memory"><SquareKanban size={12} /> {t("board.note")}: {it.text}</div>
                       : it.role === "card" ? <CardBox key={j} item={it} chatId={chat.id} index={it.at ?? -1} />
-                      : it.role === "agent-proposal" ? <AgentProposalBox key={j} item={it} chatId={chat.id} index={it.at ?? -1} />
+                      : it.role === "agent-proposal" ? <AgentProposalBox key={it.id} item={it} chatId={chat.id} />
                       : it.role === "approval" ? <ApprovalBox key={it.request} item={it} chatId={chat.id} />
                       : <div key={j} className="ac-msg error">{(it as { text: string }).text}</div>)}
                     {busy && i === all.length - 1 && <div className="ac-thinking"><span /><span /><span /></div>}

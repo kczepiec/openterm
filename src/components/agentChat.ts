@@ -27,7 +27,7 @@ import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Dec
 import { boardUpdate, memoryBlock, searchMemories, WORK_RULES } from "./agentPrompt";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
-import { proposalItem, proposedAgent, type AgentProposalItem } from "./agentProposal";
+import { findProposal, proposalItem, proposedAgent, type AgentProposalItem } from "./agentProposal";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -674,7 +674,7 @@ function cardLine(c: Card, me: string): string {
   return `[${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${who}${proj}${c.jira ? `, Jira ${c.jira.key}` : ""})`;
 }
 
-function boardTool(agentId: string, chatId: string, name: string, args: Record<string, unknown>): string {
+function boardTool(agentId: string, chatId: string, name: string, args: Record<string, unknown>, request: string = crypto.randomUUID()): string {
   const str = (k: string) => (typeof args[k] === "string" ? (args[k] as string).trim() : "");
   if (!agentId) throw new Error("Board tools need an agent.");
   if (!agents.some((a) => a.id === agentId)) throw new Error("This agent no longer exists.");
@@ -700,7 +700,7 @@ function boardTool(agentId: string, chatId: string, name: string, args: Record<s
       return `Proposed "${title}" to the user. It shows in this chat with Add and Skip, and goes on the board when they add it.`;
     }
     case "agent_propose": {
-      const item = proposalItem(args, library);
+      const item = proposalItem(args, library, request);
       if (typeof item === "string") throw new Error(item);
       push(chatId, item);
       return `Proposed the agent "${item.name}" to the user. It shows in this chat with Add and Skip; nothing is created until they add it.`;
@@ -732,7 +732,7 @@ export function startBoardTools() {
     // a proposal keeps only skills the user has: check against the library as it is now
     if (name === "agent_propose") await loadSkills();
     let ok = true, text: string;
-    try { text = boardTool(agentId, chatId, name, args ?? {}); } catch (err) { ok = false; text = err instanceof Error ? err.message : String(err); }
+    try { text = boardTool(agentId, chatId, name, args ?? {}, request); } catch (err) { ok = false; text = err instanceof Error ? err.message : String(err); }
     void invoke("board_tool_reply", { request, ok, text });
   });
   return () => { void un.then((f) => f()); };
@@ -749,8 +749,9 @@ export function answerProposal(chatId: string, index: number, add: boolean) {
 
 /** The user answers an agent proposed in a chat: Add creates it the way a new agent is made in the
  *  Agents view (blankAgent + saveAgent), Skip drops it. */
-export function answerAgentProposal(chatId: string, index: number, add: boolean) {
+export function answerAgentProposal(chatId: string, id: string, add: boolean) {
   const chat = chats.find((c) => c.id === chatId);
+  const index = chat ? findProposal(chat.items, id) : -1;
   const it = chat?.items[index];
   if (!chat || it?.role !== "agent-proposal" || it.state) return;
   let agentId: string | undefined;
@@ -760,7 +761,7 @@ export function answerAgentProposal(chatId: string, index: number, add: boolean)
     saveAgent(a);
     agentId = a.id;
   }
-  update(chatId, (c) => ({ ...c, items: c.items.map((x, i) => (i === index ? { ...it, state: add ? "added" : "skipped", agentId } : x)) }));
+  update(chatId, (c) => ({ ...c, items: c.items.map((x) => (x.role === "agent-proposal" && x.id === id ? { ...it, state: add ? "added" : "skipped", agentId } : x)) }));
 }
 
 /** The agent's system instructions: who it is, its rules and what it remembers. `remember`: told how

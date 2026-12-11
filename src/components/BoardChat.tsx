@@ -63,7 +63,7 @@ export function CardBox({ item, chatId, index }: { item: CardItem; chatId: strin
 const FOLDED_LINES = 3;
 
 /** An agent an agent proposes (agent_propose): nothing exists until the user adds it. Same box as a card proposal. */
-export function AgentProposalBox({ item, chatId, index }: { item: AgentProposalItem; chatId: string; index: number }) {
+export function AgentProposalBox({ item, chatId }: { item: AgentProposalItem; chatId: string }) {
   const t = useT();
   const { agents, library } = useAgents();
   const [open, setOpen] = useState(false);
@@ -101,8 +101,8 @@ export function AgentProposalBox({ item, chatId, index }: { item: AgentProposalI
       {pending && (
         <div className="bc-ask">
           <span className="bc-q">{t("board.agentAsk")}</span>
-          <button className="btn sm ghost" onClick={() => answerAgentProposal(chatId, index, false)}>{t("board.chatSkip")}</button>
-          <button className="btn sm primary" onClick={() => answerAgentProposal(chatId, index, true)}><Plus size={13} />{t("board.chatAdd")}</button>
+          <button className="btn sm ghost" onClick={() => answerAgentProposal(chatId, item.id, false)}>{t("board.chatSkip")}</button>
+          <button className="btn sm primary" onClick={() => answerAgentProposal(chatId, item.id, true)}><Plus size={13} />{t("board.chatAdd")}</button>
         </div>
       )}
     </div>

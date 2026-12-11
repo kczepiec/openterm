@@ -7,6 +7,8 @@ import type { PermissionMode } from "./Providers";
 /** A proposed agent in a thread; nothing exists until the user adds it (`state`, `agentId`). */
 export type AgentProposalItem = {
   role: "agent-proposal";
+  /** Stable id (the tool call's request id): Add and Skip find the item by it, not by position. */
+  id: string;
   name: string;
   description?: string;
   instructions: string;
@@ -42,13 +44,18 @@ function knownSkills(names: unknown, library: Skill[]): string[] {
   return out;
 }
 
-/** The thread item for an `agent_propose` call, or why it is refused. */
-export function proposalItem(args: Record<string, unknown>, library: Skill[]): AgentProposalItem | string {
+/** Where the proposal `id` sits in a thread's items; -1 when it is gone. */
+export function findProposal(items: { role: string; id?: string }[], id: string): number {
+  return items.findIndex((x) => x.role === "agent-proposal" && x.id === id);
+}
+
+/** The thread item for an `agent_propose` call (`id`: its request id), or why it is refused. */
+export function proposalItem(args: Record<string, unknown>, library: Skill[], id: string): AgentProposalItem | string {
   const str = (k: string, lines = false) => (typeof args[k] === "string" ? clean(args[k] as string, lines) : "");
   const name = cut(str("name"), PROPOSE_NAME);
   if (!name) return "An agent needs a name.";
   return {
-    role: "agent-proposal", name,
+    role: "agent-proposal", id, name,
     description: cut(str("description"), PROPOSE_DESCRIPTION) || undefined,
     instructions: cut(str("instructions", true), PROPOSE_INSTRUCTIONS),
     mode: safeMode(args.mode),

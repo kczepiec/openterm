@@ -1,10 +1,10 @@
-import { Check, CircleCheck, CircleDashed, CircleX, Folder, Loader2, MoveRight, Pin, Plus, SquareKanban, X } from "lucide-react";
+import { Check, CircleCheck, CircleDashed, CircleX, Folder, Loader2, MoveRight, Pin, Plus, SquareKanban, X, ShieldQuestion } from "lucide-react";
 import { useT } from "../i18n";
 import { AgentAvatar } from "./AgentsChat";
 import { answerProposal, threadStatus, useAgents, type Agent, type Card, type CardItem, type Chat } from "./agentChat";
 import "./BoardChat.css";
 
-const STATUS_ICON = { running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
+const STATUS_ICON = { waiting: ShieldQuestion, running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
 const basename = (p: string) => p.split("/").filter(Boolean).pop() ?? p;
 
 /** The card's live state: column, who it is for, its task. Shared by the chat box and the pinned strip. */
@@ -13,7 +13,7 @@ function Facts({ card, agents, chats, brief }: { card: Card; agents: Agent[]; ch
   const who = agents.find((a) => a.id === card.agentId);
   const thread = card.thread ? chats.find((c) => c.id === card.thread) : undefined;
   const st = thread ? threadStatus(thread) : null;
-  const Icon = st && (st === "running" || st === "queued" || st === "failed") ? STATUS_ICON[st] : null;
+  const Icon = st && (st === "waiting" || st === "running" || st === "queued" || st === "failed") ? STATUS_ICON[st] : null;
   return (
     <span className="bc-facts">
       {!brief && <span className={`bc-col bv-tone ${card.column}`}><i className="bv-dot" />{t(`board.col_${card.column}`)}</span>}

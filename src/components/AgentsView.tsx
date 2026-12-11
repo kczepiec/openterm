@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ConnectorsTab, useConnectors } from "./AgentConnectors";
 import { Archive, ArchiveRestore, Dices, Plug, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
-  Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu, X } from "lucide-react";
+  Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu, X, ShieldQuestion } from "lucide-react";
 import { locale, useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders } from "./Providers";
@@ -20,7 +20,7 @@ const TAB_LABEL = { tasks: "agents.tabTasks", routines: "agents.tabRoutines", me
 type Tab = "tasks" | "routines" | "memory" | "skills" | "connectors" | "profile";
 type Props = { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void };
 
-const STATUS_ICON = { running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
+const STATUS_ICON = { waiting: ShieldQuestion, running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
 
 function accountLabel(pick: string, accounts: ReturnType<typeof useProviders>["list"], t: ReturnType<typeof useT>) {
   if (!pick) return t("agents.anyDefault");

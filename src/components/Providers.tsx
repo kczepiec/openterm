@@ -75,7 +75,9 @@ export function runAgent(
     /** Conversation id; `resume` continues it instead of starting it. */
     sessionId?: string; resume?: boolean; system?: string; skills?: boolean; mcp?: string[]; files?: string[];
     /** An agent's chat turn: gives it the board tools, acting for this agent and chat. */
-    board?: { agentId: string; chatId: string };
+    board?: { agentId: string; chatId: string; agentName?: string; cwd?: string };
+    /** "Always allow" patterns of the agent and chat. */
+    allow?: string[];
   },
   onEvent: (e: AgentEvent) => void,
 ) {
@@ -88,7 +90,7 @@ export function runAgent(
   const done = invoke<void>("agent_run", {
     runId, providerId: opts.providerId ?? null, kind: opts.kind ?? null, prompt: opts.prompt, model: opts.model ?? null,
     cwd: opts.cwd ?? null, permissionMode: opts.permissionMode ?? null,
-    sessionId: opts.sessionId ?? null, resume: opts.resume ?? false, system: opts.system ?? null, skills: opts.skills ?? false, mcp: opts.mcp ?? [], files: opts.files ?? [], board: opts.board ?? null, onEvent: channel,
+    sessionId: opts.sessionId ?? null, resume: opts.resume ?? false, system: opts.system ?? null, skills: opts.skills ?? false, mcp: opts.mcp ?? [], files: opts.files ?? [], board: opts.board ?? null, allow: opts.allow ?? [], onEvent: channel,
   }).finally(changed);
   return { runId, done, cancel: () => invoke("agent_cancel", { runId }) };
 }

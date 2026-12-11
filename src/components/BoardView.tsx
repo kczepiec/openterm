@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Bot, CircleCheck, CircleDashed, CircleX, ExternalLink, Folder, Loader2, MessageSquare, Play, Plus, RefreshCw, Send, Square, Trash2, User, X } from "lucide-react";
+import { Bot, CircleCheck, CircleDashed, CircleX, ExternalLink, Folder, Loader2, MessageSquare, Play, Plus, RefreshCw, Send, Square, Trash2, User, X, ShieldQuestion } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useT } from "../i18n";
@@ -14,7 +14,7 @@ import { forgetJiraCard, issueUrl, saveJiraLink, sendToJira, syncJira, useJira, 
 import "./AgentsView.css";
 import "./BoardView.css";
 
-const STATUS_ICON = { running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
+const STATUS_ICON = { waiting: ShieldQuestion, running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
 const FILTER_KEY = "openterm.board.project";
 
 /** A card moved by hand: into "doing" with an agent it starts that agent's task. */

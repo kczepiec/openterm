@@ -23,6 +23,9 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
+import { applyAnswer, closeStale, saveAllow, waitingChats, type Decision } from "./approvalState";
+import { notify } from "../notify";
+import { tr } from "../i18n";
 
 export type ChatItem =
   | { role: "user"; text: string; files?: string[] }
@@ -32,7 +35,24 @@ export type ChatItem =
   /** Old board notes, kept so threads saved before card items still show them. */
   | { role: "board"; text: string }
   | CardItem
+  | ApprovalItem
   | { role: "error"; text: string };
+
+/** An agent asks to run something not on its allow list (board_mcp.rs `approve`). */
+export type ApprovalItem = {
+  role: "approval";
+  request: string;
+  tool: string;
+  input: Record<string, unknown>;
+  risk: "low" | "medium" | "high";
+  reasons: string[];
+  host?: string;
+  /** The "Always allow" pattern to offer; absent for high risk and ssh. */
+  suggest?: string;
+  cwd?: string;
+  state: "pending" | "allowed" | "always" | "denied" | "stopped";
+  reason?: string;
+};
 
 /** A board card in the chat. "propose" waits for the user: with `state` it was added or skipped. */
 export type CardItem = {
@@ -74,6 +94,8 @@ export type Chat = {
   pending?: string;
   /** When the thread was archived; archived threads are hidden from the task list. */
   archived?: number;
+  /** "Always allow" patterns of a thread with no agent. */
+  allow?: string[];
 };
 
 export type Frequency = "hour" | "day" | "weekday" | "week";
@@ -128,6 +150,8 @@ export type Agent = {
   routines: Routine[];
   /** Takes board cards on its own while it has free task slots. */
   boardAuto?: boolean;
+  /** Patterns the user allowed with "Always allow" (Claude permission syntax). */
+  allow?: string[];
   created: number;
 };
 
@@ -176,7 +200,7 @@ function load<T>(key: string, fallback: T): T {
   try { const v = localStorage.getItem(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; }
 }
 
-let chats: Chat[] = load<Chat[]>(CHATS_KEY, []);
+let chats: Chat[] = closeStale(load<Chat[]>(CHATS_KEY, []));
 let agents: Agent[] = (load<Agent[] | null>(AGENTS_KEY, null) ?? migrate()).map(upgrade);
 let cards: Card[] = load<Card[]>(BOARD_KEY, []);
 
@@ -271,10 +295,11 @@ export function removeAgent(id: string) {
   commit();
 }
 
-export function threadStatus(c: Chat): "running" | "queued" | "failed" | "done" | "idle" {
+export function threadStatus(c: Chat): "waiting" | "running" | "queued" | "failed" | "done" | "idle" {
+  if (c.items.some((i) => i.role === "approval" && i.state === "pending")) return "waiting";
   if (running.has(c.id)) return "running";
   if (c.pending !== undefined) return "queued";
-  const last = [...c.items].reverse().find((i) => i.role !== "memory" && i.role !== "board" && i.role !== "card");
+  const last = [...c.items].reverse().find((i) => i.role !== "memory" && i.role !== "board" && i.role !== "card" && i.role !== "approval");
   if (!last || last.role === "user") return "idle";
   return last.role === "error" ? "failed" : "done";
 }
@@ -284,8 +309,9 @@ export type Mood = "idle" | "working" | "waiting" | "error";
 /** How the agent is doing, for its mascot: working beats waiting beats a failed last thread. */
 export function agentMood(agentId: string, list: Chat[] = chats): Mood {
   const own = list.filter((c) => c.agentId === agentId && !c.archived);
-  if (own.some((c) => running.has(c.id))) return "working";
-  if (own.some((c) => c.pending !== undefined)) return "waiting";
+  const asking = waitingChats(own);
+  if (own.some((c) => running.has(c.id) && !asking.has(c.id))) return "working";
+  if (asking.size || own.some((c) => c.pending !== undefined)) return "waiting";
   const last = own.reduce<Chat | null>((m, c) => (!m || c.updated > m.updated ? c : m), null);
   return last && threadStatus(last) === "failed" ? "error" : "idle";
 }
@@ -308,7 +334,11 @@ function newThread(agentId: string, extra: Partial<Chat>): string {
   return chat.id;
 }
 
-const busyTasks = (agentId: string) => chats.filter((c) => c.agentId === agentId && c.task && running.has(c.id)).length;
+/** Task threads holding a slot: running and not waiting on a question (a question frees the slot). */
+const busyTasks = (agentId: string) => {
+  const asking = waitingChats(chats);
+  return chats.filter((c) => c.agentId === agentId && c.task && running.has(c.id) && !asking.has(c.id)).length;
+};
 
 /** Starts a task thread for the agent, or queues it when the agent already runs TASK_LIMIT tasks. */
 export function startTask(agentId: string, prompt: string, routine?: string, cwd?: string): string {
@@ -318,8 +348,14 @@ export function startTask(agentId: string, prompt: string, routine?: string, cwd
   return id;
 }
 
-/** Starts queued tasks, oldest first, while the agent has free slots. */
+/** Starts queued tasks, oldest first, while the agent has free slots. Answers held for a free
+ *  slot go first: their turns already started. */
 function drain(agentId: string) {
+  for (const h of held.filter((x) => chats.find((c) => c.id === x.chatId)?.agentId === agentId)) {
+    if (busyTasks(agentId) >= TASK_LIMIT) return;
+    held = held.filter((x) => x !== h);
+    sendAnswer(h.chatId, h.request, h.decision, h.reason);
+  }
   const waiting = chats.filter((c) => c.agentId === agentId && c.pending !== undefined).sort((a, b) => a.updated - b.updated);
   for (const c of waiting) {
     if (busyTasks(agentId) >= TASK_LIMIT) break;
@@ -518,6 +554,80 @@ function applyBoard(agentId: string | undefined, text: string, project?: string)
   return { text: text.replace(CARD_TAG, "").replace(TAKE_TAG, "").replace(MOVE_TAG, "").replace(/\n{3,}/g, "\n\n").trim(), items };
 }
 
+// ---------- approvals ----------
+// Claude asks before anything off its allow list (board_mcp.rs `approve`); the question shows in the
+// thread and the user's answer goes back with approval_reply.
+
+type Held = { chatId: string; request: string; decision: Decision; reason?: string };
+/** Answers to task threads that found no free slot; drain() sends them when one frees. */
+let held: Held[] = [];
+
+function sendAnswer(chatId: string, request: string, decision: Decision, reason?: string) {
+  void invoke("approval_reply", { request, decision, reason: reason ?? null });
+  chats = applyAnswer(chats, chatId, request, decision, reason);
+  commit();
+}
+
+/** The user answers a question; "always" also saves `pattern` (on the agent, or the chat). */
+export function answerApproval(chatId: string, request: string, decision: Decision, opts: { reason?: string; pattern?: string } = {}) {
+  if (decision === "always" && opts.pattern) {
+    const saved = saveAllow(agents, chats, chatId, opts.pattern);
+    if (!saved) return;
+    agents = saved.agents;
+    chats = saved.chats;
+  }
+  const chat = chats.find((c) => c.id === chatId);
+  // a task thread that gave its slot away while waiting takes one back before it goes on
+  if (chat?.task && chat.agentId && decision !== "denied" && busyTasks(chat.agentId) >= TASK_LIMIT) {
+    held = [...held.filter((h) => h.request !== request), { chatId, request, decision, reason: opts.reason }];
+    commit();
+    return;
+  }
+  sendAnswer(chatId, request, decision, opts.reason);
+}
+
+/** Whether an answer waits for a free slot. */
+export const isHeld = (request: string) => held.some((h) => h.request === request);
+
+/** Removes a saved "Always allow" pattern. */
+export function removeAllow(owner: { agentId?: string; chatId?: string }, pattern: string) {
+  if (owner.agentId) agents = agents.map((a) => (a.id === owner.agentId ? { ...a, allow: (a.allow ?? []).filter((p) => p !== pattern) } : a));
+  if (owner.chatId) chats = chats.map((c) => (c.id === owner.chatId ? { ...c, allow: (c.allow ?? []).filter((p) => p !== pattern) } : c));
+  commit();
+}
+
+type ApprovalEvent = {
+  request: string; agentId: string; chatId: string; tool: string; input: Record<string, unknown>;
+  risk: { level: ApprovalItem["risk"]; reasons: string[]; host?: string | null }; suggest?: string | null; cwd?: string | null;
+};
+
+/** Shows agents' questions in their threads. App starts it once. */
+export function startApprovals() {
+  const offs = [
+    listen<ApprovalEvent>("approval-request", ({ payload: e }) => {
+      if (!chats.some((c) => c.id === e.chatId)) { void invoke("approval_reply", { request: e.request, decision: "denied", reason: "The thread is gone." }); return; }
+      push(e.chatId, {
+        role: "approval", request: e.request, tool: e.tool, input: e.input ?? {}, risk: e.risk.level, reasons: e.risk.reasons,
+        host: e.risk.host ?? undefined, suggest: e.suggest ?? undefined, cwd: e.cwd ?? undefined, state: "pending",
+      });
+      if (!document.hasFocus()) {
+        const who = agents.find((a) => a.id === e.agentId)?.name ?? tr("agents.approvalChat");
+        const what = typeof e.input?.command === "string" ? e.input.command : e.tool;
+        void notify(tr("agents.approvalNotify", { name: who }), what.slice(0, 120));
+      }
+    }),
+    listen<{ request: string; chatId?: string }>("approval-closed", ({ payload: e }) => {
+      held = held.filter((h) => h.request !== e.request);
+      const c = chats.find((x) => x.id === e.chatId);
+      if (c?.items.some((i) => i.role === "approval" && i.request === e.request && i.state === "pending")) {
+        chats = applyAnswer(chats, c.id, e.request, "stopped");
+        commit();
+      }
+    }),
+  ];
+  return () => offs.forEach((o) => void o.then((f) => f()));
+}
+
 // ---------- board tools ----------
 // Agent turns get board tools through a small MCP server in OpenTerm (board_mcp.rs); each call comes
 // here as a `board-tool` event naming the agent and chat, and its answer goes back with board_tool_reply.
@@ -530,6 +640,7 @@ function cardLine(c: Card, me: string): string {
 
 function boardTool(agentId: string, chatId: string, name: string, args: Record<string, unknown>): string {
   const str = (k: string) => (typeof args[k] === "string" ? (args[k] as string).trim() : "");
+  if (!agentId) throw new Error("Board tools need an agent.");
   if (!agents.some((a) => a.id === agentId)) throw new Error("This agent no longer exists.");
   switch (name) {
     case "board_list": {
@@ -669,7 +780,8 @@ function run(id: string, text: string, files: string[] = []) {
     permissionMode: chat.mode,
     // the model set in the agent's profile, also for threads started before it changed
     model: (agent ? agent.model : chat.model) || undefined,
-    board: chat.agentId ? { agentId: chat.agentId, chatId: id } : undefined,
+    board: { agentId: chat.agentId ?? "", chatId: id, agentName: agent?.name ?? "", cwd: chat.cwd || (agent && workspaces.get(agent.id)) || undefined },
+    allow: [...(agent?.allow ?? []), ...(chat.allow ?? [])],
     providerId: chat.account ?? (type === "id" ? val : undefined),
     kind: chat.account ? undefined : type === "kind" ? (val as Kind) : undefined,
     sessionId: chat.session,

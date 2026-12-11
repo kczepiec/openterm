@@ -1,0 +1,31 @@
+/* button: a sunken pill, like the other fields */
+.sel { display: inline-flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%; height: 30px; padding: 0 9px 0 10px; border: 0; border-radius: 9px;
+  font: inherit; font-size: 12.5px; color: var(--text-soft); background: var(--s-sunken); box-shadow: inset 0 1px 2px rgba(0,0,0,.3);
+  cursor: pointer; transition: color .15s ease, background .15s ease; outline: none; }
+.sel:hover:not(:disabled), .sel.open { color: var(--text); background: color-mix(in srgb, var(--s-sunken), var(--text) 4%); }
+.sel:focus-visible { box-shadow: inset 0 1px 2px rgba(0,0,0,.3), 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+.sel:disabled { opacity: .5; cursor: default; }
+.sel-sm { height: 26px; padding: 0 7px 0 8px; gap: 6px; font-size: 11.5px; border-radius: 8px; }
+.sel-icon { flex: none; display: grid; place-items: center; min-width: 14px; color: var(--text-dim); }
+.sel-icon:empty { display: none; }
+.sel-label { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sel-caret { flex: none; margin-left: 2px; color: var(--text-faint); }
+.app.light .sel { box-shadow: inset 0 1px 2px rgba(20,20,40,.08); }
+
+/* list: a raised popover in a portal */
+.sel-list { position: fixed; z-index: 1000; margin: 0; padding: 5px; list-style: none; overflow-y: auto; max-width: min(320px, calc(100vw - 16px));
+  border-radius: 12px; background: color-mix(in srgb, var(--bg-popup), #fff 5%); outline: none;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 7%, transparent), 0 18px 40px -8px rgba(0,0,0,.6), 0 2px 6px rgba(0,0,0,.3);
+  transform-origin: top center; animation: sel-in .16s var(--ease-out, ease-out); }
+.sel-list.up { transform-origin: bottom center; }
+@keyframes sel-in { from { opacity: 0; transform: scale(.97) translateY(-3px); } }
+.sel-list.up { animation-name: sel-in-up; }
+@keyframes sel-in-up { from { opacity: 0; transform: scale(.97) translateY(3px); } }
+.sel-opt { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border-radius: 8px; font-size: 13px; color: var(--text-soft); cursor: pointer; }
+.sel-opt.active { color: var(--text); background: color-mix(in srgb, var(--text) 7%, transparent); }
+.sel-opt.on { color: var(--text); font-weight: 500; }
+.sel-opt .sel-label { flex: 1; }
+.sel-hint { margin-left: 7px; font-size: 11.5px; font-weight: 400; color: var(--text-faint); }
+.sel-check { flex: none; color: var(--accent); }
+html[style*="color-scheme: light"] .sel-list { background: #fff; box-shadow: 0 0 0 1px rgba(20,20,40,.06), 0 18px 40px -8px rgba(20,20,40,.22), 0 2px 6px rgba(20,20,40,.08); }
+@media (prefers-reduced-motion: reduce) { .sel-list { animation: none; } }

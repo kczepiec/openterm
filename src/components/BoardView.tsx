@@ -7,6 +7,7 @@ import {
   addCard, CARD_TITLE, cardBusy, COLUMNS, patchCard, removeCard, stopChat, takeCard, threadStatus, useAgents,
   type Agent, type Card, type Chat, type Column,
 } from "./agentChat";
+import Select from "./Select";
 import "./AgentsView.css";
 import "./BoardView.css";
 
@@ -80,10 +81,7 @@ export default function BoardView({ projects }: { projects: string[] }) {
       <header className="view-head">
         <div><h1>{t("app.nav_board")}</h1><p>{t("board.subtitle")}</p></div>
         <div className="view-actions bv-actions">
-          <Picker icon={Folder} label={t("board.project")} value={filter} onChange={pickFilter}>
-            <option value="">{t("board.allProjects")}</option>
-            {allProjects.map((p) => <option key={p} value={p}>{basename(p)}</option>)}
-          </Picker>
+          <ProjectPicker all projects={allProjects} value={filter} onChange={pickFilter} />
           <button className="btn primary" onClick={() => setAdding("todo")}><Plus size={14} /> {t("board.newCard")}</button>
         </div>
       </header>
@@ -126,24 +124,33 @@ export default function BoardView({ projects }: { projects: string[] }) {
   );
 }
 
-/** A compact select with an icon, in the look of the agents' pills. */
-function Picker({ icon: Icon, label, value, onChange, children }: { icon: typeof Folder; label: string; value: string; onChange: (v: string) => void; children: React.ReactNode }) {
-  return (
-    <label className="bv-select" title={label}>
-      <Icon size={13} />
-      <select value={value} aria-label={label} onChange={(e) => onChange(e.target.value)}>{children}</select>
-    </label>
-  );
+type PickProps = { value: string; onChange: (v: string) => void; size?: "sm" | "md" };
+
+function AgentPicker({ agents, ...p }: PickProps & { agents: Agent[] }) {
+  const t = useT();
+  return <Select {...p} label={t("board.forAgent")} icon={<User size={13} />} options={[
+    { value: "", label: t("board.anybody"), icon: <User size={13} /> },
+    ...agents.map((a) => ({ value: a.id, label: a.name, icon: <AgentAvatar agent={a} size={16} /> })),
+  ]} />;
 }
 
-function AgentOptions({ agents }: { agents: Agent[] }) {
+/** `all`: the board filter, where "" means every project; otherwise "" means the agent's own project. */
+function ProjectPicker({ projects, all, ...p }: PickProps & { projects: string[]; all?: boolean }) {
   const t = useT();
-  return <><option value="">{t("board.anybody")}</option>{agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</>;
+  return <Select {...p} label={t("board.project")} icon={<Folder size={13} />} options={[
+    { value: "", label: t(all ? "board.allProjects" : "board.agentProject"), icon: <Folder size={13} /> },
+    ...projects.map((x) => ({
+      value: x, label: basename(x), icon: <Folder size={13} />,
+      // same folder name twice: show where each one is
+      hint: projects.some((y) => y !== x && basename(y) === basename(x)) ? x.slice(0, x.lastIndexOf("/")) : undefined,
+    })),
+  ]} />;
 }
 
-function ProjectOptions({ projects }: { projects: string[] }) {
+function ColumnPicker({ value, onChange }: { value: Column; onChange: (c: Column) => void }) {
   const t = useT();
-  return <><option value="">{t("board.agentProject")}</option>{projects.map((p) => <option key={p} value={p}>{basename(p)}</option>)}</>;
+  return <Select value={value} onChange={(v) => onChange(v as Column)} label={t("board.column")}
+    options={COLUMNS.map((c) => ({ value: c, label: t(`board.col_${c}`), icon: <i className={`bv-dot bv-tone ${c}`} /> }))} />;
 }
 
 function NewCard({ column, agents, projects, project, onDone }: { column: Column; agents: Agent[]; projects: string[]; project: string; onDone: () => void }) {
@@ -161,8 +168,8 @@ function NewCard({ column, agents, projects, project, onDone }: { column: Column
       <textarea className="bv-new-body" rows={2} value={body} placeholder={t("board.bodyPh")} spellCheck={false} onChange={(e) => setBody(e.target.value)}
         onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) add(); if (e.key === "Escape") onDone(); }} />
       <div className="bv-new-pills">
-        <Picker icon={User} label={t("board.forAgent")} value={agentId} onChange={setAgentId}><AgentOptions agents={agents} /></Picker>
-        <Picker icon={Folder} label={t("board.project")} value={proj} onChange={setProj}><ProjectOptions projects={projects} /></Picker>
+        <AgentPicker size="sm" agents={agents} value={agentId} onChange={setAgentId} />
+        <ProjectPicker size="sm" projects={projects} value={proj} onChange={setProj} />
       </div>
       <div className="bv-new-bar">
         <button className="btn sm ghost" onClick={onDone}>{t("board.cancel")}</button>
@@ -245,14 +252,11 @@ function CardPanel({ card, agents, chats, projects, isRunning, onClose }: {
 
             <dl className="bv-props">
               <dt>{t("board.forAgent")}</dt>
-              <dd><Picker icon={User} label={t("board.forAgent")} value={card.agentId ?? ""} onChange={(v) => patchCard(card.id, { agentId: v || undefined })}><AgentOptions agents={agents} /></Picker></dd>
+              <dd><AgentPicker agents={agents} value={card.agentId ?? ""} onChange={(v) => patchCard(card.id, { agentId: v || undefined })} /></dd>
               <dt>{t("board.project")}</dt>
-              <dd><Picker icon={Folder} label={t("board.project")} value={card.project ?? ""} onChange={(v) => patchCard(card.id, { project: v || undefined })}><ProjectOptions projects={projects} /></Picker></dd>
+              <dd><ProjectPicker projects={projects} value={card.project ?? ""} onChange={(v) => patchCard(card.id, { project: v || undefined })} /></dd>
               <dt>{t("board.column")}</dt>
-              <dd><label className={`bv-select bv-colsel ${card.column}`}><i className="bv-dot" />
-                <select value={card.column} aria-label={t("board.column")} onChange={(e) => moveTo(card, e.target.value as Column)}>
-                  {COLUMNS.map((c) => <option key={c} value={c}>{t(`board.col_${c}`)}</option>)}
-                </select></label></dd>
+              <dd><ColumnPicker value={card.column} onChange={(c) => moveTo(card, c)} /></dd>
               <dt>{t("board.added")}</dt>
               <dd className="bv-prop-text">{by ? <><AgentAvatar agent={by} size={18} />{by.name}</> : t("board.you")}</dd>
             </dl>

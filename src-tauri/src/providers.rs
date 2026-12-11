@@ -608,6 +608,8 @@ pub(crate) struct AgentReq {
     pub mcp: Vec<String>,
     /// Attached files; Claude gets read access to the folders they are in.
     pub files: Vec<String>,
+    /// An agent's chat turn: it gets the board tools, speaking for this agent and chat.
+    pub board: Option<crate::board_mcp::BoardRun>,
 }
 
 /// Runs one agent turn and streams its events. Give `provider_id` for a fixed account, or
@@ -629,11 +631,12 @@ pub async fn agent_run(
     skills: Option<bool>,
     mcp: Option<Vec<String>>,
     files: Option<Vec<String>>,
+    board: Option<crate::board_mcp::BoardRun>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default() };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -651,8 +654,11 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
+    // the board tools, for this turn only; the token is dropped with `_board`
+    let _board = board.and_then(|b| crate::board_mcp::register(app, b));
+    let board_ep = _board.as_ref().map(|a| (a.url.clone(), a.token.clone()));
     // removed when the turn ends
     let mut _mcp_file = None;
     let system = system.filter(|s| !s.trim().is_empty());
@@ -694,18 +700,29 @@ pub(crate) async fn run_turn(
             for d in dirs {
                 cmd.arg("--add-dir").arg(d);
             }
-            if !servers.is_empty() {
-                let f = crate::agent_mcp::write_claude_config(app, &servers)?;
+            if !servers.is_empty() || board_ep.is_some() {
+                let f = crate::agent_mcp::write_claude_config(app, &servers, board_ep.as_ref())?;
                 cmd.arg("--mcp-config").arg(&f.0);
                 _mcp_file = Some(f);
-                // attaching a server is the consent to use its tools; plan mode stays read-only
-                if mode != "plan" {
-                    cmd.arg("--allowedTools").args(servers.iter().map(|s| format!("mcp__{}", s.id)));
+                // attaching a server is the consent to use its tools; plan mode stays read-only, but the
+                // board tools only propose cards or start the agent's own tasks, so they stay
+                let mut allowed: Vec<String> = if mode != "plan" { servers.iter().map(|s| format!("mcp__{}", s.id)).collect() } else { vec![] };
+                if board_ep.is_some() {
+                    allowed.push(format!("mcp__{}", crate::board_mcp::NAME));
+                }
+                if !allowed.is_empty() {
+                    cmd.arg("--allowedTools").args(allowed);
                 }
             }
         }
         Kind::Codex => {
-            let (overrides, env) = crate::agent_mcp::codex_overrides(&servers);
+            let (mut overrides, mut env) = crate::agent_mcp::codex_overrides(&servers);
+            if let Some((url, token)) = &board_ep {
+                let p = format!("mcp_servers.{}", crate::board_mcp::NAME);
+                overrides.push(format!("{p}.url={}", serde_json::to_string(url).unwrap_or_default()));
+                overrides.push(format!("{p}.bearer_token_env_var=\"OPENTERM_BOARD_TOKEN\""));
+                env.push(("OPENTERM_BOARD_TOKEN".into(), token.clone()));
+            }
             cmd.envs(env);
             for o in &overrides {
                 cmd.args(["-c", o]);

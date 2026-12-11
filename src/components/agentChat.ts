@@ -21,6 +21,7 @@
 // checked every 30 seconds while the app is open.
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 
 export type ChatItem =
@@ -472,8 +473,8 @@ function boardPrompt(a: Agent): string {
       ? `Open cards:\n${open.map((c) => `- [${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${c.agentId === a.id ? "you" : name(c.agentId)}${proj(c)}${c.jira ? `, Jira ${c.jira.key}` : ""})`).join("\n")}`
       : "The board has no open cards.",
     [
-      "You can add, take and move cards yourself. There is no tool for this and you need none: OpenTerm reads the tags below in the text of your reply, acts on them and hides them.",
-      "So when the user asks you to add a task or card to the board, write the tag in your reply. Do not look for a board tool, an MCP server or a tasks file, and never use another service's board (Vercel, Jira, Linear) for it unless the user names that service.",
+      "You can add, take and move cards yourself with the openterm_board tools: board_add_card, board_take_card, board_move_card and board_list. When the user asks you to add a task or card to the board, call board_add_card. Never use another service's board (Vercel, Jira, Linear) or a tasks file for it unless the user names that service.",
+      "If the openterm_board tools are missing, write these tags in your reply instead; OpenTerm reads them, acts on them and hides them:",
       "",
       "- Add a card: write on its own line <card title=\"short title\" for=\"agent name\">what needs doing</card>. Leave out for= when anybody can do it. The card gets the project you are working in. Example: <card title=\"Fix the flaky SSH reconnect test\">Fails about 1 in 10 runs on CI.</card>",
       "  The user sees each card you write as a proposal and decides whether it goes on the board, so propose a card only when it is worth tracking, and do not take it in the same reply.",
@@ -515,6 +516,65 @@ function applyBoard(agentId: string | undefined, text: string, project?: string)
     if (card && COLUMNS.includes(to)) { patchCard(card.id, { column: to }); items.push({ role: "card", act: "move", cardId: card.id, title: card.title, to }); }
   }
   return { text: text.replace(CARD_TAG, "").replace(TAKE_TAG, "").replace(MOVE_TAG, "").replace(/\n{3,}/g, "\n\n").trim(), items };
+}
+
+// ---------- board tools ----------
+// Agent turns get board tools through a small MCP server in OpenTerm (board_mcp.rs); each call comes
+// here as a `board-tool` event naming the agent and chat, and its answer goes back with board_tool_reply.
+
+function cardLine(c: Card, me: string): string {
+  const who = c.agentId ? (c.agentId === me ? "you" : agents.find((x) => x.id === c.agentId)?.name ?? "?") : "anybody";
+  const proj = c.project ? `, project ${c.project.split("/").filter(Boolean).pop()}` : "";
+  return `[${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${who}${proj}${c.jira ? `, Jira ${c.jira.key}` : ""})`;
+}
+
+function boardTool(agentId: string, chatId: string, name: string, args: Record<string, unknown>): string {
+  const str = (k: string) => (typeof args[k] === "string" ? (args[k] as string).trim() : "");
+  if (!agents.some((a) => a.id === agentId)) throw new Error("This agent no longer exists.");
+  switch (name) {
+    case "board_list": {
+      const open = cards.filter((c) => c.column !== "done").sort((p, q) => q.updated - p.updated).slice(0, 100);
+      return open.length ? open.map((c) => cardLine(c, agentId)).join("\n") : "The board has no open cards.";
+    }
+    case "board_add_card": {
+      const title = str("title").replace(/\s+/g, " ").slice(0, CARD_TITLE);
+      if (!title) throw new Error("A card needs a title.");
+      const forName = str("for").toLowerCase();
+      const target = forName ? agents.find((x) => x.name.toLowerCase() === forName) : undefined;
+      if (forName && !target) throw new Error(`No agent is called "${str("for")}". Agents: ${agents.map((a) => a.name).join(", ")}.`);
+      const chat = chats.find((c) => c.id === chatId);
+      push(chatId, { role: "card", act: "propose", title, body: str("description") || undefined, agentId: target?.id, project: chat?.cwd || undefined });
+      return `Proposed "${title}" to the user. It shows in this chat with Add and Skip, and goes on the board when they add it.`;
+    }
+    case "board_take_card": {
+      const card = cards.find((c) => c.id === str("id"));
+      if (!card) throw new Error(`No card ${str("id")}; call board_list for the ids.`);
+      if (!takeCard(card.id, agentId)) throw new Error(card.column === "done" ? "That card is done." : "That card is already being worked on.");
+      push(chatId, { role: "card", act: "take", cardId: card.id, title: card.title });
+      return `Started a new task on [${card.id}] ${card.title}; the card is in progress.`;
+    }
+    case "board_move_card": {
+      const card = cards.find((c) => c.id === str("id"));
+      const to = str("column") as Column;
+      if (!card) throw new Error(`No card ${str("id")}; call board_list for the ids.`);
+      if (!COLUMNS.includes(to)) throw new Error("column must be todo, doing, review or done.");
+      patchCard(card.id, { column: to });
+      push(chatId, { role: "card", act: "move", cardId: card.id, title: card.title, to });
+      return `Moved [${card.id}] ${card.title} to ${COLUMN_NAME[to]}.`;
+    }
+  }
+  throw new Error(`Unknown tool ${name}`);
+}
+
+/** Answers board tool calls from agent turns. App starts it once. */
+export function startBoardTools() {
+  const un = listen<{ request: string; agentId: string; chatId: string; name: string; args: Record<string, unknown> }>("board-tool", (e) => {
+    const { request, agentId, chatId, name, args } = e.payload;
+    let ok = true, text: string;
+    try { text = boardTool(agentId, chatId, name, args ?? {}); } catch (err) { ok = false; text = err instanceof Error ? err.message : String(err); }
+    void invoke("board_tool_reply", { request, ok, text });
+  });
+  return () => { void un.then((f) => f()); };
 }
 
 /** The user answers a card the agent proposed in a chat: adds it to the board or skips it. */
@@ -609,6 +669,7 @@ function run(id: string, text: string, files: string[] = []) {
     permissionMode: chat.mode,
     // the model set in the agent's profile, also for threads started before it changed
     model: (agent ? agent.model : chat.model) || undefined,
+    board: chat.agentId ? { agentId: chat.agentId, chatId: id } : undefined,
     providerId: chat.account ?? (type === "id" ? val : undefined),
     kind: chat.account ? undefined : type === "kind" ? (val as Kind) : undefined,
     sessionId: chat.session,

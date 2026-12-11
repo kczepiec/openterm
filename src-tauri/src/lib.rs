@@ -13,6 +13,7 @@ mod proxmox;
 mod sftp;
 mod info;
 mod jira;
+mod board_mcp;
 mod mcp;
 mod pty;
 mod remote;
@@ -31,6 +32,7 @@ pub fn run() {
         .manage(pty::PtyState::default())
         .manage(info::SysState::default())
         .manage(mcp::McpState::default())
+        .manage(board_mcp::BoardMcpState::default())
         .manage(brew::BrewState::default())
         .setup(|app| {
             // Data from the pre-rename identifier must be in place before the WebView opens.
@@ -47,6 +49,7 @@ pub fn run() {
                 }
             });
             mcp::init(app.handle());
+            board_mcp::init(app.handle());
             automations::init(app.handle());
             monitor::init(app.handle());
             Ok(())
@@ -143,6 +146,7 @@ pub fn run() {
             monitor::monitor_config_set,
             monitor::monitor_snapshot,
             monitor::monitor_refresh,
+            board_mcp::board_tool_reply,
             jira::jira_token_set,
             jira::jira_token_has,
             jira::jira_test,

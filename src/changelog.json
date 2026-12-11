@@ -1,5 +1,11 @@
 [
   {
+    "version": "0.2.15",
+    "changes": [
+      { "type": "fixed", "en": "Agents get real board tools (add, take, move and list cards), so they no longer say they can't reach the board. Cards they add still wait for you in the chat.", "pl": "Agenci dostali prawdziwe narzędzia tablicy (dodawanie, branie, przesuwanie i lista kart), więc nie mówią już, że nie mają do niej dostępu. Dodane przez nich karty nadal czekają w czacie na Twoją decyzję." }
+    ]
+  },
+  {
     "version": "0.2.14",
     "changes": [
       { "type": "added", "en": "Board: each workspace has its own cards and can follow one Jira project. Issues become cards, moving a card moves its issue, and Send to Jira turns a card into an issue. Only the workspace in front syncs.", "pl": "Tablica: każdy workspace ma własne karty i może śledzić jeden projekt w Jirze. Zgłoszenia stają się kartami, przesunięcie karty zmienia status zgłoszenia, a „Wyślij do Jiry” robi z karty zgłoszenie. Synchronizuje się tylko aktywny workspace." },

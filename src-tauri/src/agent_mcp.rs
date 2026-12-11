@@ -245,7 +245,8 @@ fn secret(s: &Server, name: &str) -> String {
 }
 
 /// Claude's --mcp-config document, secrets included: it goes to a private temporary file.
-pub(crate) fn claude_config(servers: &[Server]) -> serde_json::Value {
+/// `board`: the board tools' URL and this turn's token, added as one more HTTP server.
+pub(crate) fn claude_config(servers: &[Server], board: Option<&(String, String)>) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for s in servers {
         let vars: serde_json::Map<String, serde_json::Value> = s
@@ -270,6 +271,9 @@ pub(crate) fn claude_config(servers: &[Server]) -> serde_json::Value {
             }
         };
         map.insert(s.id.clone(), entry);
+    }
+    if let Some((url, token)) = board {
+        map.insert(crate::board_mcp::NAME.into(), serde_json::json!({ "type": "http", "url": url, "headers": { "Authorization": format!("Bearer {token}") } }));
     }
     serde_json::json!({ "mcpServers": map })
 }
@@ -327,7 +331,7 @@ impl Drop for TempFile {
 }
 
 /// Writes Claude's MCP config to a file only the user can read.
-pub(crate) fn write_claude_config(app: &AppHandle, servers: &[Server]) -> Result<TempFile, String> {
+pub(crate) fn write_claude_config(app: &AppHandle, servers: &[Server], board: Option<&(String, String)>) -> Result<TempFile, String> {
     use std::io::Write;
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("agent-mcp");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -341,7 +345,7 @@ pub(crate) fn write_claude_config(app: &AppHandle, servers: &[Server]) -> Result
     }
     let file = TempFile(path);
     let mut f = opts.open(&file.0).map_err(|e| e.to_string())?;
-    f.write_all(claude_config(servers).to_string().as_bytes()).map_err(|e| e.to_string())?;
+    f.write_all(claude_config(servers, board).to_string().as_bytes()).map_err(|e| e.to_string())?;
     Ok(file)
 }
 

@@ -3,7 +3,8 @@
     "version": "0.2.10",
     "changes": [
       { "type": "added", "en": "Settings → About: a Check for updates button that says whether a newer version is out.", "pl": "Ustawienia → O aplikacji: przycisk Sprawdź aktualizacje, który mówi, czy jest nowsza wersja." },
-      { "type": "fixed", "en": "Settings → About: the description is no longer cut off.", "pl": "Ustawienia → O aplikacji: opis nie jest już ucinany." }
+      { "type": "fixed", "en": "Settings → About: the description is no longer cut off.", "pl": "Ustawienia → O aplikacji: opis nie jest już ucinany." },
+      { "type": "fixed", "en": "Account rings line up with the icons in the collapsed sidebar.", "pl": "Pierścienie kont w zwiniętym pasku bocznym stoją w jednej linii z ikonami." }
     ]
   },
   {

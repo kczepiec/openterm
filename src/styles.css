@@ -797,8 +797,9 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 .sidebar.slim .side-remove { display: none !important; }
 .sidebar.slim .ws-menu { right: auto; width: 240px; }
 .sidebar .side-ring { transition: background-color .12s ease, transform .28s var(--rail-ease); transform-origin: left center; }
-.sidebar.slim .side-ring { transform: scale(.77); }
-.sidebar.slim .side-ring:active { transform: scale(.72); }
+/* scaled from the left edge, so nudge left to centre the 40px ring on the icon column (x ≈ 28px) */
+.sidebar.slim .side-ring { transform: translateX(-4px) scale(.77); }
+.sidebar.slim .side-ring:active { transform: translateX(-4px) scale(.72); }
 @media (prefers-reduced-motion: reduce) { .sidebar, .sidebar * { transition-duration: 0s !important; transition-delay: 0s !important; } }
 
 /* right panel slides in like the sidebar rail */

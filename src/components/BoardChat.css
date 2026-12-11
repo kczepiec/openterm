@@ -43,3 +43,4 @@
 .bc-more { padding-left: 12px; font-size: 11px; color: var(--text-faint); }
 
 @media (prefers-reduced-motion: reduce) { .bc-box, .bc-st.running svg { animation: none; } }
+.bc-st.waiting { color: #e0b357; background: color-mix(in srgb, #eab308 14%, transparent); }

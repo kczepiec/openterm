@@ -1,0 +1,124 @@
+import { useEffect, useRef, useState } from "react";
+import { Check, FilePen, Plug, ShieldAlert, ShieldCheck, ShieldQuestion, SquareTerminal, X } from "lucide-react";
+import { useT } from "../i18n";
+import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
+import { isRefused } from "./approvalState";
+import "./ApprovalBox.css";
+
+const EDITS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+const LINES = 40;
+const str = (v: unknown) => (typeof v === "string" ? v : v === undefined ? "" : JSON.stringify(v, null, 2));
+
+/** What the agent asks to run, in a few readable lines. */
+function What({ item }: { item: ApprovalItem }) {
+  const t = useT();
+  const [all, setAll] = useState(false);
+  const i = item.input;
+  let text: string;
+  if (item.tool === "Bash") text = str(i.command);
+  else if (EDITS.includes(item.tool)) {
+    const parts = [str(i.file_path ?? i.notebook_path)];
+    if (i.old_string !== undefined) parts.push(`- ${str(i.old_string)}`, `+ ${str(i.new_string)}`);
+    else if (i.content !== undefined) parts.push(str(i.content));
+    else if (Array.isArray(i.edits)) parts.push(...i.edits.map((e: { old_string?: string; new_string?: string }) => `- ${e.old_string ?? ""}\n+ ${e.new_string ?? ""}`));
+    text = parts.join("\n");
+  } else {
+    const cmd = i.command ?? i.text;
+    text = typeof cmd === "string" ? cmd : str(i);
+  }
+  const lines = text.split("\n");
+  const long = lines.length > LINES;
+  return (
+    <>
+      <pre className="apv-code">{long && !all ? lines.slice(0, LINES).join("\n") : text}</pre>
+      {long && <button className="apv-more" onClick={() => setAll(!all)}>{all ? t("agents.apvLess") : t("agents.apvAll", { n: lines.length })}</button>}
+    </>
+  );
+}
+
+function title(item: ApprovalItem, t: ReturnType<typeof useT>) {
+  if (item.tool === "Bash") return { Icon: SquareTerminal, text: t("agents.apvRun") };
+  if (EDITS.includes(item.tool)) return { Icon: FilePen, text: t("agents.apvEdit") };
+  const [, server = "", tool = item.tool] = item.tool.split("__");
+  return { Icon: Plug, text: t("agents.apvTool", { server, tool }) };
+}
+
+/** An agent's question in its thread: allow once, always allow a pattern, or deny with a reason. */
+export function ApprovalBox({ item, chatId }: { item: ApprovalItem; chatId: string }) {
+  const t = useT();
+  const box = useRef<HTMLDivElement>(null);
+  const [mode, setMode] = useState<"ask" | "always" | "deny">("ask");
+  const [pattern, setPattern] = useState(item.suggest ?? "");
+  const [reason, setReason] = useState("");
+  const open = item.state === "pending";
+  const waitingSlot = open && isHeld(item.request);
+  const head = title(item, t);
+
+  useEffect(() => { if (open) box.current?.focus({ preventScroll: true }); }, [open]);
+
+  if (!open) {
+    const done = {
+      allowed: [Check, t("agents.apvAllowed")],
+      always: [ShieldCheck, t("agents.apvAlways", { pattern: item.suggest ?? "" })],
+      denied: [X, item.reason ? t("agents.apvDeniedWhy", { reason: item.reason }) : t("agents.apvDenied")],
+      stopped: [X, t("agents.apvStopped")],
+    }[item.state as "allowed" | "always" | "denied" | "stopped"];
+    const [Icon, label] = done as [typeof Check, string];
+    return (
+      <div className={`apv-done ${item.state}`}>
+        <Icon size={12} /><span className="apv-done-label">{label}</span>
+        <code>{str(item.input.command ?? item.input.file_path ?? item.tool).split("\n")[0]}</code>
+      </div>
+    );
+  }
+
+  const allow = () => answerApproval(chatId, item.request, "allowed");
+  const deny = () => answerApproval(chatId, item.request, "denied", { reason: reason.trim() || undefined });
+  const always = () => answerApproval(chatId, item.request, "always", { pattern: pattern.trim() });
+  const RiskIcon = item.risk === "high" ? ShieldAlert : ShieldQuestion;
+
+  return (
+    <div ref={box} className={`apv ${item.risk}`} tabIndex={-1} role="group" aria-label={head.text}
+      onKeyDown={(e) => {
+        if (mode !== "ask" || waitingSlot) return;
+        if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); allow(); }
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); deny(); }
+      }}>
+      <div className="apv-head">
+        <head.Icon size={13} /><span>{head.text}</span>
+        <span className={`apv-risk ${item.risk}`}><RiskIcon size={11} />{t(`agents.apvRisk_${item.risk}`)}
+          {item.reasons.length > 0 && ` · ${item.reasons.map((r) => t(`agents.apvWhy_${r.replace(/ /g, "_")}`)).join(", ")}`}</span>
+      </div>
+      <What item={item} />
+      {(item.cwd || item.host) && (
+        <div className="apv-where">
+          {item.cwd && <span>{t("agents.apvIn", { path: item.cwd.replace(/^\/Users\/[^/]+/, "~") })}</span>}
+          {item.host && <span className="apv-host">{t("agents.apvHost", { host: item.host })}</span>}
+        </div>
+      )}
+      {waitingSlot ? <div className="apv-note">{t("agents.apvSlot")}</div>
+        : mode === "always" ? (
+          <div className="apv-row">
+            <input className="apv-input mono" value={pattern} spellCheck={false} autoFocus onChange={(e) => setPattern(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && !isRefused(pattern.trim())) always(); if (e.key === "Escape") { e.stopPropagation(); setMode("ask"); } }} />
+            <button className="btn sm ghost" onClick={() => setMode("ask")}>{t("agents.apvBack")}</button>
+            <button className="btn sm primary" disabled={isRefused(pattern.trim())} onClick={always}>{t("agents.apvSave")}</button>
+          </div>
+        ) : mode === "deny" ? (
+          <div className="apv-row">
+            <input className="apv-input" value={reason} placeholder={t("agents.apvReasonPh")} autoFocus onChange={(e) => setReason(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") deny(); if (e.key === "Escape") { e.stopPropagation(); setMode("ask"); } }} />
+            <button className="btn sm ghost" onClick={() => setMode("ask")}>{t("agents.apvBack")}</button>
+            <button className="btn sm danger" onClick={deny}>{t("agents.apvDeny")}</button>
+          </div>
+        ) : (
+          <div className="apv-row">
+            <button className="btn sm ghost" onClick={() => setMode("deny")} title="Esc">{t("agents.apvDeny")}</button>
+            <span className="grow" />
+            {item.suggest && <button className="btn sm ghost" onClick={() => setMode("always")}>{t("agents.apvAlwaysBtn")}</button>}
+            <button className="btn sm primary" onClick={allow} title="Enter">{t("agents.apvOnce")}</button>
+          </div>
+        )}
+    </div>
+  );
+}

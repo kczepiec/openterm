@@ -1,0 +1,59 @@
+/* an agent's question in its thread: tones and shadows only, the risk as a tint */
+.apv { margin-left: 30px; max-width: min(620px, calc(100% - 30px)); display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
+  border-radius: 12px; outline: none; background: color-mix(in srgb, var(--accent) 7%, var(--s-raised)); box-shadow: var(--sh-2);
+  animation: bc-in .22s var(--ease-out, ease-out); }
+.apv.high { background: color-mix(in srgb, #ef4444 8%, var(--s-raised)); }
+.apv:focus-visible { box-shadow: var(--sh-2), 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+.apv-head { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 550; color: var(--text); }
+.apv-head > svg { flex: none; color: var(--text-dim); }
+.apv-risk { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 7px;
+  font-size: 11px; font-weight: 500; white-space: nowrap; color: var(--text-dim); background: var(--s-sunken); }
+.apv-risk.medium { color: #e0b357; background: color-mix(in srgb, #eab308 13%, transparent); }
+.apv-risk.high { color: #f87171; background: color-mix(in srgb, #ef4444 14%, transparent); }
+.apv-code { margin: 0; padding: 9px 11px; border-radius: 9px; max-height: 340px; overflow: auto; background: var(--s-sunken);
+  font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.apv-more { align-self: flex-start; padding: 0; font-size: 11.5px; color: var(--text-dim); background: none; }
+.apv-more:hover { color: var(--text); }
+.apv-where { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: var(--text-dim); }
+.apv-host { color: #e0b357; }
+.apv-note { font-size: 12px; color: var(--text-dim); }
+.apv-row { display: flex; align-items: center; gap: 8px; }
+.apv-row .grow { flex: 1; }
+.apv-row .btn.ghost { background: transparent; border-color: transparent; color: var(--text-dim); }
+.apv-row .btn.ghost:hover { color: var(--text); background: var(--bg-hover); }
+.apv-input { flex: 1; min-width: 0; height: 30px; padding: 0 10px; border: 0; border-radius: 8px; font-size: 12.5px; color: var(--text); background: var(--s-sunken); outline: none; }
+.apv-input.mono { font-family: var(--font-mono, ui-monospace, monospace); }
+.apv-input:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent); }
+
+/* an answered question collapses to one quiet line */
+.apv-done { margin-left: 30px; max-width: min(620px, calc(100% - 30px)); display: flex; align-items: center; gap: 7px; min-width: 0;
+  font-size: 11.5px; color: var(--text-dim); }
+.apv-done > svg { flex: none; }
+.apv-done.allowed > svg, .apv-done.always > svg { color: #4ade80; }
+.apv-done.denied > svg { color: #f87171; }
+.apv-done-label { flex: none; }
+.apv-done code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--text-faint); }
+
+/* the agent's permissions tab */
+.apm { display: flex; flex-direction: column; gap: 18px; padding: 4px 18px 18px; overflow: auto; }
+.apm h4 { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: var(--text-soft); }
+.apm-mode { padding: 10px 12px; border-radius: 10px; background: var(--s-raised); box-shadow: var(--sh-1); font-size: 12.5px; line-height: 1.5; color: var(--text-soft); }
+.apm-mode b { color: var(--text); font-weight: 600; }
+.apm-empty { font-size: 12px; color: var(--text-faint); }
+.apm-pats { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.apm-pats li { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 6px 0 10px; border-radius: 8px; background: var(--s-raised); }
+.apm-pats code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.apm-filter { display: flex; gap: 4px; margin-bottom: 8px; }
+.apm-filter button { height: 26px; padding: 0 10px; border-radius: 7px; font-size: 11.5px; color: var(--text-dim); background: transparent; }
+.apm-filter button.on { color: var(--text); background: var(--s-raised); box-shadow: var(--sh-1); }
+.apm-log { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.apm-log li { display: grid; grid-template-columns: auto 8px 1fr auto; align-items: center; gap: 8px; min-height: 28px; font-size: 12px; color: var(--text-soft); }
+.apm-log time { white-space: nowrap; font-size: 11px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.apm-log i { width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); }
+.apm-log i.medium { background: #eab308; }
+.apm-log i.high { background: #ef4444; }
+.apm-log code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+.apm-log .dec { font-size: 11px; color: var(--text-dim); }
+.apm-log .dec.denied, .apm-log .dec.stopped { color: #f87171; }
+
+@media (prefers-reduced-motion: reduce) { .apv { animation: none; } }

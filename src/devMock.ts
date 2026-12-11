@@ -6,7 +6,32 @@ let mockVault: { id: string; name: string; kind: string; username?: string; note
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 
+type MockAsk = { request: string; agentId: string; chatId: string; tool: string; input: Record<string, unknown>; risk: { level: string; reasons: string[]; host: string | null }; suggest: string | null; cwd: string | null };
+const mockAsked = new Map<string, MockAsk>();
+const mockAudit: Record<string, unknown>[] = [];
+
+/** Preview only: an agent's question, as board_mcp.rs sends it (risk guessed roughly). */
+function mockApproval(command: string, tool = "Bash") {
+  const chats = JSON.parse(localStorage.getItem("openterm.chats") ?? "[]") as { id: string; agentId?: string }[];
+  const chat = chats.find((c) => c.agentId) ?? chats[0];
+  if (!chat) return "no chat";
+  const high = /(^|[;&| ])(rm|sudo|dd|reboot)\b|--force|reset --hard/.test(command);
+  const host = /\bssh\s+(?:-\S+\s+)*(?:\S+@)?([\w.-]+)/.exec(command)?.[1] ?? null;
+  const reasons = [...(/\brm\b/.test(command) ? ["deletes files"] : []), ...(host ? ["remote host"] : []), ...(/git push/.test(command) && !high ? ["pushes code"] : [])];
+  const first = command.trim().split(/\s+/);
+  const ask: MockAsk = {
+    request: crypto.randomUUID(), agentId: chat.agentId ?? "", chatId: chat.id, tool, input: tool === "Bash" ? { command } : { file_path: command, old_string: "a", new_string: "b" },
+    risk: { level: high ? "high" : host || reasons.length ? "medium" : "low", reasons, host },
+    suggest: high || host || /[;&|]/.test(command) ? null : tool === "Bash" ? `Bash(${["git", "npm", "docker"].includes(first[0]) && first[1] ? first.slice(0, 2).join(" ") : first[0]}:*)` : tool,
+    cwd: "/Users/demo/Projects/openterm",
+  };
+  mockAsked.set(ask.request, ask);
+  void emit("approval-request", ask);
+  return ask.request;
+}
+
 export function installDevMock() {
+  (window as unknown as { __approval: typeof mockApproval }).__approval = mockApproval;
   // ?shot: skip onboarding so a fresh headless browser lands on the main view (README screenshots)
   if (location.search.includes("shot")) localStorage.setItem("openterm.onboarded", "true");
   mockWindows("main");
@@ -151,6 +176,13 @@ case "providers_list": return [
       ];
       case "ssh_conns_get": return JSON.parse(localStorage.getItem("openterm.mock.ssh") ?? "[]");
       case "ssh_conns_set": localStorage.setItem("openterm.mock.ssh", JSON.stringify(a.conns)); return null;
+      case "approval_reply": {
+        const q = mockAsked.get(a.request as string);
+        mockAsked.delete(a.request as string);
+        if (q) mockAudit.unshift({ at: Math.floor(Date.now() / 1000), agent_id: q.agentId, agent: "", chat_id: q.chatId, tool: q.tool, input: q.input, risk: q.risk.level, decision: a.decision, reason: a.reason ?? null });
+        return null;
+      }
+      case "agent_audit_read": return mockAudit.filter((e) => !a.agentId || e.agent_id === a.agentId);
       case "mcp_status": case "mcp_configure":
         return { enabled: !!a.enabled, running: !!a.enabled, port: 47200, token: "openterm_demo", url: "http://127.0.0.1:47200/mcp", error: null };
       default: return null;

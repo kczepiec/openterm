@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ConnectorsTab, useConnectors } from "./AgentConnectors";
+import { AgentPermissions } from "./AgentPermissions";
 import { Archive, ArchiveRestore, Dices, Plug, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
   Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu, X, ShieldQuestion } from "lucide-react";
 import { locale, useT } from "../i18n";
@@ -15,9 +16,9 @@ import {
 } from "./agentChat";
 import "./AgentsView.css";
 
-const TAB_LABEL = { tasks: "agents.tabTasks", routines: "agents.tabRoutines", memory: "agents.tabMemory", skills: "agents.tabSkills", connectors: "agents.tabConnectors", profile: "agents.tabProfile" } as const;
+const TAB_LABEL = { tasks: "agents.tabTasks", routines: "agents.tabRoutines", memory: "agents.tabMemory", skills: "agents.tabSkills", connectors: "agents.tabConnectors", permissions: "agents.tabPermissions", profile: "agents.tabProfile" } as const;
 
-type Tab = "tasks" | "routines" | "memory" | "skills" | "connectors" | "profile";
+type Tab = "tasks" | "routines" | "memory" | "skills" | "connectors" | "permissions" | "profile";
 type Props = { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void };
 
 const STATUS_ICON = { waiting: ShieldQuestion, running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
@@ -107,6 +108,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
                   ["memory", Brain, t("agents.tabMemory"), 0],
                   ["skills", Puzzle, t("agents.tabSkills"), library.filter((s) => agent.skills?.includes(s.slug)).length],
                   ["connectors", Plug, t("agents.tabConnectors"), servers.filter((s) => agent.mcp?.includes(s.id)).length],
+                  ["permissions", ShieldCheck, t("agents.tabPermissions"), (agent.allow ?? []).length],
                   ["profile", Settings2, t("agents.tabProfile"), 0],
                 ] as const).map(([id, Icon, label, n]) => (
                   <button key={id} className={`icon-btn ghost agv-tool${tab === id ? " on" : ""}`} title={label} aria-label={label} aria-pressed={tab === id}
@@ -130,6 +132,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
                 {shown === "routines" && <RoutinesTab agent={agent} />}
                 {shown === "memory" && <MemoryTab key={agent.id} agent={agent} />}
                 {shown === "connectors" && <ConnectorsTab agent={agent} agents={agents} />}
+                {shown === "permissions" && <AgentPermissions agent={agent} />}
                 {shown === "skills" && <SkillsTab agent={agent} library={library} agents={agents} />}
                 {shown === "profile" && <ProfileTab key={agent.id} agent={agent} projects={projects} onDeleted={() => { setTab(null); pick(agents.find((a) => a.id !== agent.id)?.id ?? ""); }} />}
               </div>

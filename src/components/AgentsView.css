@@ -37,6 +37,7 @@
 .ag-state.running { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .ag-state.running svg { animation: ag-spin 1.1s linear infinite; }
 .ag-state.done { color: var(--green); background: color-mix(in srgb, var(--green) 13%, transparent); }
+.ag-state.waiting { color: #e0b357; background: color-mix(in srgb, #eab308 14%, transparent); }
 .ag-state.failed { color: var(--red, #f87171); background: color-mix(in srgb, var(--red, #f87171) 13%, transparent); }
 @keyframes ag-spin { to { transform: rotate(360deg); } }
 

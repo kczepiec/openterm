@@ -27,6 +27,7 @@ import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Dec
 import { boardUpdate, memoryBlock, searchMemories, WORK_RULES } from "./agentPrompt";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
+import { findProposal, proposalItem, proposedAgent, type AgentProposalItem } from "./agentProposal";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -41,6 +42,7 @@ export type ChatItem =
   /** Old board notes, kept so threads saved before card items still show them. */
   | { role: "board"; text: string }
   | CardItem
+  | AgentProposalItem
   | ApprovalItem
   | FlowItem
   /** A Command or Condition node's result in a flow run. */
@@ -73,6 +75,8 @@ export type ApprovalItem = {
 };
 
 /** A board card in the chat. "propose" waits for the user: with `state` it was added or skipped. */
+export type { AgentProposalItem };
+
 export type CardItem = {
   role: "card";
   act: "propose" | "take" | "move";
@@ -391,7 +395,7 @@ function drain(agentId: string) {
   for (const h of held.filter((x) => chats.find((c) => c.id === x.chatId)?.agentId === agentId)) {
     if (busyTasks(agentId) >= TASK_LIMIT) return;
     held = held.filter((x) => x !== h);
-    sendAnswer(h.chatId, h.request, h.decision, h.reason);
+    sendAnswer(h.chatId, h.request, h.decision, h.reason, h.pattern);
   }
   const waiting = chats.filter((c) => c.agentId === agentId && c.pending !== undefined).sort((a, b) => a.updated - b.updated);
   for (const c of waiting) {
@@ -581,20 +585,22 @@ function applyBoard(agentId: string | undefined, text: string, project?: string,
 // Claude asks before anything off its allow list (board_mcp.rs `approve`); the question shows in the
 // thread and the user's answer goes back with approval_reply.
 
-type Held = { chatId: string; request: string; decision: Decision; reason?: string };
+type Held = { chatId: string; request: string; decision: Decision; reason?: string; pattern?: string };
 /** Answers to task threads that found no free slot; drain() sends them when one frees. */
 let held: Held[] = [];
 
-function sendAnswer(chatId: string, request: string, decision: Decision, reason?: string) {
-  void invoke("approval_reply", { request, decision, reason: reason ?? null });
+/** `pattern`: the "Always allow" pattern just saved; Claude applies it for the rest of the turn too. */
+function sendAnswer(chatId: string, request: string, decision: Decision, reason?: string, pattern?: string) {
+  void invoke("approval_reply", { request, decision, reason: reason ?? null, pattern: pattern ?? null });
   chats = applyAnswer(chats, chatId, request, decision, reason);
   commit();
 }
 
 /** The user answers a question; "always" also saves `pattern` (on the agent, or the chat). */
 export function answerApproval(chatId: string, request: string, decision: Decision, opts: { reason?: string; pattern?: string } = {}) {
-  if (decision === "always" && opts.pattern) {
-    const saved = saveAllow(agents, chats, chatId, opts.pattern);
+  const pattern = decision === "always" ? opts.pattern : undefined;
+  if (pattern) {
+    const saved = saveAllow(agents, chats, chatId, pattern);
     if (!saved) return;
     agents = saved.agents;
     chats = saved.chats;
@@ -602,11 +608,11 @@ export function answerApproval(chatId: string, request: string, decision: Decisi
   const chat = chats.find((c) => c.id === chatId);
   // a task thread that gave its slot away while waiting takes one back before it goes on
   if (chat?.task && chat.agentId && decision !== "denied" && busyTasks(chat.agentId) >= TASK_LIMIT) {
-    held = [...held.filter((h) => h.request !== request), { chatId, request, decision, reason: opts.reason }];
+    held = [...held.filter((h) => h.request !== request), { chatId, request, decision, reason: opts.reason, pattern }];
     commit();
     return;
   }
-  sendAnswer(chatId, request, decision, opts.reason);
+  sendAnswer(chatId, request, decision, opts.reason, pattern);
 }
 
 /** Whether an answer waits for a free slot. */
@@ -668,7 +674,7 @@ function cardLine(c: Card, me: string): string {
   return `[${c.id}] ${c.title} (${COLUMN_NAME[c.column]}, for ${who}${proj}${c.jira ? `, Jira ${c.jira.key}` : ""})`;
 }
 
-function boardTool(agentId: string, chatId: string, name: string, args: Record<string, unknown>): string {
+function boardTool(agentId: string, chatId: string, name: string, args: Record<string, unknown>, request: string = crypto.randomUUID()): string {
   const str = (k: string) => (typeof args[k] === "string" ? (args[k] as string).trim() : "");
   if (!agentId) throw new Error("Board tools need an agent.");
   if (!agents.some((a) => a.id === agentId)) throw new Error("This agent no longer exists.");
@@ -693,6 +699,12 @@ function boardTool(agentId: string, chatId: string, name: string, args: Record<s
       push(chatId, { role: "card", act: "propose", title, body: str("description") || undefined, agentId: target?.id, project: chat?.cwd || undefined });
       return `Proposed "${title}" to the user. It shows in this chat with Add and Skip, and goes on the board when they add it.`;
     }
+    case "agent_propose": {
+      const item = proposalItem(args, library, request);
+      if (typeof item === "string") throw new Error(item);
+      push(chatId, item);
+      return `Proposed the agent "${item.name}" to the user. It shows in this chat with Add and Skip; nothing is created until they add it.`;
+    }
     case "board_take_card": {
       const card = cards.find((c) => c.id === str("id"));
       if (!card) throw new Error(`No card ${str("id")}; call board_list for the ids.`);
@@ -715,10 +727,12 @@ function boardTool(agentId: string, chatId: string, name: string, args: Record<s
 
 /** Answers board tool calls from agent turns. App starts it once. */
 export function startBoardTools() {
-  const un = listen<{ request: string; agentId: string; chatId: string; name: string; args: Record<string, unknown> }>("board-tool", (e) => {
+  const un = listen<{ request: string; agentId: string; chatId: string; name: string; args: Record<string, unknown> }>("board-tool", async (e) => {
     const { request, agentId, chatId, name, args } = e.payload;
+    // a proposal keeps only skills the user has: check against the library as it is now
+    if (name === "agent_propose") await loadSkills();
     let ok = true, text: string;
-    try { text = boardTool(agentId, chatId, name, args ?? {}); } catch (err) { ok = false; text = err instanceof Error ? err.message : String(err); }
+    try { text = boardTool(agentId, chatId, name, args ?? {}, request); } catch (err) { ok = false; text = err instanceof Error ? err.message : String(err); }
     void invoke("board_tool_reply", { request, ok, text });
   });
   return () => { void un.then((f) => f()); };
@@ -731,6 +745,23 @@ export function answerProposal(chatId: string, index: number, add: boolean) {
   if (!chat || it?.role !== "card" || it.act !== "propose" || it.state) return;
   const cardId = add ? addCard({ title: it.title, body: it.body, agentId: it.agentId, project: it.project, by: chat.agentId }) ?? undefined : undefined;
   update(chatId, (c) => ({ ...c, items: c.items.map((x, i) => (i === index ? { ...it, state: add ? "added" : "skipped", cardId } : x)) }));
+}
+
+/** The user answers an agent proposed in a chat: Add creates it the way a new agent is made in the
+ *  Agents view (blankAgent + saveAgent), Skip drops it. */
+export function answerAgentProposal(chatId: string, id: string, add: boolean) {
+  const chat = chats.find((c) => c.id === chatId);
+  const index = chat ? findProposal(chat.items, id) : -1;
+  const it = chat?.items[index];
+  if (!chat || it?.role !== "agent-proposal" || it.state) return;
+  let agentId: string | undefined;
+  if (add) {
+    const by = agents.find((a) => a.id === chat.agentId);
+    const a = proposedAgent(it, blankAgent(it.name, by?.cwd ?? "", COLORS[agents.length % COLORS.length]), library);
+    saveAgent(a);
+    agentId = a.id;
+  }
+  update(chatId, (c) => ({ ...c, items: c.items.map((x) => (x.role === "agent-proposal" && x.id === id ? { ...it, state: add ? "added" : "skipped", agentId } : x)) }));
 }
 
 /** The agent's system instructions: who it is, its rules and what it remembers. `remember`: told how
@@ -755,8 +786,11 @@ function systemPrompt(a: Agent, team = false, remember = !team): string {
     ].join(" "));
   }
   parts.push(boardPrompt(team));
+  parts.push(AGENT_PROPOSE_RULE);
   return parts.join("\n\n");
 }
+
+export const AGENT_PROPOSE_RULE = "To create OpenTerm agents, propose each one with the agent_propose tool; the user adds it from this chat. Do not write .claude/agents files for that: those are Claude Code subagents, not OpenTerm agents.";
 
 const REMEMBER = /<remember>([\s\S]*?)<\/remember>/g;
 const FORGET = /<forget>([\s\S]*?)<\/forget>/g;

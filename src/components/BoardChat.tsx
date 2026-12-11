@@ -1,7 +1,8 @@
-import { Check, CircleCheck, CircleDashed, CircleX, Folder, Loader2, MoveRight, Pin, Plus, SquareKanban, X, ShieldQuestion } from "lucide-react";
+import { useState } from "react";
+import { Bot, Check, ChevronDown, CircleCheck, CircleDashed, CircleX, Folder, Loader2, MoveRight, Pin, Plus, ShieldCheck, SquareKanban, Wand2, X, ShieldQuestion } from "lucide-react";
 import { useT } from "../i18n";
-import { AgentAvatar } from "./AgentsChat";
-import { answerProposal, threadStatus, useAgents, type Agent, type Card, type CardItem, type Chat } from "./agentChat";
+import { AgentAvatar, MODES } from "./AgentsChat";
+import { answerAgentProposal, answerProposal, threadStatus, useAgents, type Agent, type AgentProposalItem, type Card, type CardItem, type Chat } from "./agentChat";
 import "./BoardChat.css";
 
 const STATUS_ICON = { waiting: ShieldQuestion, running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
@@ -52,6 +53,56 @@ export function CardBox({ item, chatId, index }: { item: CardItem; chatId: strin
           <span className="bc-q">{t("board.chatAsk")}</span>
           <button className="btn sm ghost" onClick={() => answerProposal(chatId, index, false)}>{t("board.chatSkip")}</button>
           <button className="btn sm primary" onClick={() => answerProposal(chatId, index, true)}><Plus size={13} />{t("board.chatAdd")}</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Lines of a proposed agent's instructions shown before "Show all". */
+const FOLDED_LINES = 3;
+
+/** An agent an agent proposes (agent_propose): nothing exists until the user adds it. Same box as a card proposal. */
+export function AgentProposalBox({ item, chatId }: { item: AgentProposalItem; chatId: string }) {
+  const t = useT();
+  const { agents, library } = useAgents();
+  const [open, setOpen] = useState(false);
+  const pending = !item.state;
+  const skipped = item.state === "skipped";
+  const made = item.agentId ? agents.find((a) => a.id === item.agentId) : undefined;
+  const head = item.state === "added" ? { icon: <Check size={12} />, text: t("board.agentAdded") }
+    : skipped ? { icon: <X size={12} />, text: t("board.chatSkipped") }
+    : { icon: <Bot size={12} />, text: t("board.agentProposes") };
+  const lines = item.instructions.split("\n");
+  const long = lines.length > FOLDED_LINES || item.instructions.length > 280;
+  const mode = MODES.find((m) => m.id === item.mode);
+  const skills = (item.skills ?? []).map((s) => library.find((x) => x.slug === s)?.name ?? s);
+  return (
+    <div className={`bc-box${pending ? " ask" : ""}${skipped ? " off" : ""}`}>
+      <div className="bc-head">{head.icon}<span>{head.text}</span></div>
+      <div className="bc-title bc-agent-name">{made && <AgentAvatar agent={made} size={18} />}{item.name}</div>
+      {item.description && <div className="bc-body">{item.description}</div>}
+      {!skipped && (
+        <span className="bc-facts">
+          <span className="bc-fact"><ShieldCheck size={11} />{mode ? t(mode.label) : item.mode}</span>
+          {skills.map((s) => <span key={s} className="bc-fact"><Wand2 size={11} />{s}</span>)}
+        </span>
+      )}
+      {!skipped && (item.instructions
+        ? <div className="bc-instr">
+            <div className={`bc-instr-text${open ? "" : " folded"}`}>{item.instructions}</div>
+            {long && (
+              <button className="bc-instr-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+                <ChevronDown size={12} className={open ? "up" : ""} />{t(open ? "board.agentLess" : "board.agentMore")}
+              </button>
+            )}
+          </div>
+        : <span className="bc-gone">{t("board.agentNoInstructions")}</span>)}
+      {pending && (
+        <div className="bc-ask">
+          <span className="bc-q">{t("board.agentAsk")}</span>
+          <button className="btn sm ghost" onClick={() => answerAgentProposal(chatId, item.id, false)}>{t("board.chatSkip")}</button>
+          <button className="btn sm primary" onClick={() => answerAgentProposal(chatId, item.id, true)}><Plus size={13} />{t("board.chatAdd")}</button>
         </div>
       )}
     </div>

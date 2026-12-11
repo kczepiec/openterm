@@ -40,11 +40,16 @@ const TEAM_MAX_ASKS: u32 = 12;
 /// Longest reply handed back to the orchestrator, in characters.
 const ANSWER_MAX_CHARS: usize = 8_000;
 
-/// An approval question waiting for the user; `tx` gets the decision and the reason.
+/// The user's answer to an approval question: decision, reason, and the "Always allow" pattern saved.
+type Answer = (String, Option<String>, Option<String>);
+
+/// An approval question waiting for the user; `tx` gets the answer.
 pub struct Pending {
     token: String,
     chat_id: String,
-    tx: oneshot::Sender<(String, Option<String>)>,
+    /// The tool the question is about: a saved pattern only becomes a session rule for this tool.
+    tool: String,
+    tx: oneshot::Sender<Answer>,
 }
 
 /// Who a turn's token speaks for.
@@ -127,7 +132,7 @@ fn drop_pending_for(token: &str, map: &mut HashMap<String, Pending>) -> Vec<Stri
     let ids: Vec<String> = map.iter().filter(|(_, p)| p.token == token).map(|(r, _)| r.clone()).collect();
     for id in &ids {
         if let Some(p) = map.remove(id) {
-            let _ = p.tx.send(("stopped".into(), None));
+            let _ = p.tx.send(("stopped".into(), None, None));
         }
     }
     ids
@@ -138,7 +143,7 @@ fn drop_all(map: &mut HashMap<String, Pending>) -> Vec<String> {
     let ids: Vec<String> = map.keys().cloned().collect();
     for id in &ids {
         if let Some(p) = map.remove(id) {
-            let _ = p.tx.send(("stopped".into(), None));
+            let _ = p.tx.send(("stopped".into(), None, None));
         }
     }
     ids
@@ -198,13 +203,39 @@ impl<F: FnOnce(&str)> Drop for LogOnDrop<F> {
 
 /// The board tools an agent may call without asking; never `approve`, which only the CLI calls.
 pub fn allowed_tools() -> Vec<String> {
-    ["board_list", "board_add_card", "board_take_card", "board_move_card", "memory_search"].iter().map(|t| format!("mcp__{NAME}__{t}")).collect()
+    ["board_list", "board_add_card", "board_take_card", "board_move_card", "memory_search", "agent_propose"].iter().map(|t| format!("mcp__{NAME}__{t}")).collect()
+}
+
+/// A saved "Always allow" pattern as a Claude Code permission rule, or None when OpenTerm would not
+/// save it (`approval::valid_pattern`): then nothing is widened.
+fn pattern_rule(p: &str) -> Option<Value> {
+    if !crate::approval::valid_pattern(p) {
+        return None;
+    }
+    Some(match p.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) {
+        Some(content) => json!({ "toolName": "Bash", "ruleContent": content }),
+        None => json!({ "toolName": p }),
+    })
+}
+
+/// The pattern sent with an answer, kept only when its rule is for the tool the question is about:
+/// an answer to a Write question can't add a Bash rule.
+fn pattern_for(tool: &str, pattern: Option<String>) -> Option<String> {
+    pattern.filter(|p| pattern_rule(p).is_some_and(|r| r["toolName"] == tool))
 }
 
 /// The prompt tool's answer as Claude reads it: one JSON text, the input passed back unchanged.
-fn approve_answer(decision: &str, input: &Value, reason: Option<&str>) -> String {
+/// "always" with a valid pattern also adds it as a session rule, so Claude's own matcher applies it
+/// for the rest of the turn (later turns get it through `--allowedTools`).
+fn approve_answer(decision: &str, input: &Value, reason: Option<&str>, pattern: Option<&str>) -> String {
     let v = match decision {
-        "allowed" | "always" => json!({ "behavior": "allow", "updatedInput": input }),
+        "always" => match pattern.and_then(pattern_rule) {
+            Some(rule) => json!({ "behavior": "allow", "updatedInput": input, "updatedPermissions": [
+                { "type": "addRules", "rules": [rule], "behavior": "allow", "destination": "session" }
+            ] }),
+            None => json!({ "behavior": "allow", "updatedInput": input }),
+        },
+        "allowed" => json!({ "behavior": "allow", "updatedInput": input }),
         "stopped" => json!({ "behavior": "deny", "message": "Stopped." }),
         _ => json!({ "behavior": "deny", "message": match reason.map(str::trim).filter(|r| !r.is_empty()) {
             Some(r) => format!("The user denied this: {r}"),
@@ -214,11 +245,12 @@ fn approve_answer(decision: &str, input: &Value, reason: Option<&str>) -> String
     v.to_string()
 }
 
-/// The user's answer to an `approval-request`: allowed, always or denied.
+/// The user's answer to an `approval-request`: allowed, always or denied. `pattern` is the
+/// "Always allow" pattern the page saved; it is checked again in `approve_answer`.
 #[tauri::command]
-pub fn approval_reply(app: AppHandle, request: String, decision: String, reason: Option<String>) {
+pub fn approval_reply(app: AppHandle, request: String, decision: String, reason: Option<String>, pattern: Option<String>) {
     if let Some(p) = app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&request) {
-        let _ = p.tx.send((decision, reason));
+        let _ = p.tx.send((decision, reason, pattern_for(&p.tool, pattern)));
     }
 }
 
@@ -303,6 +335,14 @@ fn tools(team: bool) -> Value {
           json!({ "query": { "type": "string", "description": "Words to look for" } }), &["query"]),
         t("board_move_card", "Moves a card to another column: review when the user should check it, done when nothing is left.",
           json!({ "id": { "type": "string" }, "column": { "type": "string", "enum": ["todo", "doing", "review", "done"] } }), &["id", "column"]),
+        t("agent_propose", "Proposes a new OpenTerm agent. The user sees it in this chat and adds it or skips it; nothing is created until they add it, so tell them you proposed it. Use it when the user asks you to create or set up agents. Do not write .claude/agents files to create OpenTerm agents: those are Claude Code subagents, not OpenTerm agents.",
+          json!({
+              "name": { "type": "string", "description": format!("Short name, at most {PROPOSE_NAME} characters") },
+              "description": { "type": "string", "description": format!("What the agent is for, at most {PROPOSE_DESCRIPTION} characters") },
+              "instructions": { "type": "string", "description": format!("The agent's role and rules: its system instructions, at most {PROPOSE_INSTRUCTIONS} characters") },
+              "mode": { "type": "string", "enum": PROPOSE_MODES, "description": "How it asks before acting: default asks before edits and commands, acceptEdits edits files without asking, plan only plans. Leave out for default." },
+              "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of the user's skills to attach; unknown names are dropped" },
+          }), &["name"]),
     ]);
     if team {
         list.as_array_mut().unwrap().push(t("team_ask", &format!("Asks one member of your team to do a task and waits for the reply. Each member can be asked at most as many times as the team's round limit, and the whole team at most {TEAM_MAX_ASKS} times per user message."),
@@ -330,6 +370,15 @@ async fn dispatch(app: &AppHandle, run: &BoardRun, token: &str, msg: Value) -> O
             if name == "approve" {
                 // exactly one text block and no structuredContent, or Claude refuses the answer
                 json!({ "content": [{ "type": "text", "text": approve(app, run, token, &args).await }] })
+            } else if name == "agent_propose" {
+                let (text, is_error) = match agent_proposal(&args) {
+                    Ok(p) => match ask_page(app, run, &name, p.args).await {
+                        Ok(t) => (match p.note { Some(n) => format!("{t} {n}"), None => t }, false),
+                        Err(e) => (e, true),
+                    },
+                    Err(e) => (e, true),
+                };
+                json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
             } else if name == "team_ask" {
                 let (text, is_error) = match team_ask(app, run, token, &args).await {
                     Ok(t) => (t, false),
@@ -357,7 +406,7 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     let suggest = crate::approval::suggest_pattern(&tool, &input, &risk);
     let request = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
-    app.state::<BoardMcpState>().approvals.lock().unwrap().insert(request.clone(), Pending { token: token.into(), chat_id: run.chat_id.clone(), tx });
+    app.state::<BoardMcpState>().approvals.lock().unwrap().insert(request.clone(), Pending { token: token.into(), chat_id: run.chat_id.clone(), tool: tool.clone(), tx });
     let sent = app.emit("approval-request", json!({
         "request": request, "agentId": run.agent_id, "chatId": run.chat_id, "tool": tool, "input": input,
         "risk": risk, "suggest": suggest, "cwd": run.cwd,
@@ -381,13 +430,13 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
             });
         })
     };
-    let (decision, reason) = match sent {
-        Ok(()) => rx.await.unwrap_or(("stopped".into(), None)),
-        Err(_) => ("stopped".into(), None),
+    let (decision, reason, pattern) = match sent {
+        Ok(()) => rx.await.unwrap_or(("stopped".into(), None, None)),
+        Err(_) => ("stopped".into(), None, None),
     };
     *logged_reason.lock().unwrap() = reason.clone();
     log.finish(&decision);
-    approve_answer(&decision, &input, reason.as_deref())
+    approve_answer(&decision, &input, reason.as_deref(), pattern.as_deref())
 }
 
 /// An orchestrator's question to a team member: shown to the page, which runs the member and sends
@@ -432,8 +481,62 @@ fn refused(run: &BoardRun, name: &str) -> Option<String> {
     (run.group && name == "board_take_card").then(|| "Cards can't be taken here: a card starts a task that edits files outside this conversation. Propose or move cards instead.".to_string())
 }
 
+const PROPOSE_NAME: usize = 60;
+const PROPOSE_DESCRIPTION: usize = 200;
+const PROPOSE_INSTRUCTIONS: usize = 8_000;
+const PROPOSE_SKILLS: usize = 20;
+/// The modes a proposed agent may get: all of them ask the user (or only plan). Never `bypassPermissions`.
+const PROPOSE_MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
+
+/// An `agent_propose` call, checked: the arguments the page gets, and a note for the agent when
+/// something it asked for was changed.
+#[derive(Debug)]
+struct Proposal {
+    args: Value,
+    note: Option<String>,
+}
+
+/// Checks and cuts an `agent_propose` call: a name is required; lengths are cut; a mode outside
+/// `PROPOSE_MODES` falls back to "default" (the agent is told); skills are plain names. The page
+/// checks again and keeps only skills the user has.
+fn agent_proposal(args: &Value) -> Result<Proposal, String> {
+    let text = |k: &str, max: usize, lines: bool| -> String {
+        let s = args.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let s: String = if lines {
+            s.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+        } else {
+            s.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect()
+        };
+        s.trim().chars().take(max).collect::<String>().trim_end().to_string()
+    };
+    let name = text("name", PROPOSE_NAME, false);
+    if name.is_empty() {
+        return Err("An agent needs a name.".into());
+    }
+    let asked = args.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let (mode, note) = match asked {
+        "" => ("default", None),
+        m if PROPOSE_MODES.contains(&m) => (m, None),
+        m => ("default", Some(format!("Mode \"{}\" is not offered for proposed agents; it gets \"default\" (asks before edits and commands).", m.chars().take(40).collect::<String>()))),
+    };
+    let skills: Vec<String> = args.get("skills").and_then(|v| v.as_array()).map(|a| {
+        a.iter().filter_map(|v| v.as_str()).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(80).collect::<String>())
+            .filter(|s| !s.is_empty()).take(PROPOSE_SKILLS).collect()
+    }).unwrap_or_default();
+    Ok(Proposal {
+        args: json!({
+            "name": name,
+            "description": text("description", PROPOSE_DESCRIPTION, false),
+            "instructions": text("instructions", PROPOSE_INSTRUCTIONS, true),
+            "mode": mode,
+            "skills": skills,
+        }),
+        note,
+    })
+}
+
 async fn ask_page(app: &AppHandle, run: &BoardRun, name: &str, args: Value) -> Result<String, String> {
-    if !matches!(name, "board_list" | "board_add_card" | "board_take_card" | "board_move_card" | "memory_search") {
+    if !matches!(name, "board_list" | "board_add_card" | "board_take_card" | "board_move_card" | "memory_search" | "agent_propose") {
         return Err(format!("unknown tool: {name}"));
     }
     if let Some(why) = refused(run, name) {
@@ -460,23 +563,68 @@ mod tests {
     #[test]
     fn answers() {
         let input = json!({ "command": "ls", "n": 1 });
-        let a: Value = serde_json::from_str(&approve_answer("allowed", &input, None)).unwrap();
+        let a: Value = serde_json::from_str(&approve_answer("allowed", &input, None, None)).unwrap();
         assert_eq!(a, json!({ "behavior": "allow", "updatedInput": input }));
-        let a: Value = serde_json::from_str(&approve_answer("always", &input, None)).unwrap();
+        let a: Value = serde_json::from_str(&approve_answer("always", &input, None, None)).unwrap();
         assert_eq!(a["behavior"], "allow");
-        let d: Value = serde_json::from_str(&approve_answer("denied", &input, None)).unwrap();
+        let d: Value = serde_json::from_str(&approve_answer("denied", &input, None, None)).unwrap();
         assert_eq!(d, json!({ "behavior": "deny", "message": "The user denied this." }));
-        let d: Value = serde_json::from_str(&approve_answer("denied", &input, Some("not on prod"))).unwrap();
+        let d: Value = serde_json::from_str(&approve_answer("denied", &input, Some("not on prod"), None)).unwrap();
         assert_eq!(d["message"], "The user denied this: not on prod");
-        let s: Value = serde_json::from_str(&approve_answer("stopped", &input, None)).unwrap();
+        let s: Value = serde_json::from_str(&approve_answer("stopped", &input, None, None)).unwrap();
         assert_eq!(s, json!({ "behavior": "deny", "message": "Stopped." }));
+    }
+
+    #[test]
+    fn pattern_rules() {
+        assert_eq!(pattern_rule("Bash(git push:*)"), Some(json!({ "toolName": "Bash", "ruleContent": "git push:*" })));
+        assert_eq!(pattern_rule("Write"), Some(json!({ "toolName": "Write" })));
+        assert_eq!(pattern_rule("mcp__srv__do_thing"), Some(json!({ "toolName": "mcp__srv__do_thing" })));
+        assert_eq!(pattern_rule("Bash(rm:*)"), None);
+        assert_eq!(pattern_rule("Bash(git push:*)\nBash(rm:*)"), None);
+        assert_eq!(pattern_rule("Write\n"), None);
+        assert_eq!(pattern_rule("Bash(*)"), None);
+        assert_eq!(pattern_rule("anything"), None);
+        assert_eq!(pattern_rule(""), None);
+    }
+
+    #[test]
+    fn the_pattern_must_fit_the_request() {
+        assert_eq!(pattern_for("Write", Some("Write".into())), Some("Write".into()));
+        assert_eq!(pattern_for("Bash", Some("Bash(npm test:*)".into())), Some("Bash(npm test:*)".into()));
+        assert_eq!(pattern_for("mcp__s__t", Some("mcp__s__t".into())), Some("mcp__s__t".into()));
+        // a Write question answered with a Bash rule, or another tool's rule: no session rule
+        assert_eq!(pattern_for("Write", Some("Bash(npm:*)".into())), None);
+        assert_eq!(pattern_for("Bash", Some("Write".into())), None);
+        assert_eq!(pattern_for("mcp__s__t", Some("mcp__s__other".into())), None);
+        assert_eq!(pattern_for("Write", Some("Bash(rm:*)".into())), None);
+        assert_eq!(pattern_for("Write", None), None);
+    }
+
+    #[test]
+    fn always_carries_the_session_rule() {
+        let input = json!({ "file_path": "a.txt" });
+        let a: Value = serde_json::from_str(&approve_answer("always", &input, None, Some("Write"))).unwrap();
+        assert_eq!(a, json!({ "behavior": "allow", "updatedInput": input, "updatedPermissions": [
+            { "type": "addRules", "rules": [{ "toolName": "Write" }], "behavior": "allow", "destination": "session" }
+        ] }));
+        // an invalid or missing pattern never widens anything: a plain allow
+        for p in [None, Some("Bash(rm:*)"), Some("nonsense")] {
+            let a: Value = serde_json::from_str(&approve_answer("always", &input, None, p)).unwrap();
+            assert_eq!(a, json!({ "behavior": "allow", "updatedInput": input }), "{p:?}");
+        }
+        // only "always" adds a rule
+        let a: Value = serde_json::from_str(&approve_answer("allowed", &input, None, Some("Write"))).unwrap();
+        assert!(a.get("updatedPermissions").is_none());
+        let d: Value = serde_json::from_str(&approve_answer("denied", &input, None, Some("Write"))).unwrap();
+        assert_eq!(d["behavior"], "deny");
     }
 
     #[test]
     fn startup_answers_every_open_question() {
         let mut map = HashMap::new();
         let (tx, mut rx) = oneshot::channel();
-        map.insert("r".to_string(), Pending { token: "t".into(), chat_id: "c".into(), tx });
+        map.insert("r".to_string(), Pending { token: "t".into(), chat_id: "c".into(), tool: "Bash".into(), tx });
         assert_eq!(drop_all(&mut map), vec!["r".to_string()]);
         assert!(map.is_empty());
         assert_eq!(rx.try_recv().unwrap().0, "stopped");
@@ -506,7 +654,7 @@ mod tests {
         for (req, tok) in [("r1", "t1"), ("r2", "t2"), ("r3", "t1")] {
             let (tx, rx) = oneshot::channel();
             rxs.push(rx);
-            map.insert(req.to_string(), Pending { token: tok.into(), chat_id: "c".into(), tx });
+            map.insert(req.to_string(), Pending { token: tok.into(), chat_id: "c".into(), tool: "Bash".into(), tx });
         }
         let mut gone = drop_pending_for("t1", &mut map);
         gone.sort();
@@ -549,6 +697,41 @@ mod tests {
         assert!(err.starts_with("Cards can't be taken here") && !err.contains("team"), "{err}");
         assert!(refused(&run(true), "board_list").is_none());
         assert!(refused(&run(false), "board_take_card").is_none());
+    }
+
+    #[test]
+    fn agent_propose_is_listed_and_allowed() {
+        let list = tools(false).to_string();
+        assert!(list.contains("agent_propose") && list.contains(".claude/agents"));
+        assert!(allowed_tools().contains(&format!("mcp__{NAME}__agent_propose")));
+        // mirrors board_add_card: proposing is fine in a group turn
+        assert!(refused(&run(true), "agent_propose").is_none());
+    }
+
+    #[test]
+    fn agent_proposals_are_checked_and_cut() {
+        let p = agent_proposal(&json!({ "name": "  Release\n  helper ", "description": "Ships releases", "instructions": "You ship.", "mode": "plan", "skills": ["git", 3, " ", "docs"] })).unwrap();
+        assert_eq!(p.args, json!({ "name": "Release helper", "description": "Ships releases", "instructions": "You ship.", "mode": "plan", "skills": ["git", "docs"] }));
+        assert!(p.note.is_none());
+        assert_eq!(agent_proposal(&json!({ "name": "   " })).unwrap_err(), "An agent needs a name.");
+        assert!(agent_proposal(&json!({})).is_err());
+        let long = agent_proposal(&json!({ "name": "n".repeat(100), "description": "d".repeat(500), "instructions": "ż".repeat(9_000) })).unwrap();
+        assert_eq!(long.args["name"].as_str().unwrap().chars().count(), 60);
+        assert_eq!(long.args["description"].as_str().unwrap().chars().count(), 200);
+        assert_eq!(long.args["instructions"].as_str().unwrap().chars().count(), 8_000);
+        // no mode: the most careful asking mode; a mode that skips questions falls back to it, and the agent is told
+        assert_eq!(long.args["mode"], "default");
+        assert!(long.note.is_none());
+        let b = agent_proposal(&json!({ "name": "x", "mode": "bypassPermissions" })).unwrap();
+        assert_eq!(b.args["mode"], "default");
+        assert!(b.note.unwrap().contains("bypassPermissions"));
+        assert_eq!(agent_proposal(&json!({ "name": "x", "mode": "acceptEdits" })).unwrap().args["mode"], "acceptEdits");
+        // control characters go; instructions keep their lines
+        let c = agent_proposal(&json!({ "name": "a\u{0}b", "instructions": "one\ntwo\u{7}" })).unwrap();
+        assert_eq!(c.args["name"], "ab");
+        assert_eq!(c.args["instructions"], "one\ntwo");
+        let many = agent_proposal(&json!({ "name": "x", "skills": (0..50).map(|i| format!("s{i}")).collect::<Vec<_>>() })).unwrap();
+        assert_eq!(many.args["skills"].as_array().unwrap().len(), 20);
     }
 
     #[test]

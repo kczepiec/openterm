@@ -24,6 +24,8 @@ export default {
     chatProposes: "Proposes a card", chatAdded: "Added to the board", chatSkipped: "Skipped", chatTook: "Took a card",
     chatMoved: "Moved a card to {to}", chatGone: "This card is no longer on the board",
     chatAsk: "Add this card to the board?", chatAdd: "Add", chatSkip: "Skip", chatMore: "and {n} more in progress",
+    agentProposes: "Proposes an agent", agentAdded: "Agent added", agentAsk: "Add this agent?",
+    agentMore: "Show all instructions", agentLess: "Show less", agentNoInstructions: "No instructions",
   },
   pl: {
     subtitle: "Praca wspólna dla Ciebie i agentów",
@@ -50,5 +52,7 @@ export default {
     chatProposes: "Proponuje kartę", chatAdded: "Dodana na tablicę", chatSkipped: "Pominięta", chatTook: "Wziął kartę",
     chatMoved: "Przesunął kartę do: {to}", chatGone: "Tej karty nie ma już na tablicy",
     chatAsk: "Dodać tę kartę na tablicę?", chatAdd: "Dodaj", chatSkip: "Pomiń", chatMore: "i jeszcze {n} w toku",
+    agentProposes: "Proponuje agenta", agentAdded: "Agent dodany", agentAsk: "Dodać tego agenta?",
+    agentMore: "Pokaż całe instrukcje", agentLess: "Pokaż mniej", agentNoInstructions: "Bez instrukcji",
   },
 };

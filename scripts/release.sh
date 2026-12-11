@@ -62,10 +62,13 @@ if [[ $# -ge 1 && -n "$1" ]]; then
 fi
 VERSION="$(node -p 'require("./package.json").version')"
 TAG="v$VERSION"
-# Release notes: the argument, else the English lines for this version from src/changelog.json
+# Release notes: the argument, else this version's English changes from src/changelog.json, grouped by type
 NOTES="${2:-$(node -e '
   const e = require("./src/changelog.json").find((x) => x.version === process.argv[1]);
-  process.stdout.write(e ? e.en.map((l) => "- " + l).join("\n") : "");
+  const head = { added: "New", improved: "Improved", fixed: "Fixed", changed: "Changed" };
+  process.stdout.write(!e ? "" : Object.keys(head)
+    .map((t) => [t, e.changes.filter((c) => c.type === t)]).filter(([, cs]) => cs.length)
+    .map(([t, cs]) => "### " + head[t] + "\n" + cs.map((c) => "- " + c.en).join("\n")).join("\n\n"));
 ' "$VERSION")}"
 [[ -n "$NOTES" ]] || die "No notes: pass them as the 2nd argument or add $VERSION to src/changelog.json"
 gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 && die "Release $TAG already exists"

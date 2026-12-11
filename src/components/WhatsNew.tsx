@@ -1,12 +1,27 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown } from "lucide-react";
+import { ChevronDown, Plus, Sparkles, Wrench, Shuffle, type LucideIcon } from "lucide-react";
 import OpenTermLogo from "./Logo";
 import { beam } from "../beam";
 import changelog from "../changelog.json";
-import { useLang, useT } from "../i18n";
+import { useLang, useT, type Lang } from "../i18n";
 import "./WhatsNew.css";
 
-type Entry = { version: string; en: string[]; pl: string[] };
+export type ChangeType = "added" | "improved" | "fixed" | "changed";
+type Change = { type: ChangeType } & Record<Lang, string>;
+export type Entry = { version: string; changes: Change[] };
+
+/** Section order in the dialog and in GitHub release notes. */
+const TYPES: { type: ChangeType; icon: LucideIcon }[] = [
+  { type: "added", icon: Plus },
+  { type: "improved", icon: Sparkles },
+  { type: "fixed", icon: Wrench },
+  { type: "changed", icon: Shuffle },
+];
+
+/** Changes of one release grouped by type, in TYPES order, empty groups left out. */
+function groups(e: Entry) {
+  return TYPES.map((g) => ({ ...g, items: e.changes.filter((c) => c.type === g.type) })).filter((g) => g.items.length);
+}
 
 const parts = (v: string) => v.split(".").map(Number);
 /** a > b for plain X.Y.Z versions. */
@@ -40,14 +55,14 @@ export default function WhatsNew({ entries, onClose }: { entries: Entry[]; onClo
           <span className="wn-pill">{t("whatsNew.updated", { version: latest.version })}</span>
           <h2 id="wn-title">{t("whatsNew.heading")}</h2>
         </header>
-        <ul className="wn-list">
-          {latest[lang].map((line, i) => (
-            <li key={line} style={{ animationDelay: `${120 + i * 50}ms` }}>
-              <span className="wn-mark"><Check size={12} strokeWidth={2.6} /></span>
-              <span>{line}</span>
-            </li>
+        <div className="wn-groups">
+          {groups(latest).map((g, gi) => (
+            <section key={g.type} className="wn-group" style={{ animationDelay: `${120 + gi * 60}ms` }}>
+              <h3><g.icon size={12} strokeWidth={2.4} />{t(`whatsNew.type_${g.type}`)}</h3>
+              <ul className="wn-list">{g.items.map((c) => <li key={c.en}>{c[lang]}</li>)}</ul>
+            </section>
           ))}
-        </ul>
+        </div>
         {older.length > 0 && (
           <div className="wn-older" data-open={showOlder}>
             <button className="wn-older-toggle" onClick={() => setShowOlder((v) => !v)}>
@@ -57,7 +72,12 @@ export default function WhatsNew({ entries, onClose }: { entries: Entry[]; onClo
             {showOlder && older.map((e) => (
               <section key={e.version}>
                 <h3>{e.version}</h3>
-                <ul>{e[lang].map((line) => <li key={line}>{line}</li>)}</ul>
+                {groups(e).map((g) => (
+                  <div key={g.type} className="wn-older-group">
+                    <span>{t(`whatsNew.type_${g.type}`)}</span>
+                    <ul>{g.items.map((c) => <li key={c.en}>{c[lang]}</li>)}</ul>
+                  </div>
+                ))}
               </section>
             ))}
           </div>

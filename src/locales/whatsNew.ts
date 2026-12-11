@@ -5,6 +5,10 @@ export default {
     earlier_one: "Earlier update",
     earlier_other: "{count} earlier updates",
     close: "Continue",
+    type_added: "New",
+    type_improved: "Improved",
+    type_fixed: "Fixed",
+    type_changed: "Changed",
   },
   pl: {
     updated: "Zaktualizowano do {version}",
@@ -14,5 +18,9 @@ export default {
     earlier_many: "{count} wcześniejszych aktualizacji",
     earlier_other: "{count} wcześniejszych aktualizacji",
     close: "Dalej",
+    type_added: "Nowości",
+    type_improved: "Ulepszenia",
+    type_fixed: "Poprawki",
+    type_changed: "Zmiany",
   },
 };

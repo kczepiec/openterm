@@ -574,6 +574,18 @@ fn codex_sandbox(mode: &str) -> &'static str {
     }
 }
 
+/// The effective permission mode of a group member: an editor edits but asks for the rest, a
+/// reader asks and cannot edit, the orchestrator only plans.
+fn group_mode(mode: &str, team_role: Option<&str>) -> String {
+    match team_role {
+        Some("editor") => "acceptEdits",
+        Some("reader") => "default",
+        Some("orchestrator") => "plan",
+        _ => mode,
+    }
+    .to_string()
+}
+
 struct Running(String);
 impl Drop for Running {
     fn drop(&mut self) {
@@ -612,6 +624,8 @@ pub(crate) struct AgentReq {
     pub board: Option<crate::board_mcp::BoardRun>,
     /// Patterns the user saved with "Always allow" for this agent or chat.
     pub allow: Vec<String>,
+    /// Role in a group chat: "orchestrator", "reader" or "editor". Sets the turn's mode and tools.
+    pub team_role: Option<String>,
 }
 
 /// Claude's permission flags for a turn. In `default` and `acceptEdits` a turn with the board server
@@ -619,7 +633,7 @@ pub(crate) struct AgentReq {
 /// patterns; attached servers are no longer allowed wholesale. `plan` stays read-only and
 /// `bypassPermissions` allows everything, as before; the board tools are always allowed, since they
 /// only propose cards or start the agent's own tasks. `servers`: each attached server's id and URL.
-pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String, String)], allow: &[String]) -> Vec<String> {
+pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String, String)], allow: &[String], team_role: Option<&str>) -> Vec<String> {
     let asks = board && matches!(mode, "default" | "acceptEdits");
     let mut allowed: Vec<String> = if asks {
         let mut v = crate::approval::base_allow(servers);
@@ -632,6 +646,9 @@ pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String
     };
     if board {
         allowed.extend(crate::board_mcp::allowed_tools());
+        if team_role == Some("orchestrator") {
+            allowed.push(format!("mcp__{}__team_ask", crate::board_mcp::NAME));
+        }
     }
     let mut out = vec![];
     if asks {
@@ -640,6 +657,10 @@ pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String
     if !allowed.is_empty() {
         out.push("--allowedTools".into());
         out.extend(allowed);
+    }
+    if team_role == Some("reader") {
+        out.push("--disallowedTools".into());
+        out.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"].map(String::from));
     }
     out
 }
@@ -665,11 +686,12 @@ pub async fn agent_run(
     files: Option<Vec<String>>,
     board: Option<crate::board_mcp::BoardRun>,
     allow: Option<Vec<String>>,
+    team_role: Option<String>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default() };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -687,7 +709,7 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
     // the board tools, for this turn only; the token is dropped with `_board`
     let _board = board.and_then(|b| crate::board_mcp::register(app, b));
@@ -700,6 +722,7 @@ pub(crate) async fn run_turn(
     if !PERMISSION_MODES.contains(&mode.as_str()) {
         return Err(format!("unknown permission mode: {mode}"));
     }
+    let mode = group_mode(&mode, team_role.as_deref());
     let session = session_id.filter(|s| !s.is_empty());
     if let Some(s) = &session {
         // passed as a CLI argument: never let it read as a flag
@@ -738,7 +761,7 @@ pub(crate) async fn run_turn(
                 cmd.arg("--mcp-config").arg(&f.0);
                 _mcp_file = Some(f);
                 let ids: Vec<(String, String)> = servers.iter().map(|s| (s.id.clone(), s.url.clone())).collect();
-                cmd.args(claude_permission_args(&mode, board_ep.is_some(), &ids, &allow));
+                cmd.args(claude_permission_args(&mode, board_ep.is_some(), &ids, &allow, team_role.as_deref()));
             }
         }
         Kind::Codex => {
@@ -847,7 +870,7 @@ mod tests {
 
     fn args(mode: &str, board: bool, allow: &[&str]) -> Vec<String> {
         let servers = vec![("figma".to_string(), "https://mcp.figma.com/mcp".to_string())];
-        claude_permission_args(mode, board, &servers, &allow.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        claude_permission_args(mode, board, &servers, &allow.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None)
     }
     fn allowed(a: &[String]) -> Vec<String> {
         a.iter().skip_while(|x| *x != "--allowedTools").skip(1).take_while(|x| !x.starts_with("--")).cloned().collect()
@@ -884,6 +907,28 @@ mod tests {
         want.push("mcp__figma".into());
         want.sort();
         assert_eq!(al, want);
+    }
+
+    #[test]
+    fn group_roles_set_modes_and_tools() {
+        assert_eq!(group_mode("bypassPermissions", Some("editor")), "acceptEdits");
+        assert_eq!(group_mode("acceptEdits", Some("reader")), "default");
+        assert_eq!(group_mode("acceptEdits", Some("orchestrator")), "plan");
+        assert_eq!(group_mode("bypassPermissions", None), "bypassPermissions");
+        let r = claude_permission_args("default", true, &[], &["Bash(npm test:*)".into(), "Bash(rm:*)".into()], Some("reader"));
+        let i = r.iter().position(|x| x == "--disallowedTools").expect("readers can't edit");
+        assert_eq!(&r[i + 1..i + 5], ["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+        assert!(r.contains(&"Bash(npm test:*)".to_string()) && !r.contains(&"Bash(rm:*)".to_string()));
+        assert!(r.contains(&"--permission-prompt-tool".to_string()));
+        let o = claude_permission_args("plan", true, &[], &[], Some("orchestrator"));
+        assert!(o.contains(&"mcp__openterm_board__team_ask".to_string()));
+        assert!(!claude_permission_args("default", true, &[], &[], Some("reader")).iter().any(|x| x.ends_with("team_ask")));
+    }
+
+    #[test]
+    fn codex_readers_are_read_only() {
+        assert_eq!(codex_sandbox(&group_mode("acceptEdits", Some("reader"))), "read-only");
+        assert_eq!(codex_sandbox(&group_mode("bypassPermissions", Some("editor"))), "workspace-write");
     }
 
     #[test]

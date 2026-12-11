@@ -1,4 +1,6 @@
-import { Sparkles } from "lucide-react";
+import { useState } from "react";
+import { Check, ChevronDown } from "lucide-react";
+import OpenTermLogo from "./Logo";
 import changelog from "../changelog.json";
 import { useLang, useT } from "../i18n";
 import "./WhatsNew.css";
@@ -22,23 +24,38 @@ export default function WhatsNew({ entries, onClose }: { entries: Entry[]; onClo
   const t = useT();
   const lang = useLang();
   const [latest, ...older] = entries;
+  const [showOlder, setShowOlder] = useState(false);
   return (
     <div className="overlay wn-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="wn-sheet" role="dialog" aria-label={t("whatsNew.title", { version: latest.version })}>
-        <div className="wn-icon"><Sparkles size={20} /></div>
-        <h2>{t("whatsNew.title", { version: latest.version })}</h2>
+      <div className="wn-sheet" role="dialog" aria-labelledby="wn-title">
+        <header className="wn-head">
+          <div className="wn-logo"><OpenTermLogo size={40} /></div>
+          <span className="wn-pill">{t("whatsNew.updated", { version: latest.version })}</span>
+          <h2 id="wn-title">{t("whatsNew.heading")}</h2>
+        </header>
         <ul className="wn-list">
-          {latest[lang].map((line) => <li key={line}>{line}</li>)}
+          {latest[lang].map((line, i) => (
+            <li key={line} style={{ animationDelay: `${120 + i * 50}ms` }}>
+              <span className="wn-mark"><Check size={12} strokeWidth={2.6} /></span>
+              <span>{line}</span>
+            </li>
+          ))}
         </ul>
-        {older.map((e) => (
-          <div key={e.version} className="wn-older">
-            <div className="wn-older-title">{t("whatsNew.earlier", { version: e.version })}</div>
-            <ul className="wn-list">{e[lang].map((line) => <li key={line}>{line}</li>)}</ul>
+        {older.length > 0 && (
+          <div className="wn-older" data-open={showOlder}>
+            <button className="wn-older-toggle" onClick={() => setShowOlder((v) => !v)}>
+              {t("whatsNew.earlier", { count: older.length })}
+              <ChevronDown size={13} />
+            </button>
+            {showOlder && older.map((e) => (
+              <section key={e.version}>
+                <h3>{e.version}</h3>
+                <ul>{e[lang].map((line) => <li key={line}>{line}</li>)}</ul>
+              </section>
+            ))}
           </div>
-        ))}
-        <div className="wn-foot">
-          <button className="btn primary" autoFocus onClick={onClose}>{t("whatsNew.close")}</button>
-        </div>
+        )}
+        <button className="wn-cta" autoFocus onClick={onClose}>{t("whatsNew.close")}</button>
       </div>
     </div>
   );

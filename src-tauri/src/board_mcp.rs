@@ -21,14 +21,28 @@ pub struct BoardMcpState {
     port: Mutex<Option<u16>>,
     runs: Mutex<HashMap<String, BoardRun>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>,
+    /// Open approval questions by request id.
+    approvals: Mutex<HashMap<String, Pending>>,
+}
+
+/// An approval question waiting for the user; `tx` gets the decision and the reason.
+pub struct Pending {
+    token: String,
+    chat_id: String,
+    tx: oneshot::Sender<(String, Option<String>)>,
 }
 
 /// Who a turn's token speaks for.
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardRun {
+    /// Empty for a chat with no agent: it gets approvals, not the board tools.
     pub agent_id: String,
     pub chat_id: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 pub fn init(app: &AppHandle) {
@@ -51,7 +65,14 @@ pub struct Access {
 
 impl Drop for Access {
     fn drop(&mut self) {
-        self.app.state::<BoardMcpState>().runs.lock().unwrap().remove(&self.token);
+        let st = self.app.state::<BoardMcpState>();
+        st.runs.lock().unwrap().remove(&self.token);
+        // questions this turn left open are answered for it: the CLI is gone
+        let mut map = st.approvals.lock().unwrap();
+        let chats: HashMap<String, String> = map.iter().filter(|(_, p)| p.token == self.token).map(|(r, p)| (r.clone(), p.chat_id.clone())).collect();
+        for request in drop_pending_for(&self.token, &mut map) {
+            let _ = self.app.emit("approval-closed", json!({ "request": request, "chatId": chats.get(&request) }));
+        }
     }
 }
 
@@ -61,6 +82,38 @@ pub fn register(app: &AppHandle, run: BoardRun) -> Option<Access> {
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     st.runs.lock().unwrap().insert(token.clone(), run);
     Some(Access { app: app.clone(), url: format!("http://127.0.0.1:{port}/board"), token })
+}
+
+/// Removes the questions of one turn and answers each "stopped"; returns their request ids.
+fn drop_pending_for(token: &str, map: &mut HashMap<String, Pending>) -> Vec<String> {
+    let ids: Vec<String> = map.iter().filter(|(_, p)| p.token == token).map(|(r, _)| r.clone()).collect();
+    for id in &ids {
+        if let Some(p) = map.remove(id) {
+            let _ = p.tx.send(("stopped".into(), None));
+        }
+    }
+    ids
+}
+
+/// The prompt tool's answer as Claude reads it: one JSON text, the input passed back unchanged.
+fn approve_answer(decision: &str, input: &Value, reason: Option<&str>) -> String {
+    let v = match decision {
+        "allowed" | "always" => json!({ "behavior": "allow", "updatedInput": input }),
+        "stopped" => json!({ "behavior": "deny", "message": "Stopped." }),
+        _ => json!({ "behavior": "deny", "message": match reason.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) => format!("The user denied this: {r}"),
+            None => "The user denied this.".into(),
+        } }),
+    };
+    v.to_string()
+}
+
+/// The user's answer to an `approval-request`: allowed, always or denied.
+#[tauri::command]
+pub fn approval_reply(app: AppHandle, request: String, decision: String, reason: Option<String>) {
+    if let Some(p) = app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&request) {
+        let _ = p.tx.send((decision, reason));
+    }
 }
 
 /// The page's answer to a `board-tool` event.
@@ -77,7 +130,8 @@ async fn handle(State(app): State<AppHandle>, headers: HeaderMap, body: String) 
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
     let token = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-    let Some(run) = app.state::<BoardMcpState>().runs.lock().unwrap().get(token).cloned() else {
+    let token = token.to_string();
+    let Some(run) = app.state::<BoardMcpState>().runs.lock().unwrap().get(&token).cloned() else {
         return (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
     };
     let Ok(msg) = serde_json::from_str::<Value>(&body) else {
@@ -87,13 +141,13 @@ async fn handle(State(app): State<AppHandle>, headers: HeaderMap, body: String) 
         Value::Array(items) => {
             let mut out = vec![];
             for m in items {
-                if let Some(r) = dispatch(&app, &run, m).await {
+                if let Some(r) = dispatch(&app, &run, &token, m).await {
                     out.push(r);
                 }
             }
             if out.is_empty() { StatusCode::ACCEPTED.into_response() } else { Json(Value::Array(out)).into_response() }
         }
-        m => match dispatch(&app, &run, m).await {
+        m => match dispatch(&app, &run, &token, m).await {
             Some(r) => Json(r).into_response(),
             None => StatusCode::ACCEPTED.into_response(),
         },
@@ -110,12 +164,14 @@ fn tools() -> Value {
         t("board_add_card", "Proposes a new card for the OpenTerm board. The user sees it in this chat and adds it or skips it, so tell them you proposed it. Use it when the user asks for a task or card on the board, or for work worth tracking.",
           json!({ "title": { "type": "string", "description": "Short title" }, "description": { "type": "string", "description": "What needs doing, what done looks like" }, "for": { "type": "string", "description": "Name of the agent the card is for; leave out for anybody" } }), &["title"]),
         t("board_take_card", "Starts working on a card in a new task of yours; the card moves to in progress.", json!({ "id": { "type": "string", "description": "Card id from board_list" } }), &["id"]),
+        t("approve", "OpenTerm's permission prompt: asks the user whether a tool call may run. Claude calls it itself; agents never call it directly.",
+          json!({ "tool_name": { "type": "string" }, "input": { "type": "object" }, "tool_use_id": { "type": "string" } }), &["tool_name", "input"]),
         t("board_move_card", "Moves a card to another column: review when the user should check it, done when nothing is left.",
           json!({ "id": { "type": "string" }, "column": { "type": "string", "enum": ["todo", "doing", "review", "done"] } }), &["id", "column"]),
     ])
 }
 
-async fn dispatch(app: &AppHandle, run: &BoardRun, msg: Value) -> Option<Value> {
+async fn dispatch(app: &AppHandle, run: &BoardRun, token: &str, msg: Value) -> Option<Value> {
     let id = msg.get("id").cloned()?;
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(json!({}));
@@ -131,14 +187,54 @@ async fn dispatch(app: &AppHandle, run: &BoardRun, msg: Value) -> Option<Value> 
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match ask_page(app, run, &name, args).await {
-                Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
-                Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+            if name == "approve" {
+                // exactly one text block and no structuredContent, or Claude refuses the answer
+                json!({ "content": [{ "type": "text", "text": approve(app, run, token, &args).await }] })
+            } else {
+                match ask_page(app, run, &name, args).await {
+                    Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+                    Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+                }
             }
         }
         _ => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {method}") } })),
     };
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// Claude's permission prompt: shows the question in the thread and waits, with no time limit, for
+/// the user. The turn ending answers it "stopped" (see `Access::drop`). Every answer is logged.
+async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> String {
+    let tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let input = args.get("input").cloned().unwrap_or(json!({}));
+    let risk = crate::approval::classify(&tool, &input);
+    let suggest = crate::approval::suggest_pattern(&tool, &input, &risk);
+    let request = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    app.state::<BoardMcpState>().approvals.lock().unwrap().insert(request.clone(), Pending { token: token.into(), chat_id: run.chat_id.clone(), tx });
+    let sent = app.emit("approval-request", json!({
+        "request": request, "agentId": run.agent_id, "chatId": run.chat_id, "tool": tool, "input": input,
+        "risk": risk, "suggest": suggest, "cwd": run.cwd,
+    }));
+    let (decision, reason) = match sent {
+        Ok(()) => rx.await.unwrap_or(("stopped".into(), None)),
+        Err(_) => {
+            app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&request);
+            ("stopped".into(), None)
+        }
+    };
+    crate::approval::audit_append(app, crate::approval::AuditEntry {
+        at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        agent_id: run.agent_id.clone(),
+        agent: run.agent_name.clone(),
+        chat_id: run.chat_id.clone(),
+        tool,
+        input: crate::approval::trim_input(&input),
+        risk: risk.level,
+        decision: decision.clone(),
+        reason: reason.clone(),
+    });
+    approve_answer(&decision, &input, reason.as_deref())
 }
 
 async fn ask_page(app: &AppHandle, run: &BoardRun, name: &str, args: Value) -> Result<String, String> {
@@ -156,5 +252,41 @@ async fn ask_page(app: &AppHandle, run: &BoardRun, name: &str, args: Value) -> R
             app.state::<BoardMcpState>().pending.lock().unwrap().remove(&request);
             Err("OpenTerm did not answer; is its window open?".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers() {
+        let input = json!({ "command": "ls", "n": 1 });
+        let a: Value = serde_json::from_str(&approve_answer("allowed", &input, None)).unwrap();
+        assert_eq!(a, json!({ "behavior": "allow", "updatedInput": input }));
+        let a: Value = serde_json::from_str(&approve_answer("always", &input, None)).unwrap();
+        assert_eq!(a["behavior"], "allow");
+        let d: Value = serde_json::from_str(&approve_answer("denied", &input, None)).unwrap();
+        assert_eq!(d, json!({ "behavior": "deny", "message": "The user denied this." }));
+        let d: Value = serde_json::from_str(&approve_answer("denied", &input, Some("not on prod"))).unwrap();
+        assert_eq!(d["message"], "The user denied this: not on prod");
+        let s: Value = serde_json::from_str(&approve_answer("stopped", &input, None)).unwrap();
+        assert_eq!(s, json!({ "behavior": "deny", "message": "Stopped." }));
+    }
+
+    #[test]
+    fn drops_only_this_turns_questions() {
+        let mut map = HashMap::new();
+        let mut rxs = vec![];
+        for (req, tok) in [("r1", "t1"), ("r2", "t2"), ("r3", "t1")] {
+            let (tx, rx) = oneshot::channel();
+            rxs.push(rx);
+            map.insert(req.to_string(), Pending { token: tok.into(), chat_id: "c".into(), tx });
+        }
+        let mut gone = drop_pending_for("t1", &mut map);
+        gone.sort();
+        assert_eq!(gone, vec!["r1".to_string(), "r3".to_string()]);
+        assert!(map.contains_key("r2"));
+        assert_eq!(rxs.remove(0).try_recv().unwrap().0, "stopped");
     }
 }

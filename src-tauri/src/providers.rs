@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use tauri::{ipc::Channel, AppHandle, Manager};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
@@ -477,7 +477,9 @@ fn record_usage(app: &AppHandle, id: &str, usage: &Usage) {
     let mut st = load(app);
     if let Some(e) = st.accounts.iter_mut().find(|e| e.id == id) {
         e.usage = Some(usage.clone());
-        let _ = save(app, &st);
+        if save(app, &st).is_ok() {
+            let _ = app.emit("providers-changed", ());
+        }
     }
 }
 

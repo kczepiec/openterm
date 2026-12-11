@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { listen } from "@tauri-apps/api/event";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ChevronLeft, ChevronRight, LogIn, MoreHorizontal, Pencil, Trash2, UserPlus } from "lucide-react";
@@ -85,19 +86,37 @@ export function runAgent(
 }
 
 /** Accounts with sign-in status; refreshes on window focus (after signing in) and after runs. */
+// One shared list: any reload (a page, the sidebar, a backend usage update) refreshes every user.
+let shared: Provider[] | null = null;
+let sharedError = "";
+const subs = new Set<() => void>();
+let loading: Promise<void> | null = null;
+function loadShared() {
+  loading ??= invoke<Provider[]>("providers_list")
+    .then((l) => { shared = l; sharedError = ""; }, (e) => { sharedError = String(e); })
+    .finally(() => { loading = null; subs.forEach((f) => f()); });
+  return loading;
+}
+let wired = false;
+function wire() {
+  if (wired) return;
+  wired = true;
+  window.addEventListener("focus", loadShared);
+  window.addEventListener(CHANGED, loadShared);
+  // the backend saves usage after every agent run, automations included
+  listen("providers-changed", () => loadShared()).catch(() => {});
+}
+
 export function useProviders() {
-  const [list, setList] = useState<Provider[] | null>(null);
-  const [error, setError] = useState("");
-  const load = useCallback(() => {
-    invoke<Provider[]>("providers_list").then((l) => { setList(l); setError(""); }, (e) => setError(String(e)));
-  }, []);
+  const [, bump] = useState(0);
   useEffect(() => {
-    load();
-    window.addEventListener("focus", load);
-    window.addEventListener(CHANGED, load);
-    return () => { window.removeEventListener("focus", load); window.removeEventListener(CHANGED, load); };
-  }, [load]);
-  return { list, error, reload: load };
+    wire();
+    const f = () => bump((n) => n + 1);
+    subs.add(f);
+    loadShared();
+    return () => { subs.delete(f); };
+  }, []);
+  return { list: shared, error: sharedError, reload: loadShared };
 }
 
 const level = (u: number) => (u >= 0.9 ? "hot" : u >= 0.7 ? "warm" : "ok");

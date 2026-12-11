@@ -208,7 +208,6 @@
 .agv-item .ac-item-sub > span:last-child { color: var(--text-dim); }
 .agv-head { gap: 12px; padding-left: 16px; border-bottom: 0; }
 
-  color: var(--text-dim); background: transparent; white-space: nowrap; transition: color .12s ease; }
 
 .agv-sub { display: flex; align-items: center; gap: 10px; padding: 10px 14px 0 18px; }
 .agv-sub .prov-back { display: inline-flex; align-items: center; gap: 5px; flex: none; }

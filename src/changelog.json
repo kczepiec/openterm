@@ -1,5 +1,11 @@
 [
   {
+    "version": "0.2.19",
+    "changes": [
+      { "type": "fixed", "en": "Agents: answering a command approval after more than a minute no longer gets lost; the agent waits as long as you need.", "pl": "Agenci: zgoda na polecenie udzielona po ponad minucie już nie przepada; agent czeka tyle, ile trzeba." }
+    ]
+  },
+  {
     "version": "0.2.18",
     "changes": [
       { "type": "fixed", "en": "Light theme: a primary button no longer turns white with invisible text on hover, and buttons change only their tone on hover instead of growing a heavier shadow.", "pl": "Jasny motyw: główny przycisk nie robi się już biały z niewidocznym tekstem po najechaniu, a przyciski po najechaniu zmieniają tylko ton zamiast pogrubiać cień." },

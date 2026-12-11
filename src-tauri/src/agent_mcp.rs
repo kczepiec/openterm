@@ -273,7 +273,9 @@ pub(crate) fn claude_config(servers: &[Server], board: Option<&(String, String)>
         map.insert(s.id.clone(), entry);
     }
     if let Some((url, token)) = board {
-        map.insert(crate::board_mcp::NAME.into(), serde_json::json!({ "type": "http", "url": url, "headers": { "Authorization": format!("Bearer {token}") } }));
+        // the CLI drops an HTTP call after 60 s unless the server sets its own limit, and an approval
+        // waits for the user: give it a day
+        map.insert(crate::board_mcp::NAME.into(), serde_json::json!({ "type": "http", "url": url, "headers": { "Authorization": format!("Bearer {token}") }, "timeout": 86_400_000 }));
     }
     serde_json::json!({ "mcpServers": map })
 }
@@ -364,6 +366,14 @@ mod tests {
             vars: vec![Var { name: "TOKEN".into(), secret: true, value: "leak".into() }, Var { name: "MODE".into(), secret: false, value: "ro".into() }],
             bearer: true,
         }
+    }
+
+    #[test]
+    fn board_server_waits_for_slow_answers() {
+        let board = ("http://127.0.0.1:1/board".to_string(), "t".to_string());
+        let c = claude_config(&[], Some(&board));
+        let t = c["mcpServers"][crate::board_mcp::NAME]["timeout"].as_u64().unwrap_or(0);
+        assert!(t >= 6 * 3_600_000, "a question may wait for the user for hours; got {t}");
     }
 
     #[test]

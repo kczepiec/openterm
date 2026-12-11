@@ -604,6 +604,8 @@ pub(crate) struct AgentReq {
     pub system: Option<String>,
     /// The agent has skills attached: give Claude read access to the skill library.
     pub skills: bool,
+    /// Ids of OpenTerm MCP servers to give this turn.
+    pub mcp: Vec<String>,
 }
 
 /// Runs one agent turn and streams its events. Give `provider_id` for a fixed account, or
@@ -623,11 +625,12 @@ pub async fn agent_run(
     resume: Option<bool>,
     system: Option<String>,
     skills: Option<bool>,
+    mcp: Option<Vec<String>>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), tx);
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false) };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default() };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -645,7 +648,10 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp } = req;
+    let servers = crate::agent_mcp::resolve(app, &mcp)?;
+    // removed when the turn ends
+    let mut _mcp_file = None;
     let system = system.filter(|s| !s.trim().is_empty());
     let mut prompt = prompt;
     let mode = permission_mode.unwrap_or_else(|| "default".into());
@@ -679,8 +685,22 @@ pub(crate) async fn run_turn(
             if skills {
                 cmd.arg("--add-dir").arg(crate::skills::root(app)?);
             }
+            if !servers.is_empty() {
+                let f = crate::agent_mcp::write_claude_config(app, &servers)?;
+                cmd.arg("--mcp-config").arg(&f.0);
+                _mcp_file = Some(f);
+                // attaching a server is the consent to use its tools; plan mode stays read-only
+                if mode != "plan" {
+                    cmd.arg("--allowedTools").args(servers.iter().map(|s| format!("mcp__{}", s.id)));
+                }
+            }
         }
         Kind::Codex => {
+            let (overrides, env) = crate::agent_mcp::codex_overrides(&servers);
+            cmd.envs(env);
+            for o in &overrides {
+                cmd.args(["-c", o]);
+            }
             if let (Some(sys), false) = (&system, resume) {
                 prompt = format!("<agent_context>\n{}\n</agent_context>\n\n{prompt}", sys.trim());
             }

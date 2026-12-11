@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { Archive, ArchiveRestore, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
+import { ConnectorsTab, useConnectors } from "./AgentConnectors";
+import { Archive, ArchiveRestore, Dices, Plug, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
   Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu } from "lucide-react";
 import { locale, useT } from "../i18n";
 import { basename } from "../api";
@@ -14,7 +15,7 @@ import {
 } from "./agentChat";
 import "./AgentsView.css";
 
-type Tab = "chat" | "tasks" | "routines" | "memory" | "skills" | "profile";
+type Tab = "chat" | "tasks" | "routines" | "memory" | "skills" | "connectors" | "profile";
 type Props = { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void };
 
 const STATUS_ICON = { running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
@@ -28,6 +29,7 @@ function accountLabel(pick: string, accounts: ReturnType<typeof useProviders>["l
 export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }: Props) {
   const t = useT();
   const { agents, chats, library, isRunning } = useAgents();
+  const servers = useConnectors();
   const { list: accounts } = useProviders();
   const [sel, setSel] = useState(() => localStorage.getItem("openterm.agents.sel") ?? "");
   const [tab, setTab] = useState<Tab>("chat");
@@ -96,6 +98,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
                 ["routines", CalendarClock, t("agents.tabRoutines"), agent.routines.filter((r) => r.enabled).length],
                 ["memory", Brain, t("agents.tabMemory"), 0],
                 ["skills", Puzzle, t("agents.tabSkills"), library.filter((s) => agent.skills?.includes(s.slug)).length],
+                ["connectors", Plug, t("agents.tabConnectors"), servers.filter((s) => agent.mcp?.includes(s.id)).length],
                 ["profile", Settings2, t("agents.tabProfile"), 0],
               ] as const).map(([id, Icon, label, n]) => (
                 <button key={id} role="tab" aria-selected={tab === id} className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
@@ -107,6 +110,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
             {tab === "tasks" && <TasksTab agent={agent} chats={chats} isRunning={isRunning} />}
             {tab === "routines" && <RoutinesTab agent={agent} />}
             {tab === "memory" && <MemoryTab key={agent.id} agent={agent} />}
+            {tab === "connectors" && <ConnectorsTab agent={agent} agents={agents} />}
             {tab === "skills" && <SkillsTab agent={agent} library={library} agents={agents} />}
             {tab === "profile" && <ProfileTab key={agent.id} agent={agent} projects={projects} onDeleted={() => pick(agents.find((a) => a.id !== agent.id)?.id ?? "")} />}
           </section>
@@ -472,7 +476,7 @@ function ProfileTab({ agent, projects, onDeleted }: { agent: Agent; projects: st
   const signed = (accounts ?? []).filter((a) => a.auth.logged_in);
   const kindsUsed = KINDS.filter((k) => (accounts ?? []).some((a) => a.kind === k.id));
   const kind = d.pick.startsWith("kind:") ? d.pick.slice(5) : (accounts ?? []).find((a) => a.id === d.pick.slice(3))?.kind ?? "claude";
-  const EDITABLE = ["name", "color", "instructions", "cwd", "pick", "model", "mode"] as const;
+  const EDITABLE = ["name", "color", "avatarSeed", "instructions", "cwd", "pick", "model", "mode"] as const;
   const dirty = EDITABLE.some((k) => d[k] !== agent[k]);
   const save = () => { saveAgent({ ...agent, ...d, routines: agent.routines, memories: agent.memories, memoryOn: agent.memoryOn, name: d.name.trim() || agent.name }); setSaved(true); window.setTimeout(() => setSaved(false), 1600); };
   const allProjects = d.cwd && !projects.includes(d.cwd) ? [d.cwd, ...projects] : projects;
@@ -482,6 +486,9 @@ function ProfileTab({ agent, projects, onDeleted }: { agent: Agent; projects: st
       <div className="agv-row">
         <label className="agv-field grow"><span>{t("agents.name")}</span>
           <input className="agv-input" value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} /></label>
+        <div className="agv-field"><span>{t("agents.mascot")}</span>
+          <button className="agv-reroll" title={t("agents.reroll")} aria-label={t("agents.reroll")} onClick={() => setD({ ...d, avatarSeed: crypto.randomUUID() })}>
+            <AgentAvatar agent={d} size={34} /><Dices size={14} /></button></div>
         <div className="agv-field"><span>{t("agents.color")}</span>
           <div className="agv-colors">{COLORS.map((c) => (
             <button key={c} className={`agv-color${d.color === c ? " on" : ""}`} style={{ background: c }} aria-label={c} onClick={() => setD({ ...d, color: c })} />

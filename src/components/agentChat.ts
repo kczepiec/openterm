@@ -96,6 +96,10 @@ export type Agent = {
   memories: Memory[];
   /** Slugs of library skills attached to this agent. */
   skills?: string[];
+  /** Seed of the mascot; the agent id when not set. */
+  avatarSeed?: string;
+  /** Ids of MCP servers (connectors) attached to this agent. */
+  mcp?: string[];
   routines: Routine[];
   created: number;
 };
@@ -178,6 +182,20 @@ export function useAgents() {
 export function saveAgent(agent: Agent) {
   agents = agents.some((a) => a.id === agent.id) ? agents.map((a) => (a.id === agent.id ? agent : a)) : [...agents, agent];
   commit();
+  void workspace(agent);
+}
+
+/** Each agent's own folder under the agents folder; it works there when it has no project. */
+const workspaces = new Map<string, string>();
+export async function workspace(a: Agent): Promise<string> {
+  const dir = workspaces.get(a.id) ?? await invoke<string>("agent_workspace", { id: a.id, name: a.name }).catch(() => "");
+  if (dir) workspaces.set(a.id, dir);
+  return dir;
+}
+/** Asks again after the agents folder changed. */
+export function resetWorkspaces() {
+  workspaces.clear();
+  agents.forEach((a) => void workspace(a));
 }
 
 export function patchAgent(id: string, patch: Partial<Agent>) {
@@ -350,7 +368,8 @@ function run(id: string, text: string) {
     prompt: text.trim(),
     system: agent ? systemPrompt(agent) : undefined,
     skills: agent ? attached(agent).length > 0 : false,
-    cwd: chat.cwd,
+    mcp: agent?.mcp ?? [],
+    cwd: chat.cwd || (agent && workspaces.get(agent.id)) || "",
     permissionMode: chat.mode,
     model: chat.model || undefined,
     providerId: chat.account ?? (type === "id" ? val : undefined),
@@ -471,3 +490,4 @@ function tickRoutines() {
 window.setInterval(tickRoutines, 30_000);
 window.setTimeout(tickRoutines, 5_000);
 void loadSkills();
+agents.forEach((a) => void workspace(a));

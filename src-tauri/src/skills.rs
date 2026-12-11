@@ -37,10 +37,59 @@ pub struct SkillText {
     pub body: String,
 }
 
-pub(crate) fn root(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?.join("skills");
+fn home_setting(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("agents-home.txt"))
+}
+
+/// The folder agents work in (default ~/OpenTerm): `Agents/<agent>` for each agent and `Skills`.
+pub(crate) fn home(app: &AppHandle) -> Result<PathBuf, String> {
+    let set = fs::read_to_string(home_setting(app)?).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_absolute());
+    let dir = match set {
+        Some(p) => p,
+        None => dirs::home_dir().ok_or("no home folder")?.join("OpenTerm"),
+    };
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
+}
+
+pub(crate) fn root(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = home(app)?.join("Skills");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+#[tauri::command]
+pub fn agents_home_get(app: AppHandle) -> Result<String, String> {
+    Ok(home(&app)?.to_string_lossy().to_string())
+}
+
+/// Sets the agents folder; an empty path goes back to the default. Existing files are not moved.
+#[tauri::command]
+pub fn agents_home_set(app: AppHandle, path: String) -> Result<String, String> {
+    let file = home_setting(&app)?;
+    let p = path.trim();
+    if p.is_empty() {
+        let _ = fs::remove_file(&file);
+    } else {
+        if !Path::new(p).is_absolute() {
+            return Err("Choose a full folder path".into());
+        }
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        if let Some(d) = file.parent() {
+            fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        fs::write(&file, p).map_err(|e| e.to_string())?;
+    }
+    Ok(home(&app)?.to_string_lossy().to_string())
+}
+
+/// An agent's own folder, used as its working folder when it has no project.
+#[tauri::command]
+pub fn agent_workspace(app: AppHandle, id: String, name: String) -> Result<String, String> {
+    let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
+    let dir = home(&app)?.join("Agents").join(format!("{}-{short}", slugify(&name)));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
 }
 
 /// Splits a SKILL.md into its front matter fields and body.

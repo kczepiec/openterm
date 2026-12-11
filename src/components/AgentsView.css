@@ -282,3 +282,19 @@
 .agv-found .agv-mem-act { grid-column: 2; grid-row: 1 / span 2; opacity: 1; }
 .agv-found .agv-mem-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agv-mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12.5px; }
+.agv-var { display: flex; align-items: center; gap: 6px; }
+.agv-var .agv-input:first-child { width: 180px; flex: none; }
+.agv-var .grow { flex: 1; min-width: 0; }
+.agv-var .icon-btn.on { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+.agv-var-add { align-self: flex-start; }
+.agv-mono-sub { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agv-catalog { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 4px; }
+.agv-catalog li { display: flex; align-items: center; gap: 12px; padding: 10px 10px 10px 8px; border-radius: 10px; transition: background-color .12s ease; }
+.agv-catalog li:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.agv-cat-icon { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; color: var(--text-soft); background: color-mix(in srgb, var(--text) 6%, transparent); }
+.agv-avatar { overflow: hidden; }
+.agv-avatar svg { display: block; }
+.agv-reroll { display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 3px 12px 3px 3px; border-radius: 12px; color: var(--text-dim);
+  background: color-mix(in srgb, var(--text) 4%, transparent); transition: background-color .12s ease, color .12s ease; }
+.agv-reroll:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+.agv-reroll:active { transform: scale(.97); }

@@ -1,5 +1,10 @@
 export default {
   en: {
+    agentsHome: "Agents",
+    agentsFolder: "Agents folder",
+    agentsFolderHint: "Agents without a project work in Agents/<name> here; the skill library is in Skills. Files already there are not moved when you change it.",
+    change: "Change…",
+    useDefault: "Default (~/OpenTerm)",
     tabLook: "Appearance", tabTerm: "Terminal", tabAi: "AI assistant", tabMcp: "MCP server", tabAbout: "About",
     closeEsc: "Close (Esc)",
     sidebar: "Sidebar",
@@ -45,6 +50,11 @@ export default {
     copyJson: "Copy JSON",
   },
   pl: {
+    agentsHome: "Agenci",
+    agentsFolder: "Folder agentów",
+    agentsFolderHint: "Agenci bez projektu pracują tu w Agents/<nazwa>; biblioteka umiejętności jest w Skills. Przy zmianie istniejące pliki nie są przenoszone.",
+    change: "Zmień…",
+    useDefault: "Domyślny (~/OpenTerm)",
     tabLook: "Wygląd", tabTerm: "Terminal", tabAi: "Asystent AI", tabMcp: "Serwer MCP", tabAbout: "O aplikacji",
     closeEsc: "Zamknij (Esc)",
     sidebar: "Pasek boczny",

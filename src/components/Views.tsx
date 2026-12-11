@@ -268,6 +268,39 @@ export function Switch({ checked, onChange, label }: { checked: boolean; onChang
   );
 }
 
+function AgentsHomeSettings() {
+  const t = useT();
+  const [dir, setDir] = useState("");
+  const [msg, setMsg] = useState("");
+  useEffect(() => { invoke<string>("agents_home_get").then(setDir, (e) => setMsg(String(e))); }, []);
+  const apply = async (path: string) => {
+    try {
+      setDir(await invoke<string>("agents_home_set", { path }));
+      setMsg("");
+      const { resetWorkspaces, loadSkills } = await import("./agentChat");
+      resetWorkspaces(); void loadSkills();
+    } catch (e) { setMsg(String(e)); }
+  };
+  const pick = async () => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const d = await open({ directory: true, multiple: false, defaultPath: dir || undefined });
+    if (typeof d === "string") await apply(d);
+  };
+  return (
+    <section className="set-group">
+      <h2>{t("settings.agentsHome")}</h2>
+      <div className="set-card">
+        <SettingRow title={t("settings.agentsFolder")} hint={t("settings.agentsFolderHint")}>
+          <button className="btn sm" onClick={pick}>{t("settings.change")}</button>
+          <button className="btn sm ghost" onClick={() => apply("")}>{t("settings.useDefault")}</button>
+        </SettingRow>
+        <div className="set-row"><code className="mono grow">{dir}</code></div>
+        {msg && <div className="set-row"><div className="mcp-error">{msg}</div></div>}
+      </div>
+    </section>
+  );
+}
+
 export function SettingRow({ title, hint, children }: { title: string; hint?: React.ReactNode; children?: React.ReactNode }) {
   return (
     <div className="set-row">
@@ -436,7 +469,7 @@ export function SettingsView({ settings, setSettings, shell, onClose, initialTab
           </div>
             )}
             {tab === "ai" && <AiSettings />}
-            {tab === "providers" && <ProvidersSettings onCommand={(c, title) => { onClose(); onCommand?.(c, title); }} />}
+            {tab === "providers" && <><ProvidersSettings onCommand={(c, title) => { onClose(); onCommand?.(c, title); }} /><AgentsHomeSettings /></>}
             {tab === "mcp" && <McpSettings />}
             {tab === "about" && <AboutSettings shell={shell} onGuide={onGuide} />}
           </div>

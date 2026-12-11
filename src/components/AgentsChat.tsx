@@ -72,10 +72,54 @@ export function Pill({ icon: Icon, label, value, onChange, disabled, children }:
 }
 
 /** The agent's avatar: its initial on its colour. */
-export function AgentAvatar({ agent, size = 32 }: { agent: Pick<Agent, "name" | "color">; size?: number }) {
+/** Small stable hash, so the same seed always draws the same mascot. */
+function hash(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+
+const INK = "#15161b";
+
+/** The agent's mascot: a little creature drawn from its seed, in its colour. */
+export function AgentAvatar({ agent, size = 32 }: { agent: Pick<Agent, "id" | "name" | "color" | "avatarSeed">; size?: number }) {
+  let h = hash(agent.avatarSeed ?? agent.id);
+  const pick = (n: number) => { const v = h % n; h = Math.floor(h / n) ^ (h << 7 >>> 0); return v; };
+  const body = pick(4), top = pick(4), eyes = pick(4), mouth = pick(4), cheeks = pick(2);
+  const c = agent.color;
+  const shapes = [
+    <circle key="b" cx="20" cy="23" r="12" fill={c} />,
+    <rect key="b" x="8" y="11.5" width="24" height="23" rx="9" fill={c} />,
+    <ellipse key="b" cx="20" cy="23.5" rx="10.5" ry="12.5" fill={c} />,
+    <path key="b" d="M8 23a12 12 0 0 1 24 0v11l-4-2.6-4 2.6-4-2.6-4 2.6-4-2.6-4 2.6z" fill={c} />,
+  ];
+  const tops = [
+    <g key="t"><path d="M20 12V5.5" stroke={c} strokeWidth="1.8" strokeLinecap="round" /><circle cx="20" cy="5" r="2.4" fill={c} /></g>,
+    <g key="t" fill={c}><circle cx="11.5" cy="12.5" r="3.6" /><circle cx="28.5" cy="12.5" r="3.6" /></g>,
+    <g key="t" fill={c}><path d="M20 12c-1-3.5-4-5-7-4.5 1 3.2 3.8 5 7 4.5z" /><path d="M20 12c1-3.5 4-5 7-4.5-1 3.2-3.8 5-7 4.5z" /></g>,
+    <g key="t" fill={c}><path d="M12 14l-1.5-6 5.5 3.5z" /><path d="M28 14l1.5-6-5.5 3.5z" /></g>,
+  ];
+  const eyeSets = [
+    <g key="e" fill={INK}><circle cx="15.5" cy="22" r="1.9" /><circle cx="24.5" cy="22" r="1.9" /></g>,
+    <g key="e" fill={INK}><ellipse cx="15.5" cy="21.5" rx="1.6" ry="2.5" /><ellipse cx="24.5" cy="21.5" rx="1.6" ry="2.5" /></g>,
+    <g key="e" stroke={INK} strokeWidth="1.6" strokeLinecap="round" fill="none"><path d="M13.5 22.5q2-2.4 4 0" /><path d="M22.5 22.5q2-2.4 4 0" /></g>,
+    <g key="e"><circle cx="20" cy="21.5" r="4.4" fill="#fff" /><circle cx="20.6" cy="21.8" r="2.2" fill={INK} /></g>,
+  ];
+  const mouths = [
+    <path key="m" d="M17.5 27.2q2.5 2.2 5 0" stroke={INK} strokeWidth="1.5" strokeLinecap="round" fill="none" />,
+    <ellipse key="m" cx="20" cy="28" rx="1.4" ry="1.6" fill={INK} />,
+    <path key="m" d="M18 27.8h4" stroke={INK} strokeWidth="1.5" strokeLinecap="round" />,
+    null,
+  ];
   return (
-    <span className="agv-avatar" style={{ width: size, height: size, fontSize: size * 0.44, background: `color-mix(in srgb, ${agent.color} 22%, transparent)`, color: agent.color }}>
-      {(agent.name.trim()[0] ?? "?").toUpperCase()}
+    <span className="agv-avatar" style={{ width: size, height: size, background: `color-mix(in srgb, ${c} 18%, transparent)` }}>
+      <svg viewBox="0 0 40 40" width={size} height={size} aria-hidden="true">
+        {tops[top]}
+        {shapes[body]}
+        {cheeks === 1 && <g fill="#fff" opacity=".28"><circle cx="12.5" cy="26" r="2" /><circle cx="27.5" cy="26" r="2" /></g>}
+        {eyeSets[eyes]}
+        {mouths[mouth]}
+      </svg>
     </span>
   );
 }

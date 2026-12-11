@@ -1,5 +1,6 @@
 mod agent_tasks;
 mod skills;
+mod agent_mcp;
 mod ai;
 mod automations;
 mod brew;
@@ -53,6 +54,12 @@ pub fn run() {
             skills::skill_delete,
             skills::skill_import,
             skills::skills_discover,
+            skills::agents_home_get,
+            skills::agents_home_set,
+            skills::agent_workspace,
+            agent_mcp::agent_mcp_list,
+            agent_mcp::agent_mcp_save,
+            agent_mcp::agent_mcp_delete,
             providers::provider_runtimes,
             providers::providers_settings,
             providers::providers_set_settings,

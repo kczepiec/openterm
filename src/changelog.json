@@ -2,7 +2,8 @@
   {
     "version": "0.2.17",
     "changes": [
-      { "type": "fixed", "en": "Collapsed sidebar: icons, highlights and the workspace button sit on the centre of the rail, and a scrollbar no longer cuts the highlights off.", "pl": "Zwinięty pasek boczny: ikony, podświetlenia i przycisk workspace'u stoją na środku paska, a pasek przewijania nie ucina już podświetleń." }
+      { "type": "fixed", "en": "Collapsed sidebar: icons, highlights and the workspace button sit on the centre of the rail, and a scrollbar no longer cuts the highlights off.", "pl": "Zwinięty pasek boczny: ikony, podświetlenia i przycisk workspace'u stoją na środku paska, a pasek przewijania nie ucina już podświetleń." },
+      { "type": "fixed", "en": "Board: in a card's task, messages no longer run into the header as you scroll.", "pl": "Tablica: w zadaniu karty wiadomości nie wjeżdżają już pod nagłówek przy przewijaniu." }
     ]
   },
   {

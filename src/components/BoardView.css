@@ -104,3 +104,7 @@
 .app.light .bv-key { color: #4a63d8; }
 .bv .spin, .bv-drawer .spin { animation: bv-spin 1s linear infinite; }
 @keyframes bv-spin { to { transform: rotate(360deg); } }
+
+/* the card's task thread: keep the header clear of the messages scrolling under it */
+.bv-drawer .agv-sub { padding-bottom: 8px; }
+.bv-drawer .agv-sub + .ac-scroll { -webkit-mask-image: linear-gradient(to bottom, transparent, #000 20px); mask-image: linear-gradient(to bottom, transparent, #000 20px); }

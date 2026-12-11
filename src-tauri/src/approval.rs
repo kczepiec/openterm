@@ -287,6 +287,42 @@ pub fn valid_pattern(p: &str) -> bool {
         && !REFUSED.contains(&base_name(first))
 }
 
+/// The "Always ask" list a user starts with: Claude asks for these in every mode, even when an
+/// allow rule or its own judgement (Auto mode) would let them run.
+pub const ASK_DEFAULTS: &[&str] = &[
+    "Bash(rm:*)", "Bash(sudo:*)", "Bash(git push:*)", "Bash(git reset:*)", "Bash(git clean:*)", "Bash(git rebase:*)",
+    "Bash(git branch -D:*)", "Bash(ssh:*)", "Bash(scp:*)", "Bash(dd:*)",
+];
+
+/// An "Always ask" pattern: like `valid_pattern`, but refused words are fine (an ask rule only makes
+/// Claude ask) and `*` may sit inside the command. No quotes, backslashes or control characters.
+pub fn valid_ask_pattern(p: &str) -> bool {
+    if p.len() > 200 || p.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if matches!(p, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+        return true;
+    }
+    let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if let Some(rest) = p.strip_prefix("mcp__") {
+        return rest.split_once("__").is_some_and(|(server, tool)| name_ok(server) && name_ok(tool));
+    }
+    let Some(inner) = p.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) else { return false };
+    !inner.trim().is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || " -_./:*=@~+,".contains(c))
+}
+
+/// The `--settings` value with Claude's ask rules: `fixed` ones, then the user's valid ones, each once.
+/// Built as JSON, never by joining strings.
+pub fn ask_settings(fixed: &[&str], user: &[String]) -> Option<String> {
+    let mut rules: Vec<String> = fixed.iter().map(|s| s.to_string()).collect();
+    for p in user.iter().filter(|p| valid_ask_pattern(p)) {
+        if !rules.contains(p) {
+            rules.push(p.clone());
+        }
+    }
+    (!rules.is_empty()).then(|| serde_json::json!({ "permissions": { "ask": rules } }).to_string())
+}
+
 /// Read-only tools of OpenTerm's own MCP server.
 pub const OPENTERM_READ_ONLY: &[&str] = &[
     "terminal_list", "terminal_read", "ssh_list", "files_list", "files_read", "monitor_status", "history_search",
@@ -605,6 +641,28 @@ mod tests {
         ] {
             assert!(ASK_ALWAYS.contains(&p), "{p}");
         }
+    }
+
+    #[test]
+    fn ask_patterns_allow_refused_words_but_nothing_odd() {
+        for p in ASK_DEFAULTS {
+            assert!(valid_ask_pattern(p), "{p}");
+        }
+        for p in ["Bash(sudo:*)", "Bash(git diff *--output*)", "Bash(curl:*)", "Edit", "mcp__a__b", "Bash(kubectl delete:*)"] {
+            assert!(valid_ask_pattern(p), "{p}");
+        }
+        for p in ["", "Bash()", "Bash( )", "Bash(rm:*)\nBash(ls:*)", "Bash(rm \"x\":*)", "Bash(rm 'x':*)", "Bash(a\\b)", "Bash(rm:*)\"}", "Bash(a(b))", "Read", "mcp__a", "rm", &"Bash(x)".repeat(40)] {
+            assert!(!valid_ask_pattern(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn ask_settings_are_json() {
+        let s = ask_settings(&["Bash(git diff *--output*)"], &["Bash(rm:*)".into(), "Bash(x\"]}:*)".into(), "Bash(rm:*)".into(), "Bash(git diff *--output*)".into()]).unwrap();
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v, json!({ "permissions": { "ask": ["Bash(git diff *--output*)", "Bash(rm:*)"] } }));
+        assert_eq!(ask_settings(&[], &[]), None);
+        assert_eq!(ask_settings(&[], &["Bash(\n)".into()]), None);
     }
 
     #[test]

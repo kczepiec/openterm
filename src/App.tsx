@@ -26,7 +26,7 @@ import ProxmoxView from "./components/ProxmoxView";
 import AutomationsView from "./components/AutomationsView";
 import AgentsView from "./components/AgentsView";
 import BoardView from "./components/BoardView";
-import { getCards, setBoardWs, startApprovals, startBoardTools, startFlows, startTeams } from "./components/agentChat";
+import { getCards, migrateAutoMode, setBoardWs, startApprovals, startBoardTools, startFlows, startTeams } from "./components/agentChat";
 import { startJiraSync, syncJira } from "./components/jiraSync";
 import AiPanel from "./components/AiPanel";
 import VaultView from "./components/VaultView";
@@ -138,6 +138,7 @@ export default function App() {
   useEffect(() => startJiraSync(() => currentWsId, getCards), []);
   useEffect(() => startBoardTools(), []);
   useEffect(() => startApprovals(), []);
+  useEffect(() => { void migrateAutoMode(); }, []);
   useEffect(() => startTeams(), []);
   useEffect(() => startFlows(), []);
   useEffect(() => { setBoardWs(currentWs); void syncJira(currentWs); }, [currentWs]);

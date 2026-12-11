@@ -11,6 +11,7 @@
 .ag-add { height: 30px; border-radius: 99px; padding: 0 14px 0 10px; }
 .ag-warn, .ag-error { margin: 0; font-size: 12px; }
 .ag-warn { color: var(--amber, #fbbf24); }
+.ag-hint { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text-dim); }
 .ag-error { color: var(--red, #f87171); }
 
 .ag-notice { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-radius: 12px;

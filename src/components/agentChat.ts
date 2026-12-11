@@ -28,6 +28,7 @@ import { boardUpdate, memoryBlock, searchMemories, WORK_RULES } from "./agentPro
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
 import { findProposal, proposalItem, proposedAgent, type AgentProposalItem } from "./agentProposal";
+import { AUTO_MIGRATION_KEY, autoMigration, codexPick } from "./autoMode";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -270,9 +271,26 @@ function migrate(): Agent[] {
 
 export function blankAgent(name: string, cwd: string, color: string): Agent {
   return {
-    id: crypto.randomUUID(), name, color, instructions: "", cwd, pick: "", mode: "acceptEdits", model: "",
+    id: crypto.randomUUID(), name, color, instructions: "", cwd, pick: "", mode: "auto", model: "",
     memoryOn: true, memories: [], routines: [], created: Date.now(),
   };
+}
+
+/** Once: Claude agents and threads asking before edits or commands move to Auto (autoMode.ts). Needs
+ *  the accounts to tell Codex picks apart; if they can't be read it tries again on the next start. */
+export async function migrateAutoMode() {
+  if (localStorage.getItem(AUTO_MIGRATION_KEY)) return;
+  try {
+    const [accounts, settings] = await Promise.all([
+      invoke<{ id: string; kind: string }[]>("providers_list"), invoke<{ default_kind: string }>("providers_settings"),
+    ]);
+    const out = autoMigration(localStorage.getItem(AUTO_MIGRATION_KEY), agents, chats, (p) => codexPick(p, accounts, settings.default_kind));
+    if (!out) return;
+    agents = out.agents;
+    chats = out.chats;
+    localStorage.setItem(AUTO_MIGRATION_KEY, "1");
+    commit();
+  } catch { /* accounts unreadable: next start */ }
 }
 
 function commit() {

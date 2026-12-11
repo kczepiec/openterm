@@ -1,6 +1,13 @@
 export default {
   en: {
     agentsHome: "Agents",
+    askAlways: "Always ask",
+    askAlwaysHint: "Claude agents ask you before these, in every mode, even when an allowed pattern or Auto would let them run. Removing an entry only stops the extra question.",
+    askPh: "Command, e.g. kubectl delete, or a pattern like Bash(rm:*)",
+    askAdd: "Add",
+    askReset: "Restore defaults",
+    askRemove: "Remove {pattern}",
+    askBad: "Use a command or Bash(…), an edit tool or mcp__server__tool, without quotes.",
     agentsFolder: "Agents folder",
     agentsFolderHint: "Agents without a project work in Agents/<name> here; the skill library is in Skills. Files already there are not moved when you change it.",
     change: "Change…",
@@ -51,6 +58,13 @@ export default {
   },
   pl: {
     agentsHome: "Agenci",
+    askAlways: "Zawsze pytaj",
+    askAlwaysHint: "Agenci Claude pytają o to w każdym trybie, nawet gdy dozwolony wzorzec albo tryb Auto by na to pozwolił. Usunięcie wpisu tylko zdejmuje dodatkowe pytanie.",
+    askPh: "Polecenie, np. kubectl delete, albo wzorzec jak Bash(rm:*)",
+    askAdd: "Dodaj",
+    askReset: "Przywróć domyślne",
+    askRemove: "Usuń {pattern}",
+    askBad: "Wpisz polecenie albo Bash(…), narzędzie edycji lub mcp__serwer__narzędzie, bez cudzysłowów.",
     agentsFolder: "Folder agentów",
     agentsFolderHint: "Agenci bez projektu pracują tu w Agents/<nazwa>; biblioteka umiejętności jest w Skills. Przy zmianie istniejące pliki nie są przenoszone.",
     change: "Zmień…",

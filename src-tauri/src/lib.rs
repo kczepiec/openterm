@@ -78,6 +78,8 @@ pub fn run() {
             providers::provider_runtimes,
             providers::providers_settings,
             providers::providers_set_settings,
+            providers::agent_ask_get,
+            providers::agent_ask_set,
             providers::providers_list,
             providers::provider_add,
             providers::provider_rename,

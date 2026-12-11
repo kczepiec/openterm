@@ -615,6 +615,7 @@ function ProfileTab({ agent, projects, onDeleted }: { agent: Agent; projects: st
         </Pill>
       </div>
       {d.mode === "bypassPermissions" && <p className="ag-warn">{t("agents.fullWarn")}</p>}
+      {d.mode === "auto" && <p className="ag-hint">{t("agents.autoHint")}</p>}
       <div className="agv-field agv-loop"><span>{t("agents.loopRules")}</span>
         <div className="ac-compose-bar agv-pills">
           <Pill icon={Repeat} label={t("agents.loopRules")} value={d.loop ?? ""} onChange={(v) => setD({ ...d, loop: v || undefined })}>

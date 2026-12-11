@@ -31,7 +31,7 @@ export type AgentEvent =
   | { type: "done"; result: string; is_error: boolean; cost_usd: number; duration_ms: number }
   | { type: "error"; message: string };
 
-export type PermissionMode = "default" | "acceptEdits" | "plan" | "bypassPermissions";
+export type PermissionMode = "default" | "acceptEdits" | "auto" | "plan" | "bypassPermissions";
 
 const CHANGED = "openterm:providers-changed";
 const changed = () => window.dispatchEvent(new Event(CHANGED));

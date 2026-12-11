@@ -165,6 +165,10 @@ function mockPlainRun(a: Record<string, unknown>) {
   });
 }
 
+/** Preview only: the "Always ask" list (providers.rs `agent_ask_get`). */
+const mockAsk = (): string[] => JSON.parse(localStorage.getItem("openterm.mock.ask") ?? "null")
+  ?? ["Bash(rm:*)", "Bash(sudo:*)", "Bash(git push:*)", "Bash(git reset:*)", "Bash(git clean:*)", "Bash(git rebase:*)", "Bash(git branch -D:*)", "Bash(ssh:*)", "Bash(scp:*)", "Bash(dd:*)"];
+
 /** Preview only: answers to AskUserQuestion requests, by request id. */
 const mockAnswers = new Map<string, Record<string, string>>();
 
@@ -256,6 +260,8 @@ case "agent_mcp_list":
 case "agent_task_add": case "agent_task_cancel": case "agent_task_retry": case "agent_tasks_remove": return null;
 case "providers_settings": return { default_kind: "claude", pooled: ["claude"] };
 case "providers_set_settings": return null;
+case "agent_ask_get": return mockAsk();
+case "agent_ask_set": localStorage.setItem("openterm.mock.ask", JSON.stringify(a.list ?? null)); return mockAsk();
 case "providers_list": return [
   { id: "p1", kind: "claude", running: 1, name: "Claude Max", usage: { five_hour: { utilization: 0.42, resets_at: Date.now() / 1000 + 7200 }, seven_day: { utilization: 0.15, resets_at: Date.now() / 1000 + 400000 }, updated: Date.now() / 1000 }, auth: { logged_in: true, email: "demo@example.com", subscription: "max", method: "claude.ai", org: null } },
   { id: "p2", kind: "claude", running: 0, name: "Work", usage: { five_hour: { utilization: 0.93, resets_at: Date.now() / 1000 + 1500 }, seven_day: { utilization: 0.74, resets_at: Date.now() / 1000 + 90000 }, updated: Date.now() / 1000 }, auth: { logged_in: true, email: "work@example.com", subscription: "pro", method: "claude.ai", org: null } },

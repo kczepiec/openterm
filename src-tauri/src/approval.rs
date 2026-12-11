@@ -244,16 +244,23 @@ pub const OPENTERM_READ_ONLY: &[&str] = &[
     "ports_list", "system_info", "brew_installed", "brew_search",
 ];
 
+/// Forms of the read-only commands above that write after all (`--output=<file>`): Claude asks
+/// for them through the permission prompt even though their prefix is allowed (ask rules win over
+/// allow rules).
+pub const ASK_ALWAYS: &[&str] = &["Bash(git diff *--output*)", "Bash(git log *--output*)", "Bash(git show *--output*)"];
+
 /// What Claude may run without asking: read-only built-in tools and commands, and the read-only
 /// tools of any attached connector that is OpenTerm's own MCP server (`servers`: id and URL).
 pub fn base_allow(servers: &[(String, String)]) -> Vec<String> {
     let mut v: Vec<String> = ["Read", "Glob", "Grep", "LS", "WebSearch", "TodoWrite"].iter().map(|s| s.to_string()).collect();
     for c in [
         "ls", "pwd", "cat", "head", "tail", "wc", "file", "stat", "du", "df", "which", "echo", "grep", "rg", "ps", "uptime", "whoami", "uname", "date",
-        "git status", "git diff", "git log", "git show", "git branch",
+        "git status", "git diff", "git log", "git show",
     ] {
         v.push(format!("Bash({c}:*)"));
     }
+    // `git branch:*` would also allow `git branch -D`; only the listing forms are read-only
+    v.extend(["Bash(git branch)", "Bash(git branch --show-current)"].map(String::from));
     for (id, url) in servers {
         let own = ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| url.starts_with(p)) && url.ends_with("/mcp");
         if own {
@@ -437,6 +444,8 @@ mod tests {
         assert!(!a.contains(&"mcp__ot__exec".to_string()));
         assert!(!a.iter().any(|x| x.starts_with("mcp__figma")));
         assert!(!a.iter().any(|x| x.contains("Bash(env") || x.contains("Bash(find")));
+        assert!(!a.iter().any(|x| x.starts_with("Bash(git branch") && x.contains('*')), "git branch -D must ask");
+        assert!(a.contains(&"Bash(git branch --show-current)".to_string()));
     }
 
     #[test]

@@ -404,8 +404,9 @@ fn parse_claude(line: &str) -> Vec<AgentEvent> {
         }
         Some("result") => vec![AgentEvent::Done {
             // a run that failed to start has no result, only its errors
-            result: match v.get("result").and_then(Value::as_str) {
-                Some(r) => r.into(),
+            // a `--json-schema` turn: its validated answer
+            result: match v.get("structured_output").filter(|s| !s.is_null()).map(Value::to_string).or_else(|| v.get("result").and_then(Value::as_str).map(String::from)) {
+                Some(r) => r,
                 None => v.get("errors").and_then(Value::as_array).map(|e| e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default(),
             },
             is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
@@ -669,6 +670,9 @@ pub(crate) struct AgentReq {
     pub team_role: Option<String>,
     /// A turn that may not take board cards (a flow run from a thread), as in a group turn.
     pub no_cards: bool,
+    /// JSON Schema the final answer must follow (Claude's `--json-schema`; Codex ignores it). The
+    /// validated answer comes back as the result, serialized.
+    pub schema: Option<String>,
 }
 
 /// Claude's permission flags for a turn. In `default` and `acceptEdits` a turn with the board server
@@ -696,6 +700,8 @@ pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String
     let mut out = vec![];
     if asks {
         out.extend(["--permission-prompt-tool".to_string(), format!("mcp__{}__approve", crate::board_mcp::NAME)]);
+        // writing forms of allowed read-only commands go to the user
+        out.extend(["--settings".to_string(), serde_json::json!({ "permissions": { "ask": crate::approval::ASK_ALWAYS } }).to_string()]);
     }
     if !allowed.is_empty() {
         out.push("--allowedTools".into());
@@ -734,7 +740,7 @@ pub async fn agent_run(
 ) -> Result<(), String> {
     let (tx, rx) = watch::channel(false);
     runs().lock().map_err(|e| e.to_string())?.insert(run_id.clone(), Run { cancel: tx, team: team_role.is_some() });
-    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role, no_cards: false };
+    let req = AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume: resume.unwrap_or(false), system, skills: skills.unwrap_or(false), mcp: mcp.unwrap_or_default(), files: files.unwrap_or_default(), board, allow: allow.unwrap_or_default(), team_role, no_cards: false, schema: None };
     let res = run_turn(&app, req, rx, &mut |ev| {
         let _ = on_event.send(ev);
     })
@@ -757,7 +763,7 @@ pub(crate) async fn run_turn(
     mut cancel: watch::Receiver<bool>,
     emit: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<(), String> {
-    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role, no_cards } = req;
+    let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role, no_cards, schema } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
     // the board tools, for this turn only; the token is dropped with `_board`
     let _board = board.and_then(|b| crate::board_mcp::register(app, board_run(b, team_role.as_deref(), no_cards)));
@@ -794,6 +800,9 @@ pub(crate) async fn run_turn(
             }
             if let Some(sys) = &system {
                 cmd.args(["--append-system-prompt", sys.as_str()]);
+            }
+            if let Some(schema) = &schema {
+                cmd.args(["--json-schema", schema.as_str()]);
             }
             if skills {
                 cmd.arg("--add-dir").arg(crate::skills::root(app)?);
@@ -948,6 +957,9 @@ mod tests {
             for b in crate::approval::base_allow(&[]) {
                 assert!(al.contains(&b), "{b}");
             }
+            let i = a.iter().position(|x| x == "--settings").expect("ask rules");
+            let v: Value = serde_json::from_str(&a[i + 1]).unwrap();
+            assert!(v.pointer("/permissions/ask").and_then(Value::as_array).unwrap().iter().any(|r| r == "Bash(git diff *--output*)"));
         }
     }
 
@@ -1059,6 +1071,8 @@ mod tests {
     fn parses_result_and_ignores_noise() {
         let l = r#"{"type":"result","subtype":"success","result":"ok","is_error":false,"total_cost_usd":0.01,"duration_ms":5}"#;
         assert_eq!(parse_claude(l), vec![AgentEvent::Done { result: "ok".into(), is_error: false, cost_usd: 0.01, duration_ms: 5 }]);
+        let l = r#"{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"verdict":true,"reason":"ok"},"total_cost_usd":0,"duration_ms":1}"#;
+        assert_eq!(parse_claude(l), vec![AgentEvent::Done { result: r#"{"reason":"ok","verdict":true}"#.into(), is_error: false, cost_usd: 0.0, duration_ms: 1 }]);
         assert!(parse_claude(r#"{"type":"system","subtype":"init"}"#).is_empty());
         assert!(parse_claude("not json").is_empty());
     }

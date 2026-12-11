@@ -24,6 +24,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
 import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Decision } from "./approvalState";
+import { WORK_RULES } from "./agentPrompt";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
 import { notify } from "../notify";
@@ -727,7 +728,7 @@ export function answerProposal(chatId: string, index: number, add: boolean) {
 /** The agent's system instructions: who it is, its rules and what it remembers. `remember`: told how
  *  to save memories (not in team turns, which write none). */
 function systemPrompt(a: Agent, team = false, remember = !team): string {
-  const parts = [`You are "${a.name}", an agent working in OpenTerm.`];
+  const parts = [`You are "${a.name}", an agent working in OpenTerm.`, WORK_RULES];
   if (a.instructions.trim()) parts.push(`Your instructions:\n${a.instructions.trim()}`);
   const skills = attached(a);
   if (skills.length) {

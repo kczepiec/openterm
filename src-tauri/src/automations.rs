@@ -578,6 +578,20 @@ fn agent_cwd(target: &HostTarget) -> Option<String> {
     }
 }
 
+/// What an agent Condition must answer on Claude (`--json-schema`): the verdict and a short reason.
+const VERDICT_SCHEMA: &str = r#"{"type":"object","properties":{"verdict":{"type":"boolean","description":"true for YES, false for NO"},"reason":{"type":"string","description":"One sentence: why"}},"required":["verdict","reason"],"additionalProperties":false}"#;
+
+/// An agent Condition's answer: the structured verdict and its reason (Claude), else YES/NO in
+/// the text (Codex, or a CLI without `--json-schema`).
+fn verdict(answer: &str) -> Option<(bool, Option<String>)> {
+    if let Ok(v) = serde_json::from_str::<Value>(answer.trim())
+        && let Some(y) = v.get("verdict").and_then(Value::as_bool)
+    {
+        return Some((y, v.get("reason").and_then(Value::as_str).map(String::from)));
+    }
+    yes_no(answer).map(|y| (y, None))
+}
+
 /// Reads YES/NO (or TAK/NIE) from the first or last word of an answer.
 fn yes_no(answer: &str) -> Option<bool> {
     let word = |w: &str| match w.trim_matches(|c: char| !c.is_alphabetic()).to_uppercase().as_str() {
@@ -664,6 +678,51 @@ async fn ask_agent(
     Ok(AgentAnswer { text, session })
 }
 
+/// Pauses before each new try of an agent turn that hit a passing error, in ms.
+const RETRY_DELAYS_MS: [u64; 2] = if cfg!(test) { [1, 1] } else { [5_000, 20_000] };
+
+/// An error that may pass when the turn is tried again soon: the API overloaded or down, or the
+/// network. Never a usage limit (it resets in hours), a refused session or anything else.
+fn transient(err: &str) -> bool {
+    let e = err.to_lowercase();
+    if ["usage limit", "limit reached", "no conversation found"].iter().any(|s| e.contains(s)) {
+        return false;
+    }
+    [
+        "overloaded", "api error: 5", "api error: 429", "status code 5", "rate_limit_error", "internal server error", "service unavailable",
+        "bad gateway", "gateway timeout", "econnreset", "etimedout", "econnrefused", "socket hang up", "fetch failed", "network error",
+        "connection error",
+    ]
+    .iter()
+    .any(|s| e.contains(s))
+}
+
+/// `ask_agent`, tried again after a pause (`RETRY_DELAYS_MS`) while it fails with a passing error.
+/// `req` builds each try's request, so a new conversation gets a new id. Stop ends the wait.
+async fn ask_retrying(
+    agent: &AgentRunner,
+    accounts: &Accounts,
+    req: &(dyn Fn() -> AgentReq + Send + Sync),
+    cancel: watch::Receiver<bool>,
+    timeout: Duration,
+    on: &mut (dyn FnMut(&str) + Send),
+) -> Result<AgentAnswer, String> {
+    let mut tries = 0;
+    loop {
+        let res = ask_agent(agent, accounts, req(), cancel.clone(), timeout, on).await;
+        let Err(e) = &res else { return res };
+        let Some(ms) = RETRY_DELAYS_MS.get(tries).copied().filter(|_| transient(e) && !*cancel.borrow()) else { return res };
+        tries += 1;
+        let first = e.lines().next().unwrap_or_default();
+        on(&format!("{}\n", crate::t!("passing error, trying again in {} s ({}/{}): {}", "chwilowy błąd, ponawiam za {} s ({}/{}): {}", ms / 1000, tries, RETRY_DELAYS_MS.len(), first)));
+        let mut c = cancel.clone();
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+            _ = async { while !*c.borrow() { if c.changed().await.is_err() { std::future::pending::<()>().await } } } => return res,
+        }
+    }
+}
+
 /// The session an Agent node resumes, if any: with `continue`, the latest earlier session in this run
 /// on the node's account and kind; else, unless `fresh`, the node's own last session in the thread.
 /// `kind`: the kind the node runs on (its account's, its own, or the default).
@@ -682,6 +741,19 @@ fn pick_session(node: &Node, kind: Kind, ran: &[(String, NodeSession)], stored: 
 /// What `claude --resume` answers for a session it does not have.
 fn session_missing(err: &str) -> bool {
     err.to_lowercase().contains("no conversation found")
+}
+
+/// A node's result with spacing evened out, hashed; none for an empty one (a silent failed check
+/// such as `test -f done` says nothing about progress).
+fn fingerprint(result: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let words: Vec<&str> = result.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    words.hash(&mut h);
+    Some(h.finish())
 }
 
 /// How many times a node may run in one flow: default 3, 1..=10.
@@ -784,6 +856,8 @@ async fn run_host(
     let mut runs = vec![0u32; graph.nodes.len()];
     let mut latest = slot.clone();
     let mut visits = 0u32;
+    // a fingerprint of each node's last result, for `no progress` (see `same_result`)
+    let mut results: Vec<Option<u64>> = vec![None; graph.nodes.len()];
     // a node can repeat when it has a limit or an edge leads back to it
     let repeats = |ni: usize| {
         graph.nodes[ni].max_runs.is_some()
@@ -888,6 +962,8 @@ async fn run_host(
         let end = |status: &'static str, cancel: &watch::Receiver<bool>| if status == "failed" && *cancel.borrow() { "cancelled" } else { status };
         stage("running", None);
         let start = Instant::now();
+        // what this run gives `same_result`: an Agent answer, or the output of a failed Command
+        let mut result: Option<String> = None;
         match &node.kind {
             NodeKind::Command { command, continue_on_error, timeout_secs } => {
                 let timeout = Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_STEP_TIMEOUT));
@@ -917,6 +993,9 @@ async fn run_host(
                 flow(node, run_no, "step", json!({"status": status, "text": output}));
                 stage(end(status, &cancel), None);
                 last_out = output.clone();
+                if !ok {
+                    result = Some(output.clone());
+                }
                 last = Some((ok, output));
                 cur = if ok {
                     graph.next(&node.id, None)
@@ -937,7 +1016,7 @@ async fn run_host(
                     CondTest::Agent => {
                         let prev = prev_output(&last);
                         // in a thread, the thread's account and kind stand in for none; still read-only, never resumed
-                        let req = AgentReq {
+                        let req = || AgentReq {
                             provider_id: provider.clone().filter(|p| !p.is_empty()).or_else(|| ctx.and_then(|c| c.provider_id.clone())),
                             kind: agent_kind.or(ctx.and_then(|c| c.kind)),
                             prompt: condition_prompt(&value.replace(PREV_OUTPUT, &prev), &prev),
@@ -946,16 +1025,21 @@ async fn run_host(
                             permission_mode: Some("plan".into()),
                             session_id: None,
                             resume: false, system: None, skills: false, mcp: vec![], files: vec![], board: None, allow: vec![], team_role: None, no_cards: false,
+                            schema: Some(VERDICT_SCHEMA.into()),
                         };
                         let mut sink = |chunk: &str| {
                             upd(&run, |r| append_output(&mut r.hosts[hi].steps[si].output, chunk));
                             progress("running", Some(chunk));
                         };
                         let timeout = Duration::from_secs(DEFAULT_STEP_TIMEOUT);
-                        let res = ask_agent(&env.agent, &env.accounts, req, cancel.clone(), timeout, &mut sink).await;
-                        let err = match res.map(|a| (yes_no(&a.text), a.text)) {
-                            Ok((Some(y), a)) => {
+                        let res = ask_retrying(&env.agent, &env.accounts, &req, cancel.clone(), timeout, &mut sink).await;
+                        let err = match res.map(|a| (verdict(&a.text), a.text)) {
+                            Ok((Some((y, reason)), a)) => {
                                 answer = a;
+                                // a structured verdict streams no text: its reason shows instead
+                                if let Some(r) = reason.filter(|r| !r.trim().is_empty()) {
+                                    sink(&format!("{}\n", r.trim()));
+                                }
                                 Ok(y)
                             }
                             Ok((None, a)) => Err(crate::t!("the agent did not answer yes or no: {a}", "agent nie odpowiedział tak ani nie: {a}")),
@@ -1030,7 +1114,7 @@ async fn run_host(
                         permission_mode: Some(permission.clone()),
                         session_id: Some(s.map_or_else(|| uuid::Uuid::new_v4().to_string(), |s| s.id.clone())),
                         resume: s.is_some(),
-                        system: None, skills: false, mcp: vec![], files: vec![], board: None, allow: vec![], team_role: None, no_cards: false,
+                        system: None, skills: false, mcp: vec![], files: vec![], board: None, allow: vec![], team_role: None, no_cards: false, schema: None,
                     };
                     // a thread's turn: the agent's mode, approvals, board server and prompt; no cards
                     if let Some(c) = ctx {
@@ -1058,10 +1142,10 @@ async fn run_host(
                     progress("running", Some(chunk));
                 };
                 let timeout = Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_STEP_TIMEOUT));
-                let mut res = ask_agent(&env.agent, accounts, req(picked.as_ref()), cancel.clone(), timeout, &mut sink).await;
+                let mut res = ask_retrying(&env.agent, accounts, &|| req(picked.as_ref()), cancel.clone(), timeout, &mut sink).await;
                 if picked.is_some() && res.as_ref().is_err_and(|e| session_missing(e)) {
                     sink(&format!("{}\n", crate::i18n::tr("the conversation is gone; starting a new one", "tej rozmowy już nie ma; zaczynam nową")));
-                    res = ask_agent(&env.agent, accounts, req(None), cancel.clone(), timeout, &mut sink).await;
+                    res = ask_retrying(&env.agent, accounts, &|| req(None), cancel.clone(), timeout, &mut sink).await;
                 }
                 files_sent = true;
                 let res = res.map(|a| {
@@ -1088,6 +1172,7 @@ async fn run_host(
                         flow(node, run_no, "answer", json!({"text": text}));
                         stage(status, None);
                         last_answer = Some(text.clone());
+                        result = Some(text.clone());
                     }
                     Err(e) => stage(end(status, &cancel), Some(e)),
                 }
@@ -1103,6 +1188,21 @@ async fn run_host(
                     None
                 };
             }
+        }
+        // the same answer, or the same failure, as this node's previous run: the loop goes nowhere
+        if let Some(fp) = result.as_deref().and_then(fingerprint) {
+            if results[ni] == Some(fp) && !*cancel.borrow() {
+                let name = node_label(node);
+                last_out = crate::t!(
+                    "stopped: no progress, {name} gave the same result as on its previous run",
+                    "zatrzymano: brak postępu, {name} dał ten sam wynik co poprzednio"
+                );
+                mark(si, "failed", last_out.clone());
+                stage("failed", Some(&last_out));
+                host_ok = false;
+                break;
+            }
+            results[ni] = Some(fp);
         }
     }
     // everything not reached is skipped
@@ -1930,6 +2030,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_failure_twice_ends_the_loop() {
+        // check fails the same way after each fix: stop at its second run, not at its limit of 5
+        let mut check = limited(cmd("check", "echo 'test x failed'; false"), 5);
+        check.name = Some("Check".into());
+        let nodes = vec![check, limited(cmd("fix", "true"), 5)];
+        let edges = vec![edge("trigger", "check", None), edge("check", "fix", Some(Branch::Fail)), edge("fix", "check", None)];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(r.status, "failed");
+        let c = ran_of(&r, "check");
+        assert_eq!(c.len(), 2);
+        assert!(c[1].output.contains("no progress, Check gave the same result"), "{}", c[1].output);
+        assert_eq!(ran_of(&r, "fix").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn silent_or_changing_results_keep_looping() {
+        // a silent failing check is no sign of being stuck; it ends at its limit as before
+        let nodes = vec![limited(cmd("check", "false"), 3), limited(cmd("fix", "true"), 5)];
+        let edges = vec![edge("trigger", "check", None), edge("check", "fix", Some(Branch::Fail)), edge("fix", "check", None)];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(ran_of(&r, "check").len(), 3);
+        // a failure whose output changes keeps looping
+        let nodes = vec![limited(cmd("check", "echo $$; false"), 3), limited(cmd("fix", "true"), 5)];
+        let edges = vec![edge("trigger", "check", None), edge("check", "fix", Some(Branch::Fail)), edge("fix", "check", None)];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(ran_of(&r, "check").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn same_answer_twice_ends_the_loop() {
+        // the fake agent echoes its prompt, so a loop of one agent answers the same each time
+        let nodes = vec![limited(agent("a", "same"), 5), limited(cmd("b", "true"), 5)];
+        let edges = vec![edge("trigger", "a", None), edge("a", "b", None), edge("b", "a", None)];
+        let r = run_auto(auto_with(vec![], nodes, edges)).await;
+        assert_eq!(r.status, "failed");
+        assert_eq!(ran_of(&r, "a").len(), 2);
+        assert!(r.reply.as_deref().unwrap_or_default().contains("no progress"));
+    }
+
+    #[tokio::test]
     async fn fail_loop_is_capped() {
         let nodes = vec![limited(cmd("a", "false"), 10), limited(cmd("b", "false"), 10)];
         let edges = vec![edge("trigger", "a", None), edge("a", "b", Some(Branch::Fail)), edge("b", "a", Some(Branch::Fail))];
@@ -2150,6 +2290,70 @@ mod tests {
         assert!(seen[0].2 && !seen[1].2);
         assert_eq!(status_of(&r, "g").status, "ok");
         assert_eq!(r.sessions, vec![("g".to_string(), sess("p1", Kind::Claude, "s1"))]);
+    }
+
+    #[test]
+    fn verdicts() {
+        assert_eq!(verdict(r#"{"verdict":true,"reason":"tests pass"}"#), Some((true, Some("tests pass".into()))));
+        assert_eq!(verdict(r#"{"verdict":false,"reason":""}"#), Some((false, Some(String::new()))));
+        assert_eq!(verdict("No."), Some((false, None)));
+        assert_eq!(verdict(r#"{"answer":"yes"}"#), None);
+        assert!(serde_json::from_str::<Value>(VERDICT_SCHEMA).is_ok());
+    }
+
+    #[tokio::test]
+    async fn agent_condition_asks_for_a_verdict() {
+        let ask = cond("c", CondTest::Agent, "done?");
+        let auto = auto_with(vec![], vec![ask], vec![edge("trigger", "c", None)]);
+        let (a, seen) = request_agent();
+        run_with(&auto, &HashMap::new(), None, a).await;
+        assert_eq!(seen.lock().unwrap()[0].schema.as_deref(), Some(VERDICT_SCHEMA));
+    }
+
+    #[test]
+    fn passing_errors() {
+        for e in ["API Error: 529 {\"type\":\"overloaded_error\"}", "API Error: 500 Internal server error", "fetch failed", "Connection error.", "read ECONNRESET"] {
+            assert!(transient(e), "{e}");
+        }
+        for e in ["Claude AI usage limit reached|1765000000", "No conversation found with session ID: x", "Stopped", "invalid session id", "timed out (1800 s)"] {
+            assert!(!transient(e), "{e}");
+        }
+    }
+
+    /// Fails the first `fails` turns with `error`, then answers like `fake_agent`; counts the turns.
+    fn flaky_agent(fails: usize, error: &'static str) -> (AgentRunner, Arc<Mutex<usize>>) {
+        let n = Arc::new(Mutex::new(0usize));
+        let (inner, n2) = (fake_agent(), n.clone());
+        let agent: AgentRunner = Arc::new(move |req: AgentReq, cancel, mut sink: AgentSink| {
+            let k = { let mut g = n2.lock().unwrap(); *g += 1; *g };
+            if k <= fails {
+                return Box::pin(async move {
+                    sink(AgentEvent::Error { message: error.into() });
+                    Ok(())
+                });
+            }
+            inner(req, cancel, sink)
+        });
+        (agent, n)
+    }
+
+    #[tokio::test]
+    async fn passing_errors_are_tried_again() {
+        let auto = auto_with(vec![], vec![agent("a", "one")], vec![edge("trigger", "a", None)]);
+        let (a, n) = flaky_agent(2, "API Error: 529 overloaded");
+        let r = run_with(&auto, &HashMap::new(), None, a).await;
+        assert_eq!(*n.lock().unwrap(), 3);
+        assert_eq!(status_of(&r, "a").status, "ok");
+        // a third passing error is the end
+        let (a, n) = flaky_agent(3, "API Error: 529 overloaded");
+        let r = run_with(&auto, &HashMap::new(), None, a).await;
+        assert_eq!(*n.lock().unwrap(), 3);
+        assert_eq!(status_of(&r, "a").status, "failed");
+        // other errors are not tried again
+        let (a, n) = flaky_agent(1, "Claude AI usage limit reached");
+        let r = run_with(&auto, &HashMap::new(), None, a).await;
+        assert_eq!(*n.lock().unwrap(), 1);
+        assert_eq!(status_of(&r, "a").status, "failed");
     }
 
     #[tokio::test]

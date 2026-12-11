@@ -1020,6 +1020,15 @@ function groupTurn(chatId: string, agentId: string, prompt: string): Promise<Tur
   });
 }
 
+/** The agents of a team thread with a turn running, and those waiting to start one. */
+export function teamTurns(chatId: string): { running: string[]; waiting: string[] } {
+  const pre = `${chatId}:`;
+  return {
+    running: [...running.keys()].filter((k) => k.startsWith(pre)).map((k) => k.slice(pre.length)),
+    waiting: waiting.filter((w) => w.chatId === chatId).map((w) => w.agentId),
+  };
+}
+
 /** Stops every turn of a team thread, and the ones waiting to start. */
 export function stopGroup(chatId: string) {
   waiting = waiting.filter((w) => w.chatId !== chatId);

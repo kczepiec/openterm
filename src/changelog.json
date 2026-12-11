@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.22",
+    "changes": [
+      { "type": "added", "en": "Agents can propose new OpenTerm agents from a chat: a card shows the name, mode and instructions, and the agent is created only when you click Add.", "pl": "Agenci mogą proponować nowych agentów OpenTerm z czatu: karta pokazuje nazwę, tryb i instrukcje, a agent powstaje dopiero po kliknięciu Dodaj." },
+      { "type": "fixed", "en": "Agents: \"Always allow\" now applies at once, for the rest of the running turn, instead of asking again until the next message.", "pl": "Agenci: „Zawsze zezwalaj” działa od razu, do końca trwającej tury, zamiast pytać ponownie aż do następnej wiadomości." },
+      { "type": "improved", "en": "Agents: a new \"Ask before edits\" access option.", "pl": "Agenci: nowa opcja dostępu „Pytaj przed edycją”." }
+    ]
+  },
+  {
     "version": "0.2.21",
     "changes": [
       { "type": "improved", "en": "Agent loops are sturdier: a step that hits a passing API or network error is tried again twice, a loop that keeps giving the same answer or the same failure stops with \"no progress\", and agent conditions give a clear yes or no with a reason.", "pl": "Pętle agentów są odporniejsze: krok, który trafi na chwilowy błąd API lub sieci, jest ponawiany jeszcze dwa razy, pętla dająca wciąż tę samą odpowiedź albo ten sam błąd zatrzymuje się z komunikatem „brak postępu”, a warunki agenta dają jasne tak lub nie z uzasadnieniem." },

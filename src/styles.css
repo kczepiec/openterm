@@ -797,9 +797,9 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 .sidebar.slim .side-remove { display: none !important; }
 .sidebar.slim .ws-menu { right: auto; width: 240px; }
 .sidebar .side-ring { transition: background-color .12s ease, transform .28s var(--rail-ease); transform-origin: left center; }
-/* scaled from the left edge, so nudge left to centre the 40px ring on the icon column (x ≈ 28px) */
-.sidebar.slim .side-ring { transform: translateX(-4px) scale(.77); }
-.sidebar.slim .side-ring:active { transform: translateX(-4px) scale(.72); }
+/* scaled from the left edge, so nudge left to centre the 40px ring on the icon column (x = 28.5px) */
+.sidebar.slim .side-ring { transform: translateX(-3.5px) scale(.77); }
+.sidebar.slim .side-ring:active { transform: translateX(-3.5px) scale(.72); }
 @media (prefers-reduced-motion: reduce) { .sidebar, .sidebar * { transition-duration: 0s !important; transition-delay: 0s !important; } }
 
 /* right panel slides in like the sidebar rail */
@@ -828,3 +828,8 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 .sidebar.slim .nav li { width: 32px; margin-left: 2.5px; padding: 0 0 0 7.5px; }
 .sidebar .nav-indicator { transition: transform .42s var(--spring), height .42s var(--spring), left .28s var(--rail-ease), width .28s var(--rail-ease); }
 .sidebar.slim .nav-indicator { left: 2.5px; right: auto; width: 32px; }
+/* projects take the same 32px squares; the folder icon (15px) lands on the icon column */
+.sidebar .side-list li { transition: background-color var(--dur) var(--ease-out), color var(--dur) var(--ease-out), width .28s var(--rail-ease), margin .28s var(--rail-ease), padding .28s var(--rail-ease); }
+.sidebar.slim .side-list li:has(> svg:first-child) { width: 32px; height: 32px; margin-left: 2.5px; padding: 0 0 0 8.5px; border-radius: 8px; }
+/* the plus buttons sit half a pixel right of the column */
+.sidebar.slim .side-label > button { transform: translateX(-.5px); }

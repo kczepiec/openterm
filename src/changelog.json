@@ -1,5 +1,11 @@
 [
   {
+    "version": "0.2.13",
+    "changes": [
+      { "type": "fixed", "en": "Collapsed sidebar: projects, the plus buttons and the account rings line up with the icons above them.", "pl": "Zwinięty pasek boczny: projekty, plusy i pierścienie kont stoją w jednej linii z ikonami nad nimi." }
+    ]
+  },
+  {
     "version": "0.2.12",
     "changes": [
       { "type": "fixed", "en": "The window no longer shows its traffic lights alone for a moment at launch; it appears once the app is drawn.", "pl": "Przy starcie okno nie pokazuje już przez chwilę samych przycisków; pojawia się, gdy aplikacja jest narysowana." },

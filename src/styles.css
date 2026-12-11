@@ -681,10 +681,9 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 .pxm-dialog-actions { margin-top: 4px; }
 /* fields and previews inside dialogs sit sunken in the sheet */
 .run-dialog { padding: 20px; gap: 14px; }
-.run-field input { border: 0; background: var(--s-sunken); box-shadow: inset 0 1px 2px rgba(0,0,0,.3); }
-.app.light .run-field input { box-shadow: inset 0 1px 2px rgba(20,20,40,.08); }
-.run-field input:focus { box-shadow: inset 0 1px 2px rgba(0,0,0,.3), 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); }
-.run-preview { border: 0; background: var(--s-sunken); border-radius: 10px; }
+.run-field input { border: 0; border-radius: 9px; background: color-mix(in srgb, var(--text) 6%, transparent); }
+.run-field input:focus { background: color-mix(in srgb, var(--text) 4%, transparent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); }
+.run-preview { border: 0; background: color-mix(in srgb, var(--text) 5%, transparent); border-radius: 10px; }
 .run-warn { border-radius: 10px; color: var(--red); background: color-mix(in srgb, var(--red) 11%, transparent); }
 .app.light .run-warn { color: #c62828; }
 .set-side { border-right: 0; background: color-mix(in srgb, var(--s-raised), #000 18%); }

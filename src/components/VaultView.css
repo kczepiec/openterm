@@ -6,8 +6,8 @@
 .vault-state.ok svg { color: var(--green); }
 .vault-state.bad { color: var(--red) !important; }
 
-.vault-how { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.1fr); align-items: center; gap: 14px; margin-bottom: 26px; padding: 14px 16px;
-  border-radius: 12px; background: var(--s-sunken); }
+.vault-how { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.1fr); align-items: center; gap: 14px; margin-bottom: 16px; padding: 12px 14px 12px 16px;
+  border-radius: 16px; background: color-mix(in srgb, var(--bg-elev), transparent 45%); }
 .vault-how-icon { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; color: var(--text-dim); background: color-mix(in srgb, var(--text) 6%, transparent); }
 .vault-how-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .vault-how-label { font-size: 13px; font-weight: 600; color: var(--text); }
@@ -19,56 +19,66 @@
 .vault-how .c-dim { color: var(--text-faint); }
 @media (max-width: 1100px) { .vault-how { grid-template-columns: auto minmax(0, 1fr); } .vault-how code { grid-column: 1 / -1; } }
 
-.vault-group { margin-bottom: 24px; }
-.vault-group-title { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; padding: 0 2px; font-size: 13px; font-weight: 600; color: var(--text); }
-.vault-group-title svg { color: var(--text-dim); }
-.vault-group-title span { min-width: 20px; padding: 0 6px; border-radius: 99px; text-align: center; font-size: 11px; font-weight: 600; line-height: 18px;
-  color: var(--text-dim); background: var(--s-sunken); font-variant-numeric: tabular-nums; }
-/* a group is one card of rows, like a settings card */
-.vault-list { list-style: none; margin: 0; padding: 4px; display: flex; flex-direction: column; gap: 2px; border-radius: 14px; background: var(--s-raised); box-shadow: var(--sh-1); }
-.vault-row { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 8px 8px 8px 10px; border-radius: 10px; transition: background-color .15s ease; }
-.vault-row:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
-.vault-row-icon { flex: none; width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: var(--text-dim); background: var(--s-sunken); }
-.vault-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.vault-row-name { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--text); background: none; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.vault-row-note { font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.vault-row-note i { color: var(--text-faint); font-style: normal; }
-.vault-row-note b { color: var(--red); font-weight: 500; }
-.vault-user { flex: none; display: inline-flex; align-items: center; gap: 5px; max-width: 160px; height: 22px; padding: 0 8px; border-radius: 99px; font-size: 11.5px; color: var(--text-soft);
-  background: var(--s-sunken); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.vault-mask { flex: none; font-size: 10px; letter-spacing: 2px; color: var(--text-faint); }
-.vault-row-actions { flex: none; display: flex; gap: 2px; opacity: 0; transition: opacity .15s ease; }
-.vault-row:hover .vault-row-actions, .vault-row-actions:focus-within, .vault-row-actions:has(.danger) { opacity: 1; }
+/* secrets: one soft column per kind holding cards, the same as the board */
+.vault-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; align-items: start; }
+.vault-col { display: flex; flex-direction: column; border-radius: 16px; background: color-mix(in srgb, var(--bg-elev), transparent 45%); }
+.vault-col-head { display: flex; align-items: center; gap: 9px; height: 46px; padding: 0 12px 0 16px; color: var(--text-dim); }
+.vault-col-name { font-size: 13px; font-weight: 600; letter-spacing: -.005em; color: var(--text); }
+.vault-count { min-width: 20px; height: 18px; padding: 0 6px; border-radius: 9px; display: grid; place-items: center; font-size: 11px; font-weight: 600;
+  color: var(--text-dim); background: color-mix(in srgb, var(--text) 7%, transparent); font-variant-numeric: tabular-nums; }
+.vault-col-list { display: flex; flex-direction: column; gap: 8px; padding: 2px 10px 10px; }
+.vault-item { display: flex; flex-direction: column; gap: 4px; padding: 12px 12px 8px 14px; border-radius: 12px; background: var(--bg-card);
+  box-shadow: 0 1px 2px rgba(0,0,0,.28), 0 4px 12px -6px rgba(0,0,0,.35); animation: item-in .4s var(--spring) backwards; transition: background-color .15s ease; }
+.app.light .vault-item { box-shadow: 0 1px 2px rgba(20,20,40,.08), 0 4px 12px -6px rgba(20,20,40,.12); }
+.vault-item:hover { background: color-mix(in srgb, var(--bg-card), var(--text) 3.5%); }
+.vault-item-name { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--text); background: none; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-item-note { font-size: 12px; line-height: 1.45; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-item-note i { color: var(--text-faint); font-style: normal; }
+.vault-item-note b { color: var(--red); font-weight: 500; }
+.vault-item-foot { display: flex; align-items: center; gap: 8px; min-height: 26px; margin-top: 2px; }
+.vault-user { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 60%; height: 20px; padding: 0 7px; border-radius: 6px; font-size: 11.5px; color: var(--text-soft);
+  background: color-mix(in srgb, var(--text) 6%, transparent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-mask { flex: none; font-size: 9px; letter-spacing: 2px; color: var(--text-faint); }
+.vault-item-actions { flex: none; display: flex; gap: 2px; opacity: 0; transition: opacity .15s ease; }
+.vault-item:hover .vault-item-actions, .vault-item-actions:focus-within, .vault-item-actions:has(.danger) { opacity: 1; }
+.vault-add { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 10px; border-radius: 10px; font-size: 12.5px; color: var(--text-faint); background: transparent;
+  transition: background-color .15s ease, color .15s ease; }
+.vault-add:hover { color: var(--text-soft); background: color-mix(in srgb, var(--text) 5%, transparent); }
 .icon-btn.danger { color: var(--red); }
 
-.vault-locked, .vault-empty { max-width: 440px; margin: 36px auto; padding: 28px 24px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px;
-  border-radius: 12px; background: var(--s-raised); box-shadow: var(--sh-1); }
-.vault-locked-icon { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; color: var(--text-soft); background: var(--s-sunken); }
-.vault-locked h3, .vault-empty h3 { margin: 8px 0 0; font-size: 15px; font-weight: 600; }
-.vault-locked p, .vault-empty p { margin: 0 0 8px; font-size: 13px; color: var(--text-dim); line-height: 1.55; }
-.vault-empty code { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border-radius: 6px; color: var(--text-soft); background: var(--s-sunken); }
+.vault-locked { max-width: 440px; margin: 36px auto; padding: 28px 24px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px;
+  border-radius: 16px; background: color-mix(in srgb, var(--bg-elev), transparent 45%); }
+.vault-locked-icon { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; color: var(--text-soft); background: var(--bg-card); box-shadow: var(--sh-1); }
+.vault-locked h3 { margin: 8px 0 0; font-size: 15px; font-weight: 600; }
+.vault-locked p { margin: 0 0 8px; font-size: 13px; color: var(--text-dim); line-height: 1.55; }
 
 /* add / edit sheet; surface, radius and shadow come from the shared dialog rule in styles.css */
 .vault-overlay { align-items: center; padding-top: 0; }
-.vault-sheet { width: min(520px, calc(100vw - 48px)); max-height: calc(100vh - 80px); overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px 20px;
-  display: flex; flex-direction: column; gap: 12px; }
-/* header, cards and rows follow the settings dialog */
-.vault-form-head { display: flex; align-items: center; justify-content: space-between; padding: 0 0 4px 4px; }
-.vault-form-head strong { font-size: 18px; font-weight: 600; letter-spacing: -.01em; }
-.vault-sheet .set-row { min-height: 0; padding: 12px 14px; }
-.vault-sheet .set-row:hover { background: transparent; }
-.vault-kinds { gap: 6px; }
-.vault-kinds button { color: var(--text-dim); background: var(--s-sunken); box-shadow: none; }
+.vault-sheet { width: min(480px, calc(100vw - 48px)); max-height: calc(100vh - 80px); overflow-y: auto; overscroll-behavior: contain; padding: 18px 20px 20px;
+  display: flex; flex-direction: column; gap: 16px; }
+.vault-form-head { display: flex; align-items: center; justify-content: space-between; }
+.vault-form-head strong { font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
+/* segmented type picker: a quiet track, the chosen kind lifted */
+.vault-kinds { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 3px; border-radius: 10px; background: color-mix(in srgb, var(--text) 6%, transparent); }
+.vault-kinds button { display: flex; align-items: center; justify-content: center; gap: 7px; height: 32px; border-radius: 8px; font-size: 12.5px; color: var(--text-dim);
+  background: transparent; transition: background-color .2s ease, color .2s ease, box-shadow .25s var(--ease-out); }
 .vault-kinds button:hover { color: var(--text); }
-.vault-kinds button.on { color: var(--text); background: var(--s-raised); box-shadow: var(--sh-1); }
-.vault-field { display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: var(--text); }
+.vault-kinds button.on { color: var(--text); background: var(--bg-card); box-shadow: 0 1px 2px rgba(0,0,0,.28), 0 2px 6px -2px rgba(0,0,0,.3); }
+.app.light .vault-kinds button.on { background: #fff; box-shadow: 0 1px 2px rgba(20,20,40,.1), 0 2px 6px -2px rgba(20,20,40,.1); }
+.vault-field { display: flex; flex-direction: column; gap: 7px; font-size: 12.5px; font-weight: 500; color: var(--text-soft); }
 .vault-field > span { display: flex; align-items: baseline; gap: 6px; }
-.vault-field i { font-size: 12px; color: var(--text-faint); font-style: normal; }
-.vault-sheet .field { width: 100%; height: 34px; }
+.vault-field i { font-weight: 400; font-size: 12px; color: var(--text-faint); font-style: normal; }
+/* fields are a tint of the text colour, so they read on any sheet tone, light or dark, solid or see-through */
+.vault-input { width: 100%; height: 36px; padding: 0 11px; border: 0; border-radius: 9px; outline: none; font: inherit; font-size: 13px; font-weight: 400; color: var(--text);
+  background: color-mix(in srgb, var(--text) 6%, transparent); transition: background-color .15s ease, box-shadow .15s ease; }
+.vault-input.mono { font-family: var(--mono); font-size: 12.5px; }
+.vault-input::placeholder { color: var(--text-faint); }
+.vault-input:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.vault-input:focus { background: color-mix(in srgb, var(--text) 4%, transparent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); }
 .vault-name-input { position: relative; }
-.vault-name-input i { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); font-family: var(--mono); color: var(--text-faint); pointer-events: none; }
-.vault-name-input input, .vault-sheet .vault-name-input .field { width: 100%; padding-left: 24px; }
-.vault-usage { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-faint); }
-.vault-usage code { font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 6px; color: var(--text-soft); background: var(--s-sunken); }
-.vault-form-foot { display: flex; align-items: center; gap: 8px; padding: 4px 4px 0; }
+.vault-name-input i { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); font-family: var(--mono); font-size: 12.5px; color: var(--text-faint); pointer-events: none; }
+.vault-name-input .vault-input { padding-left: 24px; }
+.vault-usage { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 400; color: var(--text-faint); }
+.vault-usage code { font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 6px; color: var(--text-soft); background: color-mix(in srgb, var(--text) 6%, transparent); }
+.vault-form-foot { display: flex; align-items: center; gap: 8px; padding-top: 2px; }
 .vault-foot { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-faint); }

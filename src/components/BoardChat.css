@@ -33,6 +33,17 @@
 .bc-ask .btn.ghost:hover { color: var(--text); background: var(--bg-hover); }
 .bc-ask .btn svg { margin-left: -2px; }
 
+/* an agent proposed by an agent: the card's box, its instructions folded in a sunken well */
+.bc-agent-name { display: flex; align-items: center; gap: 8px; }
+.bc-instr { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 2px; padding: 9px 11px; border-radius: 9px; background: var(--s-sunken); }
+.bc-instr-text { align-self: stretch; font-size: 12px; line-height: 1.5; color: var(--text-soft); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; }
+.bc-instr-text.folded { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.bc-instr-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px 2px 2px; margin-left: -2px; border: 0; border-radius: 6px;
+  background: transparent; font: inherit; font-size: 11.5px; color: var(--text-dim); cursor: pointer; }
+.bc-instr-toggle:hover { color: var(--text); background: var(--bg-hover); }
+.bc-instr-toggle svg { transition: transform .16s var(--ease-out, ease-out); }
+.bc-instr-toggle svg.up { transform: rotate(180deg); }
+
 /* the agent's cards in progress, pinned above the thread */
 .bc-pins { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 14px 28px 0; }
 .bc-pin { display: flex; align-items: center; gap: 9px; min-width: 0; height: 38px; padding: 0 8px 0 12px; border-radius: 11px;

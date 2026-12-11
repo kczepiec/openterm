@@ -131,7 +131,43 @@ function mockTeamRun(a: Record<string, unknown>) {
   });
 }
 
+/** Preview only: an agent proposes an OpenTerm agent (board_mcp.rs `agent_propose`), as the backend
+ *  sends it after its checks. `at`: the thread, else the first agent thread. */
+function mockAgentPropose(at?: { chatId: string; agentId: string }) {
+  const chats = JSON.parse(localStorage.getItem("openterm.chats") ?? "[]") as { id: string; agentId?: string }[];
+  const chat = at ?? (() => { const c = chats.find((x) => x.agentId); return c && { chatId: c.id, agentId: c.agentId! }; })();
+  if (!chat) return "no agent chat";
+  void emit("board-tool", {
+    request: crypto.randomUUID(), agentId: chat.agentId, chatId: chat.chatId, name: "agent_propose",
+    args: {
+      name: "Release captain", description: "Prepares releases: changelog, version bump, tag and notes. Never pushes without asking.",
+      instructions: "You prepare OpenTerm releases.\nRead the commits since the last tag and write the changelog in plain English.\nBump the version in package.json, Cargo.toml and tauri.conf.json together.\nRun the tests before you tag.\nAsk before any push.\nKeep release notes short: what changed for the user, not how.",
+      mode: "default", skills: ["release"],
+    },
+  });
+  return "proposed";
+}
+
+/** Preview only: a plain turn whose message mentions agents: the agent proposes one and answers. */
+function mockPlainRun(a: Record<string, unknown>) {
+  const ch = a.onEvent as Cb;
+  let idx = 0;
+  const send = (m: unknown) => (window as any).__TAURI_INTERNALS__.runCallback(ch.id, { message: m, index: idx++ });
+  const board = a.board as { chatId: string; agentId: string } | null;
+  return new Promise<null>((done) => {
+    const timer = window.setTimeout(() => {
+      if (board) mockAgentPropose({ chatId: board.chatId, agentId: board.agentId });
+      send({ type: "text", text: "I proposed a release agent above. Add it if it looks right." });
+      send({ type: "done", result: "", is_error: false, cost_usd: 0, duration_ms: 900 });
+      mockRuns.delete(a.runId as string);
+      done(null);
+    }, 900);
+    mockRuns.set(a.runId as string, () => { window.clearTimeout(timer); send({ type: "error", message: "Stopped" }); done(null); });
+  });
+}
+
 export function installDevMock() {
+  (window as unknown as { __agentPropose: typeof mockAgentPropose }).__agentPropose = mockAgentPropose;
   (window as unknown as { __approval: typeof mockApproval }).__approval = mockApproval;
   (window as unknown as { __teamAsk: typeof mockTeamAsk }).__teamAsk = mockTeamAsk;
   // ?shot: skip onboarding so a fresh headless browser lands on the main view (README screenshots)
@@ -289,7 +325,8 @@ case "providers_list": return [
       }
       case "team_reset": mockTeamAsks.clear(); return null;
       case "team_reply": mockTeamAsks.delete(a.request as string); return null;
-      case "agent_run": return a.teamRole ? mockTeamRun(a) : null;
+      case "agent_run": return a.teamRole ? mockTeamRun(a) : /\bagent/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockPlainRun(a) : null;
+      case "board_tool_reply": return null;
       case "agent_cancel": mockRuns.get(a.runId as string)?.(); return null;
       case "agent_audit_read": return mockAudit.filter((e) => !a.agentId || e.agent_id === a.agentId);
       case "mcp_status": case "mcp_configure":

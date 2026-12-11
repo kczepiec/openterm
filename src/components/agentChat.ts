@@ -27,6 +27,7 @@ import { applyAnswer, closeStale, saveAllow, storedInput, waitingChats, type Dec
 import { boardUpdate, memoryBlock, searchMemories, WORK_RULES } from "./agentPrompt";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
+import { proposalItem, proposedAgent, type AgentProposalItem } from "./agentProposal";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -41,6 +42,7 @@ export type ChatItem =
   /** Old board notes, kept so threads saved before card items still show them. */
   | { role: "board"; text: string }
   | CardItem
+  | AgentProposalItem
   | ApprovalItem
   | FlowItem
   /** A Command or Condition node's result in a flow run. */
@@ -73,6 +75,8 @@ export type ApprovalItem = {
 };
 
 /** A board card in the chat. "propose" waits for the user: with `state` it was added or skipped. */
+export type { AgentProposalItem };
+
 export type CardItem = {
   role: "card";
   act: "propose" | "take" | "move";
@@ -695,6 +699,12 @@ function boardTool(agentId: string, chatId: string, name: string, args: Record<s
       push(chatId, { role: "card", act: "propose", title, body: str("description") || undefined, agentId: target?.id, project: chat?.cwd || undefined });
       return `Proposed "${title}" to the user. It shows in this chat with Add and Skip, and goes on the board when they add it.`;
     }
+    case "agent_propose": {
+      const item = proposalItem(args, library);
+      if (typeof item === "string") throw new Error(item);
+      push(chatId, item);
+      return `Proposed the agent "${item.name}" to the user. It shows in this chat with Add and Skip; nothing is created until they add it.`;
+    }
     case "board_take_card": {
       const card = cards.find((c) => c.id === str("id"));
       if (!card) throw new Error(`No card ${str("id")}; call board_list for the ids.`);
@@ -717,8 +727,10 @@ function boardTool(agentId: string, chatId: string, name: string, args: Record<s
 
 /** Answers board tool calls from agent turns. App starts it once. */
 export function startBoardTools() {
-  const un = listen<{ request: string; agentId: string; chatId: string; name: string; args: Record<string, unknown> }>("board-tool", (e) => {
+  const un = listen<{ request: string; agentId: string; chatId: string; name: string; args: Record<string, unknown> }>("board-tool", async (e) => {
     const { request, agentId, chatId, name, args } = e.payload;
+    // a proposal keeps only skills the user has: check against the library as it is now
+    if (name === "agent_propose") await loadSkills();
     let ok = true, text: string;
     try { text = boardTool(agentId, chatId, name, args ?? {}); } catch (err) { ok = false; text = err instanceof Error ? err.message : String(err); }
     void invoke("board_tool_reply", { request, ok, text });
@@ -733,6 +745,22 @@ export function answerProposal(chatId: string, index: number, add: boolean) {
   if (!chat || it?.role !== "card" || it.act !== "propose" || it.state) return;
   const cardId = add ? addCard({ title: it.title, body: it.body, agentId: it.agentId, project: it.project, by: chat.agentId }) ?? undefined : undefined;
   update(chatId, (c) => ({ ...c, items: c.items.map((x, i) => (i === index ? { ...it, state: add ? "added" : "skipped", cardId } : x)) }));
+}
+
+/** The user answers an agent proposed in a chat: Add creates it the way a new agent is made in the
+ *  Agents view (blankAgent + saveAgent), Skip drops it. */
+export function answerAgentProposal(chatId: string, index: number, add: boolean) {
+  const chat = chats.find((c) => c.id === chatId);
+  const it = chat?.items[index];
+  if (!chat || it?.role !== "agent-proposal" || it.state) return;
+  let agentId: string | undefined;
+  if (add) {
+    const by = agents.find((a) => a.id === chat.agentId);
+    const a = proposedAgent(it, blankAgent(it.name, by?.cwd ?? "", COLORS[agents.length % COLORS.length]), library);
+    saveAgent(a);
+    agentId = a.id;
+  }
+  update(chatId, (c) => ({ ...c, items: c.items.map((x, i) => (i === index ? { ...it, state: add ? "added" : "skipped", agentId } : x)) }));
 }
 
 /** The agent's system instructions: who it is, its rules and what it remembers. `remember`: told how
@@ -757,8 +785,11 @@ function systemPrompt(a: Agent, team = false, remember = !team): string {
     ].join(" "));
   }
   parts.push(boardPrompt(team));
+  parts.push(AGENT_PROPOSE_RULE);
   return parts.join("\n\n");
 }
+
+export const AGENT_PROPOSE_RULE = "To create OpenTerm agents, propose each one with the agent_propose tool; the user adds it from this chat. Do not write .claude/agents files for that: those are Claude Code subagents, not OpenTerm agents.";
 
 const REMEMBER = /<remember>([\s\S]*?)<\/remember>/g;
 const FORGET = /<forget>([\s\S]*?)<\/forget>/g;

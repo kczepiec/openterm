@@ -201,7 +201,7 @@ impl<F: FnOnce(&str)> Drop for LogOnDrop<F> {
 
 /// The board tools an agent may call without asking; never `approve`, which only the CLI calls.
 pub fn allowed_tools() -> Vec<String> {
-    ["board_list", "board_add_card", "board_take_card", "board_move_card", "memory_search"].iter().map(|t| format!("mcp__{NAME}__{t}")).collect()
+    ["board_list", "board_add_card", "board_take_card", "board_move_card", "memory_search", "agent_propose"].iter().map(|t| format!("mcp__{NAME}__{t}")).collect()
 }
 
 /// A saved "Always allow" pattern as a Claude Code permission rule, or None when OpenTerm would not
@@ -327,6 +327,14 @@ fn tools(team: bool) -> Value {
           json!({ "query": { "type": "string", "description": "Words to look for" } }), &["query"]),
         t("board_move_card", "Moves a card to another column: review when the user should check it, done when nothing is left.",
           json!({ "id": { "type": "string" }, "column": { "type": "string", "enum": ["todo", "doing", "review", "done"] } }), &["id", "column"]),
+        t("agent_propose", "Proposes a new OpenTerm agent. The user sees it in this chat and adds it or skips it; nothing is created until they add it, so tell them you proposed it. Use it when the user asks you to create or set up agents. Do not write .claude/agents files to create OpenTerm agents: those are Claude Code subagents, not OpenTerm agents.",
+          json!({
+              "name": { "type": "string", "description": format!("Short name, at most {PROPOSE_NAME} characters") },
+              "description": { "type": "string", "description": format!("What the agent is for, at most {PROPOSE_DESCRIPTION} characters") },
+              "instructions": { "type": "string", "description": format!("The agent's role and rules: its system instructions, at most {PROPOSE_INSTRUCTIONS} characters") },
+              "mode": { "type": "string", "enum": PROPOSE_MODES, "description": "How it asks before acting: default asks before edits and commands, acceptEdits edits files without asking, plan only plans. Leave out for default." },
+              "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of the user's skills to attach; unknown names are dropped" },
+          }), &["name"]),
     ]);
     if team {
         list.as_array_mut().unwrap().push(t("team_ask", &format!("Asks one member of your team to do a task and waits for the reply. Each member can be asked at most as many times as the team's round limit, and the whole team at most {TEAM_MAX_ASKS} times per user message."),
@@ -354,6 +362,15 @@ async fn dispatch(app: &AppHandle, run: &BoardRun, token: &str, msg: Value) -> O
             if name == "approve" {
                 // exactly one text block and no structuredContent, or Claude refuses the answer
                 json!({ "content": [{ "type": "text", "text": approve(app, run, token, &args).await }] })
+            } else if name == "agent_propose" {
+                let (text, is_error) = match agent_proposal(&args) {
+                    Ok(p) => match ask_page(app, run, &name, p.args).await {
+                        Ok(t) => (match p.note { Some(n) => format!("{t} {n}"), None => t }, false),
+                        Err(e) => (e, true),
+                    },
+                    Err(e) => (e, true),
+                };
+                json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
             } else if name == "team_ask" {
                 let (text, is_error) = match team_ask(app, run, token, &args).await {
                     Ok(t) => (t, false),
@@ -456,8 +473,62 @@ fn refused(run: &BoardRun, name: &str) -> Option<String> {
     (run.group && name == "board_take_card").then(|| "Cards can't be taken here: a card starts a task that edits files outside this conversation. Propose or move cards instead.".to_string())
 }
 
+const PROPOSE_NAME: usize = 60;
+const PROPOSE_DESCRIPTION: usize = 200;
+const PROPOSE_INSTRUCTIONS: usize = 8_000;
+const PROPOSE_SKILLS: usize = 20;
+/// The modes a proposed agent may get: all of them ask the user (or only plan). Never `bypassPermissions`.
+const PROPOSE_MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
+
+/// An `agent_propose` call, checked: the arguments the page gets, and a note for the agent when
+/// something it asked for was changed.
+#[derive(Debug)]
+struct Proposal {
+    args: Value,
+    note: Option<String>,
+}
+
+/// Checks and cuts an `agent_propose` call: a name is required; lengths are cut; a mode outside
+/// `PROPOSE_MODES` falls back to "default" (the agent is told); skills are plain names. The page
+/// checks again and keeps only skills the user has.
+fn agent_proposal(args: &Value) -> Result<Proposal, String> {
+    let text = |k: &str, max: usize, lines: bool| -> String {
+        let s = args.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let s: String = if lines {
+            s.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+        } else {
+            s.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect()
+        };
+        s.trim().chars().take(max).collect::<String>().trim_end().to_string()
+    };
+    let name = text("name", PROPOSE_NAME, false);
+    if name.is_empty() {
+        return Err("An agent needs a name.".into());
+    }
+    let asked = args.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let (mode, note) = match asked {
+        "" => ("default", None),
+        m if PROPOSE_MODES.contains(&m) => (m, None),
+        m => ("default", Some(format!("Mode \"{}\" is not offered for proposed agents; it gets \"default\" (asks before edits and commands).", m.chars().take(40).collect::<String>()))),
+    };
+    let skills: Vec<String> = args.get("skills").and_then(|v| v.as_array()).map(|a| {
+        a.iter().filter_map(|v| v.as_str()).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(80).collect::<String>())
+            .filter(|s| !s.is_empty()).take(PROPOSE_SKILLS).collect()
+    }).unwrap_or_default();
+    Ok(Proposal {
+        args: json!({
+            "name": name,
+            "description": text("description", PROPOSE_DESCRIPTION, false),
+            "instructions": text("instructions", PROPOSE_INSTRUCTIONS, true),
+            "mode": mode,
+            "skills": skills,
+        }),
+        note,
+    })
+}
+
 async fn ask_page(app: &AppHandle, run: &BoardRun, name: &str, args: Value) -> Result<String, String> {
-    if !matches!(name, "board_list" | "board_add_card" | "board_take_card" | "board_move_card" | "memory_search") {
+    if !matches!(name, "board_list" | "board_add_card" | "board_take_card" | "board_move_card" | "memory_search" | "agent_propose") {
         return Err(format!("unknown tool: {name}"));
     }
     if let Some(why) = refused(run, name) {
@@ -605,6 +676,41 @@ mod tests {
         assert!(err.starts_with("Cards can't be taken here") && !err.contains("team"), "{err}");
         assert!(refused(&run(true), "board_list").is_none());
         assert!(refused(&run(false), "board_take_card").is_none());
+    }
+
+    #[test]
+    fn agent_propose_is_listed_and_allowed() {
+        let list = tools(false).to_string();
+        assert!(list.contains("agent_propose") && list.contains(".claude/agents"));
+        assert!(allowed_tools().contains(&format!("mcp__{NAME}__agent_propose")));
+        // mirrors board_add_card: proposing is fine in a group turn
+        assert!(refused(&run(true), "agent_propose").is_none());
+    }
+
+    #[test]
+    fn agent_proposals_are_checked_and_cut() {
+        let p = agent_proposal(&json!({ "name": "  Release\n  helper ", "description": "Ships releases", "instructions": "You ship.", "mode": "plan", "skills": ["git", 3, " ", "docs"] })).unwrap();
+        assert_eq!(p.args, json!({ "name": "Release helper", "description": "Ships releases", "instructions": "You ship.", "mode": "plan", "skills": ["git", "docs"] }));
+        assert!(p.note.is_none());
+        assert_eq!(agent_proposal(&json!({ "name": "   " })).unwrap_err(), "An agent needs a name.");
+        assert!(agent_proposal(&json!({})).is_err());
+        let long = agent_proposal(&json!({ "name": "n".repeat(100), "description": "d".repeat(500), "instructions": "ż".repeat(9_000) })).unwrap();
+        assert_eq!(long.args["name"].as_str().unwrap().chars().count(), 60);
+        assert_eq!(long.args["description"].as_str().unwrap().chars().count(), 200);
+        assert_eq!(long.args["instructions"].as_str().unwrap().chars().count(), 8_000);
+        // no mode: the most careful asking mode; a mode that skips questions falls back to it, and the agent is told
+        assert_eq!(long.args["mode"], "default");
+        assert!(long.note.is_none());
+        let b = agent_proposal(&json!({ "name": "x", "mode": "bypassPermissions" })).unwrap();
+        assert_eq!(b.args["mode"], "default");
+        assert!(b.note.unwrap().contains("bypassPermissions"));
+        assert_eq!(agent_proposal(&json!({ "name": "x", "mode": "acceptEdits" })).unwrap().args["mode"], "acceptEdits");
+        // control characters go; instructions keep their lines
+        let c = agent_proposal(&json!({ "name": "a\u{0}b", "instructions": "one\ntwo\u{7}" })).unwrap();
+        assert_eq!(c.args["name"], "ab");
+        assert_eq!(c.args["instructions"], "one\ntwo");
+        let many = agent_proposal(&json!({ "name": "x", "skills": (0..50).map(|i| format!("s{i}")).collect::<Vec<_>>() })).unwrap();
+        assert_eq!(many.args["skills"].as_array().unwrap().len(), 20);
     }
 
     #[test]

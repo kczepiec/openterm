@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Bot, CircleCheck, CircleDashed, CircleX, Folder, Loader2, MessageSquare, Play, Plus, Square, Trash2, User, X } from "lucide-react";
 import { useT } from "../i18n";
 import { basename } from "../api";
-import { AgentAvatar, ThreadView } from "./AgentsChat";
+import { AgentAvatar, ago, ThreadView } from "./AgentsChat";
 import {
   addCard, CARD_TITLE, cardBusy, COLUMNS, patchCard, removeCard, stopChat, takeCard, threadStatus, useAgents,
   type Agent, type Card, type Chat, type Column,
@@ -98,9 +98,9 @@ export default function BoardView({ projects }: { projects: string[] }) {
                   <i className="bv-dot" />
                   <span className="bv-col-name">{t(`board.col_${col}`)}</span>
                   <span className="bv-count">{list.length}</span>
-                  <button className="icon-btn sm ghost" title={t("board.newCard")} aria-label={t("board.newCard")} onClick={() => setAdding(col)}><Plus size={14} /></button>
                 </header>
                 <div className="bv-list">
+                  {drag && drag.over === col && cards.find((c) => c.id === drag.id)?.column !== col && <div className="bv-slot" />}
                   {adding === col && <NewCard column={col} agents={agents} projects={allProjects} project={filter} onDone={() => setAdding(null)} />}
                   {list.map((c) => (
                     <CardTile key={c.id} card={c} agents={agents} chats={chats} showProject={!filter}
@@ -108,7 +108,9 @@ export default function BoardView({ projects }: { projects: string[] }) {
                       onPointerDown={(e) => down(e, c.id)}
                       onKeyDown={(e) => { if (e.key === "Enter") setOpen(c.id); }} />
                   ))}
-                  {list.length === 0 && adding !== col && <div className="bv-empty">{t("board.empty")}</div>}
+                  {adding !== col && !drag && (
+                    <button className="bv-add" onClick={() => setAdding(col)}><Plus size={13} /> {t("board.addCard")}</button>
+                  )}
                 </div>
               </section>
             );
@@ -184,19 +186,20 @@ function CardTile({ card, agents, chats, showProject, dragging, selected, ...han
   const st = thread ? threadStatus(thread) : null;
   const Icon = st ? STATUS_ICON[st] : null;
   return (
-    <div className={`bv-card${dragging ? " dragging" : ""}${selected ? " on" : ""}${st === "running" ? " live" : ""}`} role="button" tabIndex={0}
+    <div className={`bv-card ${card.column}${dragging ? " dragging" : ""}${selected ? " on" : ""}${st === "running" ? " live" : ""}`} role="button" tabIndex={0}
       style={dragging ? { transform: `translate(${dragging.dx}px, ${dragging.dy}px) rotate(1.5deg)` } : undefined}
       {...handlers}>
       {showProject && card.project && <span className="bv-proj"><Folder size={11} />{basename(card.project)}</span>}
       <span className="bv-card-title">{card.title}</span>
       {card.body && <span className="bv-card-body">{card.body}</span>}
       <span className="bv-card-foot">
-        {agent
-          ? <span className="bv-who"><AgentAvatar agent={agent} size={18} mood={st === "running" ? "working" : undefined} />{agent.name}</span>
-          : <span className="bv-who dim"><span className="bv-nobody"><User size={11} /></span>{t("board.anybody")}</span>}
+        {agent && <span className="bv-who"><AgentAvatar agent={agent} size={18} mood={st === "running" ? "working" : undefined} />{agent.name}</span>}
+        {st === "running" || st === "queued"
+          ? <span className={`bv-st ${st}`}>{Icon && <Icon size={12} />}{t(`agents.st_${st}`)}</span>
+          : Icon && st === "failed" ? <span className="bv-st failed" title={t("agents.st_failed")}><Icon size={12} /></span> : null}
         <span className="spacer" />
         {by && <span className="bv-by" title={t("board.byAgent", { name: by.name })}><Bot size={12} /></span>}
-        {Icon && <span className={`bv-st ${st}`} title={t(`agents.st_${st}`)}><Icon size={13} /></span>}
+        <span className="bv-when">{ago(card.updated, t)}</span>
       </span>
     </div>
   );

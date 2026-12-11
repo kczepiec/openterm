@@ -1,6 +1,7 @@
 export default {
   en: {
-    subtitle: "Cards for you and your agents: agents add them, take them and move them as they work",
+    subtitle: "Work shared by you and your agents",
+    addCard: "Add card",
     newCard: "New card",
     col_todo: "To do", col_doing: "In progress", col_review: "Review", col_done: "Done",
     empty: "Nothing here",
@@ -16,7 +17,8 @@ export default {
     note: "Board",
   },
   pl: {
-    subtitle: "Karty dla Ciebie i agentów: agenci sami je dodają, biorą i przesuwają w trakcie pracy",
+    subtitle: "Praca wspólna dla Ciebie i agentów",
+    addCard: "Dodaj kartę",
     newCard: "Nowa karta",
     col_todo: "Do zrobienia", col_doing: "W toku", col_review: "Do przejrzenia", col_done: "Gotowe",
     empty: "Pusto",

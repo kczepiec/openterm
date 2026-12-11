@@ -1,6 +1,6 @@
 [package]
 name = "openterm"
-version = "0.2.11"
+version = "0.2.12"
 description = "OpenTerm — terminal"
 authors = ["you"]
 edition = "2024"

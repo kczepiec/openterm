@@ -121,7 +121,7 @@ export function UsageRings({ usage, kind = "claude", size = 44 }: { usage: Usage
         {ring(usage?.five_hour, 19, "outer")}
         {ring(usage?.seven_day, 14, "inner")}
       </svg>
-      <Mark className="ur-mark" size={Math.round(size * 0.34)} />
+      <Mark className={`ur-mark pk-mark ${kind}`} size={Math.round(size * 0.4)} />
     </span>
   );
 }
@@ -180,12 +180,12 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
 
   const def = kindInfo(settings.default_kind);
   return (
-    <>
+    <div className="prov-page">
       <div className="set-card">
         <div className="set-row">
           <div className="set-text"><div>{t("providers.default")}</div><div className="setting-hint">{t("providers.defaultHint")}</div></div>
           <div className="prov-select">
-            <def.icon size={14} />
+            <def.icon size={16} className={`pk-mark ${def.id}`} />
             <select className="select" value={settings.default_kind} onChange={(e) => update({ ...settings, default_kind: e.target.value as Kind })}>
               {KINDS.map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}
             </select>
@@ -204,7 +204,7 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
             : rt && !rt.path ? t("providers.notInstalled") : t("providers.availableHere");
           return (
             <button className="set-row prov-kind" key={k.id} onClick={() => setOpen(k.id)}>
-              <span className="prov-kind-icon"><k.icon size={18} /></span>
+              <k.icon size={24} className={`pk-mark ${k.id}`} />
               <span className="set-text"><span className="prov-kind-name">{k.label}</span><span className="setting-hint">{sub}</span></span>
               <ChevronRight size={16} className="prov-chev" />
             </button>
@@ -213,7 +213,7 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
       </div>
       </section>
       {error && <div className="mcp-error">{error}</div>}
-    </>
+    </div>
   );
 }
 
@@ -258,20 +258,12 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
   const openInstall = (e: React.MouseEvent) => { e.preventDefault(); openUrl(info.install).catch(() => {}); };
 
   return (
-    <>
+    <div className="prov-page">
       <div className="prov-detail-head">
-        <button className="icon-btn prov-back" title={t("providers.back")} onClick={onBack}><ChevronLeft size={16} /></button>
-        <span className="prov-kind-icon lg"><info.icon size={20} /></span>
-        <div className="prov-detail-text">
+        <button className="prov-back" onClick={onBack}><ChevronLeft size={15} /> {t("providers.back")}</button>
+        <div className="prov-detail-title">
+          <info.icon size={28} className={`pk-mark ${kind}`} />
           <span className="prov-detail-name">{info.label}</span>
-          <span className="setting-hint">{cli ? t("providers.accounts", { count: list.length }) : t("providers.notInstalled")}</span>
-        </div>
-      </div>
-
-      <div className="set-card">
-        <div className="set-row">
-          <div className="set-text prov-wrap"><div>{t("providers.pool")}</div><div className="setting-hint">{t("providers.poolHint")}</div></div>
-          <Switch checked={pooled} onChange={setPooled} label={t("providers.pool")} />
         </div>
       </div>
 
@@ -284,9 +276,13 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
         <button className="btn sm" disabled={!cli} onClick={add}><UserPlus size={14} /> {t("providers.add")}</button>
       </header>
       <div className="set-card prov-accounts">
+        <div className="set-row">
+          <div className="set-text prov-wrap"><div>{t("providers.pool")}</div><div className="setting-hint">{t("providers.poolHint")}</div></div>
+          <Switch checked={pooled} onChange={setPooled} label={t("providers.pool")} />
+        </div>
         {list.map((p) => (
           <div className={`set-row prov-row${p.auth.logged_in ? "" : " off"}${menu === p.id ? " menu-open" : ""}`} key={p.id}>
-            <UsageRings usage={p.usage} kind={kind} size={46} />
+            <UsageRings usage={p.usage} kind={kind} size={48} />
             <div className="prov-main">
               <div className="prov-title">
                 {renaming === p.id
@@ -342,7 +338,7 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
         </div>
       </div>
       </section>
-    </>
+    </div>
   );
 }
 
@@ -404,7 +400,7 @@ export function SidebarAccounts({ onOpen }: { onOpen: () => void }) {
             aria-label={p.name} onClick={() => { setPeek(null); onOpen(); }}
             onMouseEnter={(e) => show(p.id, e.currentTarget)} onMouseLeave={hide}
             onFocus={(e) => show(p.id, e.currentTarget)} onBlur={hide}>
-            <UsageRings usage={p.usage} kind={p.kind} size={38} />
+            <UsageRings usage={p.usage} kind={p.kind} size={44} />
           </button>
         ))}
       </div>

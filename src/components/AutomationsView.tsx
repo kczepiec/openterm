@@ -230,85 +230,116 @@ function Editor({ initial, conns, onSave, onCancel }: {
   };
 
   return (
-    <div className="auto-editor">
-      <div className="form-grid">
-        <label className="span3"><span>{t("automations.name")}</span>
-          <input autoFocus value={a.name} onChange={(e) => patch({ name: e.target.value })} />
+    <div className="ae">
+      <section className="ae-card ae-basics">
+        <label className="ae-field"><span>{t("automations.name")}</span>
+          <input className="ae-input" autoFocus value={a.name} onChange={(e) => patch({ name: e.target.value })} />
         </label>
-        <label className="span3"><span>{t("automations.description")}</span>
-          <input value={a.description ?? ""} onChange={(e) => patch({ description: e.target.value })} />
+        <label className="ae-field"><span>{t("automations.description")}</span>
+          <input className="ae-input" value={a.description ?? ""} onChange={(e) => patch({ description: e.target.value })} />
         </label>
-      </div>
+      </section>
 
-      <div className="section-title">{t("automations.target")}</div>
-      <div className="seg">
-        <button className={target.kind === "local" ? "on" : ""} onClick={() => patch({ target: { kind: "local" } })}>{t("automations.local")}</button>
-        <button className={target.kind === "ssh" ? "on" : ""} onClick={() => patch({ target: { kind: "ssh", conns: [] } })}>{t("automations.sshServers")}</button>
-      </div>
-      {target.kind === "local" ? (
-        <label className="auto-field"><span>{t("automations.cwd")}</span>
-          <input className="mono" placeholder="~/Projects/app" value={target.cwd ?? ""}
-            onChange={(e) => patch({ target: { kind: "local", cwd: e.target.value || undefined } })} />
-        </label>
-      ) : conns.length === 0 ? (
-        <div className="empty small">{t("automations.noConns")}</div>
-      ) : (
-        <div className="auto-conns">
-          {conns.map((c) => (
-            <label key={c.id} className="auto-check">
-              <input type="checkbox" checked={target.conns.includes(c.id)}
-                onChange={(e) => patch({ target: { kind: "ssh", conns: e.target.checked ? [...target.conns, c.id] : target.conns.filter((x) => x !== c.id) } })} />
-              <span>{c.name}</span> <span className="dim small mono">{c.user ? `${c.user}@` : ""}{c.host}</span>
-            </label>
-          ))}
-        </div>
-      )}
-
-      <div className="section-title">{t("automations.steps")} <span className="dim small">{t("automations.stepsHint")}</span></div>
-      {a.steps.map((s, i) => (
-        <div key={i} className="auto-edit-step">
-          <div className="auto-edit-row">
-            <span className="auto-num">{i + 1}</span>
-            <input className="auto-step-title" placeholder={t("automations.stepName")} value={s.name ?? ""} onChange={(e) => setStep(i, { name: e.target.value || undefined })} />
-            <label className="auto-check small"><input type="checkbox" checked={s.continue_on_error} onChange={(e) => setStep(i, { continue_on_error: e.target.checked })} /> {t("automations.continueOnError")}</label>
-            <button className="icon-btn sm" title={t("automations.moveUp")} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp size={14} /></button>
-            <button className="icon-btn sm" title={t("automations.moveDown")} disabled={i === a.steps.length - 1} onClick={() => move(i, 1)}><ArrowDown size={14} /></button>
-            <button className="icon-btn sm" title={t("automations.removeStep")} onClick={() => patch({ steps: a.steps.filter((_, j) => j !== i) })}><Trash2 size={14} /></button>
+      <section className="ae-card">
+        <header className="ae-head">
+          <h3>{t("automations.target")}</h3>
+          <div className="seg compact">
+            <button className={target.kind === "local" ? "on" : ""} onClick={() => patch({ target: { kind: "local" } })}>{t("automations.local")}</button>
+            <button className={target.kind === "ssh" ? "on" : ""} onClick={() => patch({ target: { kind: "ssh", conns: [] } })}>{t("automations.sshServers")}</button>
           </div>
-          <input className="mono auto-cmd" placeholder={t("automations.command")} value={s.command} onChange={(e) => setStep(i, { command: e.target.value })} />
+        </header>
+        {target.kind === "local" ? (
+          <label className="ae-field"><span>{t("automations.cwd")}</span>
+            <input className="ae-input mono" placeholder="~/Projects/app" value={target.cwd ?? ""}
+              onChange={(e) => patch({ target: { kind: "local", cwd: e.target.value || undefined } })} />
+          </label>
+        ) : conns.length === 0 ? (
+          <div className="ae-empty">{t("automations.noConns")}</div>
+        ) : (
+          <div className="ae-conns">
+            {conns.map((c) => {
+              const on = target.conns.includes(c.id);
+              return (
+                <label key={c.id} className="ae-conn" data-on={on}>
+                  <input type="checkbox" checked={on}
+                    onChange={(e) => patch({ target: { kind: "ssh", conns: e.target.checked ? [...target.conns, c.id] : target.conns.filter((x) => x !== c.id) } })} />
+                  <span className="ae-conn-text"><b>{c.name}</b><small className="mono">{c.user ? `${c.user}@` : ""}{c.host}</small></span>
+                </label>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <section className="ae-card">
+        <header className="ae-head ae-head-col">
+          <h3>{t("automations.steps")}</h3>
+          <p>{t("automations.stepsHint")}</p>
+        </header>
+        <ol className="ae-steps">
+          {a.steps.map((s, i) => (
+            <li key={i} className="ae-step">
+              <div className="ae-step-row">
+                <span className="ae-num">{i + 1}</span>
+                <input className="ae-step-name" placeholder={t("automations.stepName")} value={s.name ?? ""} onChange={(e) => setStep(i, { name: e.target.value || undefined })} />
+                <label className="ae-chip" data-on={s.continue_on_error}>
+                  <input type="checkbox" checked={s.continue_on_error} onChange={(e) => setStep(i, { continue_on_error: e.target.checked })} />
+                  {t("automations.continueOnError")}
+                </label>
+                <div className="ae-step-tools">
+                  <button className="icon-btn sm" title={t("automations.moveUp")} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp size={14} /></button>
+                  <button className="icon-btn sm" title={t("automations.moveDown")} disabled={i === a.steps.length - 1} onClick={() => move(i, 1)}><ArrowDown size={14} /></button>
+                  <button className="icon-btn sm" title={t("automations.removeStep")} disabled={a.steps.length === 1} onClick={() => patch({ steps: a.steps.filter((_, j) => j !== i) })}><Trash2 size={14} /></button>
+                </div>
+              </div>
+              <div className="ae-cmd">
+                <span className="ae-prompt mono">$</span>
+                <input className="mono" placeholder={t("automations.command")} value={s.command} onChange={(e) => setStep(i, { command: e.target.value })} />
+              </div>
+            </li>
+          ))}
+        </ol>
+        <button className="ae-add" onClick={() => patch({ steps: [...a.steps, { command: "", continue_on_error: false }] })}><Plus size={14} /> {t("automations.addStep")}</button>
+      </section>
+
+      <section className="ae-card">
+        <header className="ae-head">
+          <h3>{t("automations.schedule")}</h3>
+          {a.schedule && (
+            <label className="ae-chip" data-on={a.enabled}>
+              <input type="checkbox" checked={a.enabled} onChange={(e) => patch({ enabled: e.target.checked })} /> {t("automations.schedEnabled")}
+            </label>
+          )}
+        </header>
+        <div className="ae-sched">
+          <select className="ae-input ae-select" value={schedKind} onChange={(e) => {
+            const k = e.target.value;
+            patch({ schedule: k === "interval" ? { kind: "interval", minutes: 60 } : k === "daily" ? { kind: "daily", time: "03:00" } : undefined });
+          }}>
+            <option value="none">{t("automations.schedNone")}</option>
+            <option value="interval">{t("automations.schedEveryN")}</option>
+            <option value="daily">{t("automations.schedDailyAt")}</option>
+          </select>
+          {a.schedule?.kind === "interval" && (
+            <div className="ae-unit">
+              <input type="number" min={1} className="ae-input" value={a.schedule.minutes}
+                onChange={(e) => patch({ schedule: { kind: "interval", minutes: Math.max(0, Number(e.target.value) || 0) } })} />
+              <span>{t("automations.minutesUnit")}</span>
+            </div>
+          )}
+          {a.schedule?.kind === "daily" && (
+            <input type="time" className="ae-input ae-time" value={a.schedule.time} onChange={(e) => patch({ schedule: { kind: "daily", time: e.target.value } })} />
+          )}
         </div>
-      ))}
-      <button className="btn sm" onClick={() => patch({ steps: [...a.steps, { command: "", continue_on_error: false }] })}><Plus size={13} /> {t("automations.addStep")}</button>
+        {a.schedule && findParams(a.steps).length > 0 && (
+          <div className="ae-warn">{t("automations.paramsNoSchedule")}</div>
+        )}
+      </section>
 
-      <div className="section-title">{t("automations.schedule")}</div>
-      <div className="auto-sched">
-        <select className="select" value={schedKind} onChange={(e) => {
-          const k = e.target.value;
-          patch({ schedule: k === "interval" ? { kind: "interval", minutes: 60 } : k === "daily" ? { kind: "daily", time: "03:00" } : undefined });
-        }}>
-          <option value="none">{t("automations.schedNone")}</option>
-          <option value="interval">{t("automations.schedEveryN")}</option>
-          <option value="daily">{t("automations.schedDailyAt")}</option>
-        </select>
-        {a.schedule?.kind === "interval" && (
-          <input type="number" min={1} className="auto-num-input" value={a.schedule.minutes}
-            onChange={(e) => patch({ schedule: { kind: "interval", minutes: Math.max(0, Number(e.target.value) || 0) } })} />
-        )}
-        {a.schedule?.kind === "daily" && (
-          <input type="time" value={a.schedule.time} onChange={(e) => patch({ schedule: { kind: "daily", time: e.target.value } })} />
-        )}
-        {a.schedule && (
-          <label className="auto-check"><input type="checkbox" checked={a.enabled} onChange={(e) => patch({ enabled: e.target.checked })} /> {t("automations.schedEnabled")}</label>
-        )}
-      </div>
-      {a.schedule && findParams(a.steps).length > 0 && (
-        <div className="mcp-error small">{t("automations.paramsNoSchedule")}</div>
-      )}
-
-      <div className="form-actions">
+      <footer className="ae-foot">
         <button className="btn" onClick={onCancel}>{t("common.cancel")}</button>
         <button className="btn primary" disabled={!valid} onClick={save}>{t("common.save")}</button>
-      </div>
+      </footer>
     </div>
   );
 }

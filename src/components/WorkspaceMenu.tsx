@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useT } from "../i18n";
 import { Check, ChevronDown, Layers, Pencil, Plus, Trash2 } from "lucide-react";
 
@@ -20,10 +21,18 @@ export default function WorkspaceMenu({ workspaces, current, tabCounts, onSwitch
   const [editing, setEditing] = useState<string | null>(null); // workspace id, or "new"
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  // the collapsed sidebar clips its overflow, so there the menu opens beside it, outside the sidebar
+  const [at, setAt] = useState<{ top: number; left: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!open || !compact) return setAt(null);
+    const r = ref.current?.getBoundingClientRect();
+    if (r) setAt({ top: r.top, left: r.right + 8 });
+  }, [open, compact]);
 
   useEffect(() => {
     if (!open) return;
-    const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) { setOpen(false); setEditing(null); setConfirmDel(null); } };
+    const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node) && !menuRef.current?.contains(e.target as Node)) { setOpen(false); setEditing(null); setConfirmDel(null); } };
     document.addEventListener("mousedown", close);
     return () => document.removeEventListener("mousedown", close);
   }, [open]);
@@ -40,15 +49,16 @@ export default function WorkspaceMenu({ workspaces, current, tabCounts, onSwitch
       onKeyDown={(e) => { if (e.key === "Enter") commit(e.currentTarget.value); if (e.key === "Escape") setEditing(null); }} />
   );
 
+  const wrap = (menu: React.ReactNode) => (at ? createPortal(menu, document.body) : menu);
   return (
     <div className="ws-wrap" ref={ref}>
-      <button className="workspace" onClick={() => setOpen(!open)} title={compact ? cur?.name : undefined}>
+      <button className="workspace" onClick={() => setOpen(!open)} title={compact && !open ? cur?.name : undefined}>
         <Layers size={16} />
         <span>{cur?.name ?? "Workspace"}</span>
         <ChevronDown size={14} className="dim" />
       </button>
-      {open && (
-        <div className="ws-menu">
+      {open && (!compact || at) && wrap(
+        <div className="ws-menu" ref={menuRef} style={at ? { position: "fixed", top: at.top, left: at.left, right: "auto", width: 260 } : undefined}>
           {workspaces.map((w) => (
             <div key={w.id} className={`ws-item ${w.id === current ? "on" : ""}`}
               onClick={() => { if (editing !== w.id) { onSwitch(w.id); setOpen(false); } }}>
@@ -66,7 +76,7 @@ export default function WorkspaceMenu({ workspaces, current, tabCounts, onSwitch
             ? <div className="ws-item"><span className="ws-check"><Plus size={14} /></span>{input("")}</div>
             : <div className="ws-item" onClick={() => setEditing("new")}><span className="ws-check"><Plus size={14} /></span><span>{t("workspace.new")}</span></div>}
           <div className="ws-hint">{t("workspace.hint")}</div>
-        </div>
+        </div>,
       )}
     </div>
   );

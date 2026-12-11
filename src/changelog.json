@@ -1,5 +1,11 @@
 [
   {
+    "version": "0.2.16",
+    "changes": [
+      { "type": "fixed", "en": "Collapsed sidebar: the workspace menu opens beside the sidebar instead of being cut off by it.", "pl": "Zwinięty pasek boczny: menu workspace'ów otwiera się obok paska, a nie jest przez niego ucięte." }
+    ]
+  },
+  {
     "version": "0.2.15",
     "changes": [
       { "type": "fixed", "en": "Agents get real board tools (add, take, move and list cards), so they no longer say they can't reach the board. Cards they add still wait for you in the chat.", "pl": "Agenci dostali prawdziwe narzędzia tablicy (dodawanie, branie, przesuwanie i lista kart), więc nie mówią już, że nie mają do niej dostępu. Dodane przez nich karty nadal czekają w czacie na Twoją decyzję." }

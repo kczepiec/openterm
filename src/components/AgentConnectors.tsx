@@ -32,10 +32,11 @@ export function useConnectors(): Server[] {
 type Preset = { key: string; name: string; about: string; draft: Omit<Draft, "name"> };
 type Draft = {
   id?: string; name: string; transport: "stdio" | "http"; command: string; args: string; url: string;
-  vars: (Var & { has?: boolean })[]; bearer: boolean; token: string; tokenSet?: boolean; tokenHint?: string;
+  /** `hint`: placeholder for the value, from a preset. */
+  vars: (Var & { has?: boolean; hint?: string })[]; bearer: boolean; token: string; tokenSet?: boolean; tokenHint?: string;
 };
 
-const stdio = (command: string, args: string[], vars: Var[] = []): Omit<Draft, "name"> =>
+const stdio = (command: string, args: string[], vars: Draft["vars"] = []): Omit<Draft, "name"> =>
   ({ transport: "stdio", command, args: args.join("\n"), url: "", vars, bearer: false, token: "" });
 const http = (url: string, bearer: boolean, vars: Var[] = [], tokenHint?: string): Omit<Draft, "name"> =>
   ({ transport: "http", command: "", args: "", url, vars, bearer, token: "", tokenHint });
@@ -47,6 +48,12 @@ const PRESETS: Preset[] = [
   { key: "playwright", name: "Playwright", about: "presetPlaywright", draft: stdio("npx", ["-y", "@playwright/mcp@latest"]) },
   { key: "filesystem", name: "Filesystem", about: "presetFilesystem", draft: stdio("npx", ["-y", "@modelcontextprotocol/server-filesystem", "~/Documents"]) },
   { key: "fetch", name: "Fetch", about: "presetFetch", draft: stdio("uvx", ["mcp-server-fetch"]) },
+  // Jira Cloud through the community mcp-atlassian server; the API token goes to the keychain
+  { key: "jira", name: "Jira", about: "presetJira", draft: stdio("uvx", ["mcp-atlassian"], [
+    { name: "JIRA_URL", secret: false, value: "", hint: "https://your-company.atlassian.net" },
+    { name: "JIRA_USERNAME", secret: false, value: "", hint: "you@company.com" },
+    { name: "JIRA_API_TOKEN", secret: true, value: "", hint: "id.atlassian.com → Security → API tokens" },
+  ]) },
   { key: "notion", name: "Notion", about: "presetNotion", draft: stdio("npx", ["-y", "@notionhq/notion-mcp-server"], [{ name: "NOTION_TOKEN", secret: true, value: "" }]) },
   { key: "thinking", name: "Sequential Thinking", about: "presetThinking", draft: stdio("npx", ["-y", "@modelcontextprotocol/server-sequential-thinking"]) },
 ];
@@ -135,7 +142,7 @@ export function ConnectorsTab({ agent, agents }: { agent: Agent; agents: Agent[]
             <div key={i} className="agv-var">
               <input className="agv-input agv-mono" value={v.name} spellCheck={false} placeholder={draft.transport === "stdio" ? "API_KEY" : "X-Api-Key"} onChange={(e) => setVar(i, { name: e.target.value })} />
               <input className="agv-input agv-mono grow" type={v.secret ? "password" : "text"} autoComplete="off" value={v.value} spellCheck={false}
-                placeholder={v.secret && v.has ? t("agents.mcpKeep") : ""} onChange={(e) => setVar(i, { value: e.target.value })} />
+                placeholder={v.secret && v.has ? t("agents.mcpKeep") : v.hint ?? ""} onChange={(e) => setVar(i, { value: e.target.value })} />
               <button className={`icon-btn sm ghost${v.secret ? " on" : ""}`} title={t("agents.mcpSecret")} aria-label={t("agents.mcpSecret")} aria-pressed={v.secret}
                 onClick={() => setVar(i, { secret: !v.secret, value: "" })}><KeyRound size={13} /></button>
               <button className="icon-btn sm ghost" title={t("agents.remove")} aria-label={t("agents.remove")} onClick={() => set({ vars: draft.vars.filter((_, j) => j !== i) })}><X size={13} /></button>

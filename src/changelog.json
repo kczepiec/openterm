@@ -2,6 +2,7 @@
   {
     "version": "0.2.13",
     "changes": [
+      { "type": "added", "en": "Agent connectors: Jira. Agents can search, create and update issues once you give your site, email and an Atlassian API token.", "pl": "Konektory agentów: Jira. Agenci wyszukują, tworzą i zmieniają zgłoszenia, gdy podasz adres witryny, e-mail i token API Atlassian." },
       { "type": "fixed", "en": "Collapsed sidebar: projects, the plus buttons and the account rings line up with the icons above them.", "pl": "Zwinięty pasek boczny: projekty, plusy i pierścienie kont stoją w jednej linii z ikonami nad nimi." }
     ]
   },

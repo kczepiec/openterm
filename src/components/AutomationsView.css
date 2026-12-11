@@ -1,4 +1,7 @@
 .auto-actions { display: flex; gap: 8px; align-items: center; }
+/* the tab switch sits in line with the buttons: same height, no bottom margin */
+.auto-actions .seg { margin: 0; height: 32px; box-sizing: border-box; }
+.auto-actions .seg button { display: flex; align-items: center; padding: 0 12px; }
 .auto-tpl-wrap { position: relative; }
 .auto-tpl-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; min-width: 280px; padding: 4px; display: flex; flex-direction: column; background: var(--bg-popup); border: 1px solid var(--border-strong); }
 .auto-tpl-item { text-align: left; padding: 8px 10px; border-radius: 6px; color: var(--text); background: none; border: 0; cursor: pointer; font: inherit; }

@@ -218,6 +218,17 @@ export function threadStatus(c: Chat): "running" | "queued" | "failed" | "done" 
   return last.role === "error" ? "failed" : "done";
 }
 
+export type Mood = "idle" | "working" | "waiting" | "error";
+
+/** How the agent is doing, for its mascot: working beats waiting beats a failed last thread. */
+export function agentMood(agentId: string, list: Chat[] = chats): Mood {
+  const own = list.filter((c) => c.agentId === agentId && !c.archived);
+  if (own.some((c) => running.has(c.id))) return "working";
+  if (own.some((c) => c.pending !== undefined)) return "waiting";
+  const last = own.reduce<Chat | null>((m, c) => (!m || c.updated > m.updated ? c : m), null);
+  return last && threadStatus(last) === "failed" ? "error" : "idle";
+}
+
 /** The agent's main conversation, created on first use. */
 export function mainThread(agentId: string): string {
   const found = chats.find((c) => c.agentId === agentId && !c.task);

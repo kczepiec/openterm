@@ -3,7 +3,7 @@ import { ArrowUp, Brain, ChevronDown, Cpu, Folder, Sparkles, Square, Wrench } fr
 import { useT } from "../i18n";
 import { useProviders, type PermissionMode } from "./Providers";
 import { splitFences, TextBlock } from "./AiPanel";
-import { sendChat, setChatModel, stopChat, type Agent, type Chat, type ChatItem } from "./agentChat";
+import { sendChat, setChatModel, stopChat, type Agent, type Chat, type ChatItem, type Mood } from "./agentChat";
 
 export const MODES: { id: PermissionMode; label: string }[] = [
   { id: "acceptEdits", label: "agents.edit" },
@@ -82,9 +82,10 @@ function hash(s: string): number {
 const INK = "#15161b";
 
 /** The agent's mascot: a little creature drawn from its seed, in its colour. */
-export function AgentAvatar({ agent, size = 32 }: { agent: Pick<Agent, "id" | "name" | "color" | "avatarSeed">; size?: number }) {
-  let h = hash(agent.avatarSeed ?? agent.id);
-  const pick = (n: number) => { const v = h % n; h = Math.floor(h / n) ^ (h << 7 >>> 0); return v; };
+export function AgentAvatar({ agent, size = 32, mood }: { agent: Pick<Agent, "id" | "name" | "color" | "avatarSeed">; size?: number; mood?: Mood }) {
+  const seed = hash(agent.avatarSeed ?? agent.id);
+  let h = seed;
+  const pick = (n: number) => { const v = h % n; h = (Math.floor(h / n) ^ (h << 7)) >>> 0; return v; };
   const body = pick(4), top = pick(4), eyes = pick(4), mouth = pick(4), cheeks = pick(2);
   const c = agent.color;
   const shapes = [
@@ -105,6 +106,7 @@ export function AgentAvatar({ agent, size = 32 }: { agent: Pick<Agent, "id" | "n
     <g key="e" stroke={INK} strokeWidth="1.6" strokeLinecap="round" fill="none"><path d="M13.5 22.5q2-2.4 4 0" /><path d="M22.5 22.5q2-2.4 4 0" /></g>,
     <g key="e"><circle cx="20" cy="21.5" r="4.4" fill="#fff" /><circle cx="20.6" cy="21.8" r="2.2" fill={INK} /></g>,
   ];
+  const frown = <path key="m" d="M17.5 28.6q2.5-2 5 0" stroke={INK} strokeWidth="1.5" strokeLinecap="round" fill="none" />;
   const mouths = [
     <path key="m" d="M17.5 27.2q2.5 2.2 5 0" stroke={INK} strokeWidth="1.5" strokeLinecap="round" fill="none" />,
     <ellipse key="m" cx="20" cy="28" rx="1.4" ry="1.6" fill={INK} />,
@@ -112,13 +114,16 @@ export function AgentAvatar({ agent, size = 32 }: { agent: Pick<Agent, "id" | "n
     null,
   ];
   return (
-    <span className="agv-avatar" style={{ width: size, height: size, background: `color-mix(in srgb, ${c} 18%, transparent)` }}>
+    // a delay from the seed keeps a list of mascots from moving in step
+    <span className={`agv-avatar mascot${mood ? ` m-${mood}` : ""}`} style={{ width: size, height: size, background: `color-mix(in srgb, ${c} 18%, transparent)`, ["--m-delay" as string]: `-${(seed % 4000) / 1000}s` }}>
       <svg viewBox="0 0 40 40" width={size} height={size} aria-hidden="true">
-        {tops[top]}
-        {shapes[body]}
-        {cheeks === 1 && <g fill="#fff" opacity=".28"><circle cx="12.5" cy="26" r="2" /><circle cx="27.5" cy="26" r="2" /></g>}
-        {eyeSets[eyes]}
-        {mouths[mouth]}
+        <g className="m-bob">
+          <g className="m-top">{tops[top]}</g>
+          {shapes[body]}
+          {cheeks === 1 && <g fill="#fff" opacity=".28"><circle cx="12.5" cy="26" r="2" /><circle cx="27.5" cy="26" r="2" /></g>}
+          <g className="m-eyes">{eyeSets[eyes]}</g>
+          {mood === "error" ? frown : mouths[mouth]}
+        </g>
       </svg>
     </span>
   );
@@ -154,7 +159,7 @@ export function ThreadView({ chat, agent, busy, empty }: { chat: Chat; agent: Ag
                 {turn.user !== undefined && <div className="ac-msg user"><Message text={turn.user} /></div>}
                 {(turn.reply.length > 0 || (busy && i === all.length - 1)) && (
                   <div className="ac-reply">
-                    <div className="ac-who"><AgentAvatar agent={agent} size={22} />{agent.name}
+                    <div className="ac-who"><AgentAvatar agent={agent} size={22} mood={busy && i === all.length - 1 ? "working" : undefined} />{agent.name}
                       {chat.accountName && <span className="ac-who-acc">{chat.accountName}</span>}</div>
                     {turn.reply.map((it, j) =>
                       it.role === "agent" ? <div key={j} className="ac-msg agent"><Message text={it.text} /></div>

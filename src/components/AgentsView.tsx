@@ -3,19 +3,21 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ConnectorsTab, useConnectors } from "./AgentConnectors";
 import { Archive, ArchiveRestore, Dices, Plug, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
-  Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu } from "lucide-react";
+  Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu, X } from "lucide-react";
 import { locale, useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders } from "./Providers";
 import { AgentAvatar, ago, MODELS, MODES, Pill, ThreadView } from "./AgentsChat";
 import {
-  addMemory, archiveChat, loadSkills, type Skill, blankAgent, COLORS, importQueueTasks, mainThread, MEMORY_TEXT, nextRun, patchAgent, removeAgent, removeChat,
+  addMemory, agentMood, archiveChat, loadSkills, type Skill, blankAgent, COLORS, importQueueTasks, mainThread, MEMORY_TEXT, nextRun, patchAgent, removeAgent, removeChat,
   removeMemory, runRoutine, saveAgent, startTask, stopChat, TASK_LIMIT,
   threadStatus, useAgents, type Agent, type Chat, type Frequency, type Routine,
 } from "./agentChat";
 import "./AgentsView.css";
 
-type Tab = "chat" | "tasks" | "routines" | "memory" | "skills" | "connectors" | "profile";
+const TAB_LABEL = { tasks: "agents.tabTasks", routines: "agents.tabRoutines", memory: "agents.tabMemory", skills: "agents.tabSkills", connectors: "agents.tabConnectors", profile: "agents.tabProfile" } as const;
+
+type Tab = "tasks" | "routines" | "memory" | "skills" | "connectors" | "profile";
 type Props = { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void };
 
 const STATUS_ICON = { running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
@@ -32,13 +34,22 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
   const servers = useConnectors();
   const { list: accounts } = useProviders();
   const [sel, setSel] = useState(() => localStorage.getItem("openterm.agents.sel") ?? "");
-  const [tab, setTab] = useState<Tab>("chat");
+  // the panel that slides in from the right; `shown` keeps its content while it slides out
+  const [tab, setTab] = useState<Tab | null>(null);
+  const [shown, setShown] = useState<Tab>("tasks");
+  const open = (next: Tab | null) => { if (next) setShown(next); setTab(next); };
+  useEffect(() => {
+    if (!tab) return;
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setTab(null); };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [tab]);
   const agent = agents.find((a) => a.id === sel) ?? agents[0];
 
   // the old background queue becomes task threads of the first agent, once
   useEffect(() => { invoke<Parameters<typeof importQueueTasks>[0]>("agent_tasks_list").then(importQueueTasks, () => {}); }, []);
 
-  const pick = (id: string, next: Tab = "chat") => { setSel(id); setTab(next); localStorage.setItem("openterm.agents.sel", id); };
+  const pick = (id: string, next?: Tab) => { setSel(id); if (next) open(next); localStorage.setItem("openterm.agents.sel", id); };
   const create = () => {
     const a = blankAgent(t("agents.newAgentName", { n: agents.length + 1 }), projects[0] ?? "", COLORS[agents.length % COLORS.length]);
     saveAgent(a);
@@ -64,7 +75,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
               return (
                 <li key={a.id} className={a.id === agent?.id ? "on" : ""}>
                   <button className="ac-item agv-item" onClick={() => pick(a.id)}>
-                    <AgentAvatar agent={a} size={30} />
+                    <AgentAvatar agent={a} size={30} mood={agentMood(a.id, chats)} />
                     <span className="agv-item-text">
                       <span className="ac-item-title">{a.name}</span>
                       <span className="ac-item-sub">
@@ -82,37 +93,47 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
         {agent ? (
           <section className="ac-main">
             <header className="ac-head agv-head">
-              <AgentAvatar agent={agent} size={38} />
+              <AgentAvatar agent={agent} size={38} mood={agentMood(agent.id, chats)} />
               <div className="ac-head-text">
                 <span className="ac-head-title">{agent.name}</span>
                 <span className="ac-head-sub">
                   {basename(agent.cwd) || t("agents.noProject")} · {accountLabel(agent.pick, accounts, t)}{agent.model && ` · ${agent.model}`} · {t(MODES.find((m) => m.id === agent.mode)?.label ?? "agents.edit")}
                 </span>
               </div>
-              {agent.cwd && <button className="icon-btn ghost" title={t("agents.openTerminal")} aria-label={t("agents.openTerminal")} onClick={() => onOpenTerminal(agent.cwd)}><SquareTerminal size={16} /></button>}
+              <div className="agv-tools" role="toolbar" aria-label={t("app.nav_agents")}>
+                {([
+                  ["tasks", ListTodo, t("agents.tabTasks"), chats.filter((c) => c.agentId === agent.id && c.task && (isRunning(c.id) || c.pending !== undefined)).length],
+                  ["routines", CalendarClock, t("agents.tabRoutines"), agent.routines.filter((r) => r.enabled).length],
+                  ["memory", Brain, t("agents.tabMemory"), 0],
+                  ["skills", Puzzle, t("agents.tabSkills"), library.filter((s) => agent.skills?.includes(s.slug)).length],
+                  ["connectors", Plug, t("agents.tabConnectors"), servers.filter((s) => agent.mcp?.includes(s.id)).length],
+                  ["profile", Settings2, t("agents.tabProfile"), 0],
+                ] as const).map(([id, Icon, label, n]) => (
+                  <button key={id} className={`icon-btn ghost agv-tool${tab === id ? " on" : ""}`} title={label} aria-label={label} aria-pressed={tab === id}
+                    onClick={() => open(tab === id ? null : id)}>
+                    <Icon size={16} />{n > 0 && <span className="agv-tool-n">{n}</span>}
+                  </button>
+                ))}
+                {agent.cwd && <><span className="agv-tools-sep" />
+                  <button className="icon-btn ghost agv-tool" title={t("agents.openTerminal")} aria-label={t("agents.openTerminal")} onClick={() => onOpenTerminal(agent.cwd)}><SquareTerminal size={16} /></button></>}
+              </div>
             </header>
-            <nav className="agv-tabs" role="tablist">
-              {([
-                ["chat", MessageSquare, t("agents.tabChat"), 0],
-                ["tasks", ListTodo, t("agents.tabTasks"), chats.filter((c) => c.agentId === agent.id && c.task && isRunning(c.id)).length],
-                ["routines", CalendarClock, t("agents.tabRoutines"), agent.routines.filter((r) => r.enabled).length],
-                ["memory", Brain, t("agents.tabMemory"), 0],
-                ["skills", Puzzle, t("agents.tabSkills"), library.filter((s) => agent.skills?.includes(s.slug)).length],
-                ["connectors", Plug, t("agents.tabConnectors"), servers.filter((s) => agent.mcp?.includes(s.id)).length],
-                ["profile", Settings2, t("agents.tabProfile"), 0],
-              ] as const).map(([id, Icon, label, n]) => (
-                <button key={id} role="tab" aria-selected={tab === id} className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
-                  <Icon size={14} /> {label}{n > 0 && <span className="ag-count">{n}</span>}
-                </button>
-              ))}
-            </nav>
-            {tab === "chat" && <ChatTab agent={agent} chats={chats} isRunning={isRunning} />}
-            {tab === "tasks" && <TasksTab agent={agent} chats={chats} isRunning={isRunning} />}
-            {tab === "routines" && <RoutinesTab agent={agent} />}
-            {tab === "memory" && <MemoryTab key={agent.id} agent={agent} />}
-            {tab === "connectors" && <ConnectorsTab agent={agent} agents={agents} />}
-            {tab === "skills" && <SkillsTab agent={agent} library={library} agents={agents} />}
-            {tab === "profile" && <ProfileTab key={agent.id} agent={agent} projects={projects} onDeleted={() => pick(agents.find((a) => a.id !== agent.id)?.id ?? "")} />}
+            <ChatTab agent={agent} chats={chats} isRunning={isRunning} />
+            <div className={`agv-scrim${tab ? " on" : ""}`} onClick={() => setTab(null)} />
+            <aside className={`agv-drawer${tab ? " on" : ""}`} inert={!tab} aria-hidden={!tab} aria-label={t(TAB_LABEL[shown])}>
+              <header className="agv-drawer-head">
+                <span>{t(TAB_LABEL[shown])}</span>
+                <button className="icon-btn sm ghost" title={t("agents.close")} aria-label={t("agents.close")} onClick={() => setTab(null)}><X size={15} /></button>
+              </header>
+              <div className="agv-drawer-body">
+                {shown === "tasks" && <TasksTab agent={agent} chats={chats} isRunning={isRunning} />}
+                {shown === "routines" && <RoutinesTab agent={agent} />}
+                {shown === "memory" && <MemoryTab key={agent.id} agent={agent} />}
+                {shown === "connectors" && <ConnectorsTab agent={agent} agents={agents} />}
+                {shown === "skills" && <SkillsTab agent={agent} library={library} agents={agents} />}
+                {shown === "profile" && <ProfileTab key={agent.id} agent={agent} projects={projects} onDeleted={() => { setTab(null); pick(agents.find((a) => a.id !== agent.id)?.id ?? ""); }} />}
+              </div>
+            </aside>
           </section>
         ) : (
           <section className="ac-main">
@@ -137,7 +158,7 @@ function ChatTab({ agent, chats, isRunning }: ThreadProps) {
   if (!chat) return null;
   return <ThreadView chat={chat} agent={agent} busy={isRunning(chat.id)} empty={
     <div className="ac-empty">
-      <AgentAvatar agent={agent} size={44} />
+      <AgentAvatar agent={agent} size={44} mood="idle" />
       <h3>{t("agents.chatEmptyTitle", { name: agent.name })}</h3>
       <p>{agent.instructions.trim() ? agent.instructions.trim().split("\n")[0] : t("agents.chatEmpty")}</p>
     </div>

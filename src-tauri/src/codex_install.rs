@@ -45,12 +45,20 @@ const START_LIMIT: Duration = Duration::from_secs(180);
 const DAY: i64 = 24 * 3600;
 const RETRY: i64 = 3600;
 
-/// When to check next, after a check that ended like this.
-fn next_check(now: i64, r: &Result<(), Fail>) -> i64 {
+/// When to check next, after a check that ended like this. `cuts` counts the downloads that broke
+/// off in a row: each new try costs their bytes again, so the delay doubles up to a day.
+fn next_check(now: i64, r: &Result<(), Fail>, cuts: &mut u32) -> i64 {
     now + match r {
         Err(Fail::Offline | Fail::RateLimited) => RETRY,
+        Err(Fail::Cut) => {
+            *cuts += 1;
+            (RETRY << (*cuts - 1).min(5)).min(DAY)
+        }
         // the rest would only cost another download each hour
-        _ => DAY,
+        _ => {
+            *cuts = 0;
+            DAY
+        }
     }
 }
 
@@ -96,6 +104,8 @@ enum Why {
     OddArchive,
     Signature(String),
     NotHardened(String),
+    /// Not a plain program for this Mac's processor.
+    Format(String),
     OtherVersion(String),
     Exit(String),
     System(String),
@@ -116,6 +126,7 @@ impl Why {
             Why::OddArchive => crate::t!("the archive holds something unexpected", "archiwum zawiera coś nieoczekiwanego"),
             Why::Signature(f) => crate::t!("{} is not signed by OpenAI", "{} nie ma podpisu OpenAI", f),
             Why::NotHardened(f) => crate::t!("{} is signed without Apple's hardened runtime", "{} podpisano bez zabezpieczenia hardened runtime firmy Apple", f),
+            Why::Format(f) => crate::t!("{} is not a program for this Mac", "{} nie jest programem dla tego Maca", f),
             Why::OtherVersion(f) => crate::t!("{} is of another version", "{} jest w innej wersji", f),
             Why::Exit(code) => crate::t!("it stops with code {}", "kończy się kodem {}", code),
             Why::System(e) => e.clone(),
@@ -125,8 +136,10 @@ impl Why {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 enum Fail {
-    /// No answer, or the download broke off: worth another try later.
+    /// No answer: worth another try later.
     Offline,
+    /// The download broke off after it had begun, so a new try costs its bytes again.
+    Cut,
     /// GitHub allows 60 questions an hour from one address.
     RateLimited,
     /// The release or a file failed a check.
@@ -144,6 +157,7 @@ impl Fail {
     fn text(&self) -> String {
         match self {
             Fail::Offline => crate::t!("GitHub could not be reached. OpenTerm tries again later.", "Nie udało się połączyć z GitHubem. OpenTerm spróbuje ponownie później."),
+            Fail::Cut => crate::t!("The download broke off. OpenTerm tries again later.", "Pobieranie zostało przerwane. OpenTerm spróbuje ponownie później."),
             Fail::RateLimited => crate::t!("GitHub's hourly limit for this network is used up. OpenTerm tries again later.", "Godzinny limit GitHuba dla tej sieci jest wyczerpany. OpenTerm spróbuje ponownie później."),
             Fail::Refused(why) => crate::t!("Not installed, a check failed: {}", "Nie zainstalowano, kontrola nie przeszła: {}", why.text()),
             Fail::Start(why) => crate::t!("The new version does not start: {}", "Nowa wersja się nie uruchamia: {}", why.text()),
@@ -362,14 +376,68 @@ fn verify_openai<'a>(file: &'a Path, identifier: &'a str) -> BoxFuture<'a, Resul
     Box::pin(signed_by_openai(CODESIGN, file, identifier))
 }
 
-/// Whether the helper was built as this version. It has no `--version`, but OpenAI's build puts its
-/// name and version side by side into the signed file. An older helper under a newer tag carries
-/// its own number, and one without any is refused too.
-fn helper_is(file: &Path, version: Version) -> Result<bool, Fail> {
-    let data = std::fs::read(file).map_err(disk)?;
+/// Where the part of a program ends that its signature covers, from its first bytes and its length.
+/// Only a plain 64-bit Mach-O program for this Mac's processor has one. Behind it lies the signature
+/// itself, with unused room that anyone can write into without breaking it. A universal file is
+/// refused: one half could be old and the other one tell the new version.
+fn signed_end(head: &[u8], len: u64) -> Option<u64> {
+    const HEADER: usize = 32;
+    const MAGIC: u32 = 0xfeedfacf;
+    const PROCESSOR: u32 = if cfg!(target_arch = "aarch64") { 0x0100_000c } else { 0x0100_0007 };
+    const PROGRAM: u32 = 2;
+    const CODE_SIGNATURE: u32 = 0x1d;
+    let word = |b: &[u8], at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    if (word(head, 0)?, word(head, 4)?, word(head, 12)?) != (MAGIC, PROCESSOR, PROGRAM) {
+        return None;
+    }
+    let (count, size) = (word(head, 16)?, word(head, 20)? as usize);
+    let mut rest = head.get(HEADER..HEADER.checked_add(size)?)?;
+    let mut end = None;
+    for _ in 0..count {
+        let (kind, n) = (word(rest, 0)?, word(rest, 4)? as usize);
+        if n < 8 || n % 8 != 0 {
+            return None;
+        }
+        let (command, after) = rest.split_at_checked(n)?;
+        if kind == CODE_SIGNATURE {
+            let (at, long) = (u64::from(word(command, 8)?), u64::from(word(command, 12)?));
+            if n != 16 || end.is_some() || at < (HEADER + size) as u64 || at + long != len {
+                return None;
+            }
+            end = Some(at);
+        }
+        rest = after;
+    }
+    end.filter(|_| rest.is_empty())
+}
+
+/// Whether both files are plain programs for this Mac and the helper was built as this version. It
+/// has no `--version`, but OpenAI's build puts its name and version side by side into the program.
+/// An older helper under a newer tag carries its own number, and one without any is refused too.
+/// For files that passed Apple's check only.
+fn built_as(dir: &Path, version: Version) -> Result<(), Fail> {
+    for name in FILES {
+        let mut file = std::fs::File::open(dir.join(name)).map_err(disk)?;
+        let len = file.metadata().map_err(disk)?.len();
+        let mut data = vec![];
+        // the header with its commands takes a few KB
+        (&file).take(1 << 20).read_to_end(&mut data).map_err(disk)?;
+        let end = signed_end(&data, len).ok_or_else(|| Fail::Refused(Why::Format(name.into())))?;
+        if name == FILES[1] {
+            file.read_to_end(&mut data).map_err(disk)?;
+            data.truncate(end as usize);
+            if !says_version(&data, version) {
+                return Err(Fail::Refused(Why::OtherVersion(name.into())));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn says_version(data: &[u8], version: Version) -> bool {
     let mark = format!("{}{version}", FILES[1]).into_bytes();
     let more = |b: &u8| b.is_ascii_digit() || matches!(*b, b'.' | b'-' | b'+');
-    Ok(data.windows(mark.len()).enumerate().any(|(i, w)| w == mark && !data.get(i + mark.len()).is_some_and(more)))
+    data.windows(mark.len()).enumerate().any(|(i, w)| w == mark && !data.get(i + mark.len()).is_some_and(more))
 }
 
 enum Start {
@@ -503,9 +571,10 @@ impl Installer {
         }
     }
 
-    /// Waits until no other OpenTerm works on the folder.
+    /// Waits until no other OpenTerm works on the folder, or nobody needs the copy any more.
     async fn lock(&self) -> Result<std::fs::File, Fail> {
         loop {
+            self.still_wanted()?;
             if let Some(f) = self.try_lock()? {
                 return Ok(f);
             }
@@ -582,10 +651,11 @@ impl Installer {
                 self.set(Phase::Checking);
                 let r = self.update(asked).await;
                 self.tidy();
-                if r == Err(Fail::Unneeded) { Ok(()) } else { r }
+                r
             }
             Err(f) => Err(f),
         };
+        let result = if result == Err(Fail::Unneeded) { Ok(()) } else { result };
         self.set(match &result { Ok(()) => Phase::Idle, Err(f) => Phase::Failed(f.clone()) });
         *job = Some(Ended { at: Instant::now(), asked, result: result.clone() });
         result
@@ -652,6 +722,10 @@ impl Installer {
 
     /// Downloads and checks every file of a version, then moves the finished folder into place.
     async fn install(&self, version: Version, assets: &[(&'static str, Asset, String)]) -> Result<(), Fail> {
+        // left from a version that stopped working or lost a file
+        let place = self.root.join(version.to_string());
+        let free = || if place.exists() && in_use(&self.root).is_none_or(|u| u.contains(&version)) { Err(Fail::Later) } else { Ok(()) };
+        free()?;
         let work = self.work()?;
         let ready = work.0.join("ready");
         std::fs::create_dir(&ready).map_err(disk)?;
@@ -674,27 +748,23 @@ impl Installer {
             }
             Ok(())
         };
-        tokio::time::timeout(DOWNLOAD_LIMIT, all).await.map_err(|_| Fail::Offline)??;
+        let r = tokio::time::timeout(DOWNLOAD_LIMIT, all).await.unwrap_or(Err(Fail::Offline));
+        r.map_err(|f| if f == Fail::Offline && done > 0 { Fail::Cut } else { f })?;
         self.set(Phase::Verifying);
         for (file, ..) in assets {
             (self.verify)(&ready.join(file), file).await?;
         }
-        let helper = ready.join(FILES[1]);
-        if !tokio::task::spawn_blocking(move || helper_is(&helper, version)).await.map_err(disk)?? {
-            return Err(Fail::Refused(Why::OtherVersion(FILES[1].into())));
-        }
+        let dir = ready.clone();
+        tokio::task::spawn_blocking(move || built_as(&dir, version)).await.map_err(disk)??;
         match starts(&ready, version, &work.0.join("home"), self.start_limit).await {
             Start::Ok => {}
             Start::Broken(why) => return Err(Fail::Start(why)),
             Start::Slow => return Err(Fail::Later),
         }
         self.still_wanted()?;
-        let place = self.root.join(version.to_string());
+        // asked again: the download took a while
+        free()?;
         if place.exists() {
-            // left from a version that stopped working or lost a file
-            if in_use(&self.root).is_none_or(|u| u.contains(&version)) {
-                return Err(Fail::Later);
-            }
             std::fs::remove_dir_all(&place).map_err(disk)?;
         }
         std::fs::rename(&ready, &place).map_err(disk)
@@ -826,7 +896,7 @@ pub fn args(bin: &Path) -> &'static [&'static str] {
     if ours { &["-c", "check_for_update_on_startup=false"] } else { &[] }
 }
 
-/// Checks at start and then once a day, or an hour later when GitHub did not answer.
+/// Checks at start and then once a day, or sooner when GitHub did not answer or a download broke off.
 pub fn init(app: &AppHandle) {
     if !SUPPORTED {
         return;
@@ -844,11 +914,11 @@ pub fn init(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         shared.installer.start().await;
-        let mut due = 0;
+        let (mut due, mut cuts) = (0, 0);
         loop {
             if is_due(now(), due) && crate::providers::codex_wanted(&app) {
                 let r = shared.ensure(false).await;
-                due = next_check(now(), &r);
+                due = next_check(now(), &r, &mut cuts);
             }
             // short steps of wall-clock time: a sleeping Mac stops long timers
             tokio::time::sleep(Duration::from_secs(300)).await;
@@ -951,6 +1021,38 @@ mod tests {
         Slow(Vec<u8>, u64),
     }
 
+    const MINE: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
+    const OTHER: &str = if cfg!(target_arch = "aarch64") { "x86_64" } else { "arm64" };
+
+    fn tool(name: &str, args: &[&str]) {
+        let o = std::process::Command::new(name).args(args).output().unwrap();
+        assert!(o.status.success(), "{name} {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    /// A signed Mach-O program that holds this shell script and runs it. Only `sh` reads the script.
+    fn program(script: &str) -> Vec<u8> { program_for(MINE, script) }
+    fn program_for(arch: &str, script: &str) -> Vec<u8> {
+        static BUILT: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
+        let key = format!("{arch} {script}");
+        if let Some(b) = BUILT.lock().unwrap().get_or_insert_default().get(&key) { return b.clone(); }
+        let d = Temp::new();
+        let (c, out) = (d.0.join("p.c"), d.0.join("p"));
+        let bytes: Vec<String> = script.bytes().chain([0]).map(|b| b.to_string()).collect();
+        std::fs::write(&c, format!("#include <unistd.h>\nstatic const char s[] = {{{}}};\nint main(int n, char **a) {{ return execl(\"/bin/sh\", \"sh\", \"-c\", s, a[0], a[1], (char *)0); }}\n", bytes.join(","))).unwrap();
+        tool("/usr/bin/cc", &["-arch", arch, "-o", out.to_str().unwrap(), c.to_str().unwrap()]);
+        tool(CODESIGN, &["--force", "-s", "-", "--signature-size", "20000", out.to_str().unwrap()]);
+        let b = std::fs::read(&out).unwrap();
+        BUILT.lock().unwrap().get_or_insert_default().insert(key, b.clone());
+        b
+    }
+    fn word(b: &[u8], at: usize) -> usize { u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize }
+    /// Where the load command that names the signature is.
+    fn signature_command(b: &[u8]) -> usize {
+        let mut at = 32;
+        while word(b, at) != 0x1d { at += word(b, at + 4); }
+        at
+    }
+
     /// A small HTTP server; `log` keeps each raw request.
     struct Server {
         base: String,
@@ -1003,7 +1105,7 @@ mod tests {
             for f in FILES {
                 let name = format!("{}.tar.gz", entry_name(f));
                 // the helper is known by the version OpenAI builds into it
-                let data = archive(&[(&entry_name(f), format!("{script}\n# codex-code-mode-host{v}\n").as_bytes())]);
+                let data = archive(&[(&entry_name(f), &program(&format!("{script}\n# codex-code-mode-host{v}\n")))]);
                 assets.push(json!({ "name": name, "size": data.len(), "digest": format!("sha256:{}", hex(&Sha256::digest(&data))) }));
                 self.set(&file_path(v, f), Reply::Body(data));
             }
@@ -1016,8 +1118,8 @@ mod tests {
             Installer::with(dir.0.clone(), format!("{}/latest", self.base), format!("{}/dl", self.base), false, |_, _| Box::pin(async { Ok(()) }), Box::new(|_| {}), Box::new(|| true)).unwrap()
         }
         /// Serves this as one file of a version and puts its size and digest into the release.
-        fn swap(&self, rel: &mut Value, v: &str, n: usize, script: &str) {
-            let data = archive(&[(&entry_name(FILES[n]), script.as_bytes())]);
+        fn swap(&self, rel: &mut Value, v: &str, n: usize, file: &[u8]) {
+            let data = archive(&[(&entry_name(FILES[n]), file)]);
             rel["assets"][n]["size"] = json!(data.len());
             rel["assets"][n]["digest"] = json!(format!("sha256:{}", hex(&Sha256::digest(&data))));
             self.set(&file_path(v, FILES[n]), Reply::Body(data));
@@ -1228,7 +1330,7 @@ mod tests {
         let path = file_path("1.0.1", "codex");
         let Some(Reply::Body(data)) = s.routes.lock().unwrap().get(&path).cloned() else { panic!() };
         s.set(&path, Reply::Cut(data[..20].to_vec(), data.len()));
-        assert!(matches!(i.ensure(false).await, Err(Fail::Offline)));
+        assert_eq!(i.ensure(false).await, Err(Fail::Cut));
         assert_eq!((d.names(), current(&i).as_deref()), (vec!["1.0.0".to_string(), "state.json".into()], Some("1.0.0")));
         // retried by itself later
         s.set(&path, Reply::Body(data));
@@ -1349,11 +1451,14 @@ mod tests {
     #[tokio::test]
     async fn only_openais_signature_passes() {
         let (s, d) = (Server::start().await, Temp::new());
-        // the checks as the app runs them, on a release with the right digest and no signature
+        // the checks as the app runs them, on a release with the right digest and nobody's signature
         let i = Installer::with(d.0.clone(), format!("{}/latest", s.base), format!("{}/dl", s.base), false, verify_openai, Box::new(|_| {}), Box::new(|| true)).unwrap();
         s.publish("1.0.0", &hello("1.0.0"));
         assert!(matches!(i.ensure(true).await, Err(Fail::Refused(_))));
         assert_eq!((i.binary(), d.names()), (None, vec!["state.json".to_string()]));
+        let bare = d.0.join("bare");
+        std::fs::write(&bare, "#!/bin/sh\n").unwrap();
+        assert!(verify_openai(&bare, "codex").await.is_err());
         // signed, by someone else
         assert!(verify_openai(Path::new("/bin/ls"), "codex").await.is_err());
         // the right identifier without OpenAI's certificate
@@ -1468,13 +1573,13 @@ mod tests {
             ("pre-release", "#!/bin/sh\n# codex-code-mode-host1.0.1-alpha.2\n"),
             ("unnamed", "#!/bin/sh\n# 1.0.1\n"),
         ] {
-            s.swap(&mut rel, "1.0.1", 1, script);
+            s.swap(&mut rel, "1.0.1", 1, &program(script));
             assert!(matches!(i.ensure(true).await, Err(Fail::Refused(_))), "{what}");
         }
-        s.swap(&mut rel, "1.0.1", 1, "#!/bin/sh\n# codex-code-mode-host1.0.1\nexit 4\n");
+        s.swap(&mut rel, "1.0.1", 1, &program("#!/bin/sh\n# codex-code-mode-host1.0.1\nexit 4\n"));
         assert!(matches!(i.ensure(true).await, Err(Fail::Start(_))));
         assert_eq!(i.binary(), None);
-        s.swap(&mut rel, "1.0.1", 1, "#!/bin/sh\n# codex-code-mode-host1.0.1\n");
+        s.swap(&mut rel, "1.0.1", 1, &program("#!/bin/sh\n# codex-code-mode-host1.0.1\n"));
         i.ensure(true).await.unwrap();
     }
 
@@ -1523,8 +1628,17 @@ mod tests {
     #[test]
     fn checks_come_daily_and_survive_a_clock_change() {
         let refused = || Fail::Refused(odd_why());
-        for r in [Ok(()), Err(refused()), Err(Fail::Later), Err(disk("full"))] { assert_eq!(next_check(1000, &r), 1000 + DAY, "{r:?}"); }
-        for f in [Fail::Offline, Fail::RateLimited] { assert_eq!(next_check(1000, &Err(f)), 1000 + RETRY); }
+        for r in [Ok(()), Err(refused()), Err(Fail::Later), Err(disk("full"))] { assert_eq!(next_check(1000, &r, &mut 0), 1000 + DAY, "{r:?}"); }
+        for f in [Fail::Offline, Fail::RateLimited] { assert_eq!(next_check(1000, &Err(f), &mut 0), 1000 + RETRY); }
+        // each download that breaks off costs its bytes again: 1, 2, 4 … 24 hours
+        let mut cuts = 0;
+        let hours: Vec<i64> = (0..7).map(|_| next_check(0, &Err(Fail::Cut), &mut cuts) / 3600).collect();
+        assert_eq!(hours, [1, 2, 4, 8, 16, 24, 24]);
+        // being offline in between doesn't start the row anew, a check that worked does
+        assert_eq!(next_check(0, &Err(Fail::Offline), &mut cuts), RETRY);
+        assert_eq!(next_check(0, &Err(Fail::Cut), &mut cuts), DAY);
+        next_check(0, &Ok(()), &mut cuts);
+        assert_eq!(next_check(0, &Err(Fail::Cut), &mut cuts), RETRY);
         assert!(is_due(DAY, DAY) && !is_due(DAY - 1, DAY));
         assert!(is_due(1000, 1000 + 30 * DAY), "the clock was set back");
     }
@@ -1583,6 +1697,137 @@ mod tests {
         assert!(hardened("/nowhere/codesign", &f).await.is_err());
     }
 
+    #[tokio::test]
+    async fn the_version_text_counts_only_where_the_signature_covers_it() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let i = s.installer(&d);
+        let mut rel = s.publish("1.0.1", &hello("1.0.1"));
+        let (mark, old, new) = (b"codex-code-mode-host1.0.1", "# codex-code-mode-host1.0.0\n", "# codex-code-mode-host1.0.1\n");
+        let refused = |why: fn(String) -> Why, n: usize| Err(Fail::Refused(why(FILES[n].into())));
+
+        // an old helper with the new version in the unused end of its signature: Apple's check passes
+        let mut forged = program(old);
+        let at = forged.len() - 100;
+        assert!(forged[at..at + mark.len()].iter().all(|b| *b == 0));
+        forged[at..at + mark.len()].copy_from_slice(mark);
+        let f = d.0.join("forged");
+        std::fs::write(&f, &forged).unwrap();
+        tool(CODESIGN, &["--verify", "--strict", f.to_str().unwrap()]);
+        std::fs::remove_file(&f).unwrap();
+        s.swap(&mut rel, "1.0.1", 1, &forged);
+        assert_eq!(i.ensure(true).await, refused(Why::OtherVersion, 1), "forged");
+
+        // the old one for this Mac and the new one for the other processor in one file
+        let both = |mine: &str, other: &str| {
+            let t = Temp::new();
+            let p = |n: &str| t.0.join(n).to_str().unwrap().to_string();
+            std::fs::write(p("a"), program(mine)).unwrap();
+            std::fs::write(p("b"), program_for(OTHER, other)).unwrap();
+            tool("/usr/bin/lipo", &["-create", &p("a"), &p("b"), "-output", &p("both")]);
+            std::fs::read(p("both")).unwrap()
+        };
+        s.swap(&mut rel, "1.0.1", 1, &both(old, new));
+        assert_eq!(i.ensure(true).await, refused(Why::Format, 1), "universal");
+        s.swap(&mut rel, "1.0.1", 1, &program_for(OTHER, new));
+        assert_eq!(i.ensure(true).await, refused(Why::Format, 1), "other processor");
+        s.swap(&mut rel, "1.0.1", 1, &program(new));
+
+        // codex itself has to be a plain program too
+        let run = hello("1.0.1");
+        for (what, file) in [("universal", both(&run, &run)), ("other processor", program_for(OTHER, &run)), ("script", run.clone().into_bytes())] {
+            s.swap(&mut rel, "1.0.1", 0, &file);
+            assert_eq!(i.ensure(true).await, refused(Why::Format, 0), "{what}");
+        }
+        assert_eq!(i.binary(), None);
+        s.swap(&mut rel, "1.0.1", 0, &program(&run));
+        i.ensure(true).await.unwrap();
+    }
+
+    #[test]
+    fn an_odd_program_header_is_refused() {
+        let good = program("exit 0");
+        let end = |b: &[u8]| signed_end(b, b.len() as u64);
+        let at = signature_command(&good);
+        assert_eq!(end(&good), Some(word(&good, at + 8) as u64));
+        // cut off anywhere in the header, or after it
+        let header = 32 + word(&good, 20);
+        for n in (0..header).chain([header, good.len() - 1]) {
+            assert_eq!(end(&good[..n]), None, "{n}");
+        }
+        let size = word(&good, at + 12);
+        for (what, pos, v) in [
+            ("magic", 0, 0xfeedface), ("processor", 4, 7), ("a library", 12, 6),
+            ("no commands", 16, 0), ("too many commands", 16, u32::MAX), ("fewer commands", 16, word(&good, 16) as u32 - 1),
+            ("long commands", 20, u32::MAX), ("short commands", 20, 8),
+            ("empty command", 36, 0), ("tiny command", 36, 4), ("uneven command", 36, 73), ("endless command", 36, u32::MAX),
+            ("no signature", at, 0x26), ("signature command size", at + 4, 24),
+            ("signature in the header", at + 8, 40), ("signature past the end", at + 8, u32::MAX),
+            ("short signature", at + 12, size as u32 - 1), ("long signature", at + 12, size as u32 + 1),
+        ] {
+            let mut b = good.clone();
+            b[pos..pos + 4].copy_from_slice(&(v as u32).to_le_bytes());
+            assert_eq!(end(&b), None, "{what}");
+        }
+        // two signatures: not clear which one counts
+        let mut b = good.clone();
+        let mut other = 32;
+        while word(&b, other) != 0x26 { other += word(&b, other + 4); }
+        b.copy_within(at..at + 16, other);
+        assert_eq!(end(&b), None, "twice");
+    }
+
+    #[tokio::test]
+    async fn waiting_ends_when_codex_is_no_longer_needed() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let mut i = s.installer(&d);
+        s.publish("1.0.0", &hello("1.0.0"));
+        let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let o = on.clone();
+        i.wanted = Box::new(move || o.load(std::sync::atomic::Ordering::SeqCst));
+        // another OpenTerm holds the folder and the account is removed meanwhile
+        let held = s.installer(&d).try_lock().unwrap().unwrap();
+        let leave = async {
+            while i.phase() != Phase::Elsewhere { tokio::time::sleep(Duration::from_millis(10)).await; }
+            on.store(false, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (r, _) = tokio::join!(tokio::time::timeout(Duration::from_secs(3), i.ensure(true)), leave);
+        assert_eq!(r.expect("still waiting"), Ok(()));
+        assert_eq!((i.phase(), s.log.lock().unwrap().len()), (Phase::Idle, 0));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn the_account_is_asked_for_again_after_the_wait() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let mut i = s.installer(&d);
+        s.publish("1.0.0", &hello("1.0.0"));
+        // gone right after the first question
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        i.wanted = Box::new(move || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0);
+        i.ensure(true).await.unwrap();
+        assert_eq!(s.log.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_copy_in_use_is_not_downloaded_over() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let i = s.installer(&d);
+        s.publish("1.0.0", &hello("1.0.0"));
+        i.ensure(false).await.unwrap();
+        let bin = i.binary().unwrap();
+        std::fs::remove_file(&bin).unwrap();
+        std::fs::copy("/bin/sleep", &bin).unwrap();
+        tool(CODESIGN, &["--force", "-s", "-", bin.to_str().unwrap()]);
+        let mut turn = tokio::process::Command::new(&bin).arg("60").kill_on_drop(true).spawn().unwrap();
+        std::fs::remove_file(bin.with_file_name(FILES[1])).unwrap();
+        let n = s.hits("/dl/");
+        assert_eq!(i.ensure(true).await, Err(Fail::Later));
+        assert_eq!(s.hits("/dl/"), n);
+        turn.kill().await.unwrap();
+        i.ensure(true).await.unwrap();
+        assert_eq!(i.binary(), Some(bin));
+    }
+
     /// The real download from OpenAI into a temp folder:
     /// `cargo test --lib codex_install::tests::real_release -- --ignored --nocapture`
     #[tokio::test]
@@ -1603,8 +1848,13 @@ mod tests {
         }
         // the helper is this version and no other
         let v = i.version().unwrap();
-        assert_eq!(helper_is(&bin.with_file_name(FILES[1]), v), Ok(true));
-        assert_eq!(helper_is(&bin.with_file_name(FILES[1]), Version([v.0[0], v.0[1], v.0[2] + 1])), Ok(false));
+        let dir = bin.parent().unwrap();
+        assert_eq!(built_as(dir, v), Ok(()));
+        assert_eq!(built_as(dir, Version([v.0[0], v.0[1], v.0[2] + 1])), Err(Fail::Refused(Why::OtherVersion(FILES[1].into()))));
+        for f in FILES {
+            let b = std::fs::read(dir.join(f)).unwrap();
+            println!("{f}: signature covers {:?} of {} bytes", signed_end(&b, b.len() as u64), b.len());
+        }
         // each file passes only as itself
         assert!(verify_openai(&bin, FILES[1]).await.is_err());
         // one changed byte breaks the signature

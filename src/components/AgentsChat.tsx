@@ -10,6 +10,7 @@ import { sendChat, stopChat, useBrowserUi, type Agent, type Chat, type ChatItem,
 import { stageLine } from "./flowState";
 import { AgentProposalBox, CardBox, PinnedCards } from "./BoardChat";
 import { ApprovalBox } from "./ApprovalBox";
+import { DialogNotice } from "./DialogBox";
 import { HandoffBox } from "./HandoffBox";
 import { toolLine } from "./toolLine";
 
@@ -196,6 +197,8 @@ export function ThreadView({ chat, agent, busy, empty, pins = true, onOpenBrowse
   const t = useT();
   const ui = useBrowserUi();
   const handoffs = ui.handoffs.filter((h) => h.chatId === chat.id);
+  // a page's dialog is answered in the pane: while that is closed, the thread says so
+  const dialog = ui.open.has(chat.id) ? undefined : ui.dialogs.find((d) => d.chatId === chat.id);
   const [text, setText] = useState("");
   const [files, setFiles] = useState<string[]>([]);
   const [fileError, setFileError] = useState("");
@@ -235,7 +238,7 @@ export function ThreadView({ chat, agent, busy, empty, pins = true, onOpenBrowse
     return () => { dead = true; off?.(); };
   }, []);
 
-  const count = chat.items.length + handoffs.length;
+  const count = chat.items.length + handoffs.length + (dialog ? 1 : 0);
   useEffect(() => { scroller.current?.scrollTo({ top: scroller.current.scrollHeight }); }, [count, chat.id]);
   useEffect(() => { area.current?.focus(); }, [chat.id]);
 
@@ -278,6 +281,7 @@ export function ThreadView({ chat, agent, busy, empty, pins = true, onOpenBrowse
               </div>
             ))}
         {handoffs.map((h) => <HandoffBox key={h.request} item={h} paneOpen={ui.open.has(chat.id)} onOpenBrowser={onOpenBrowser} />)}
+        {dialog && <DialogNotice item={dialog} onOpenBrowser={onOpenBrowser} />}
       </div>
 
       <div className={`ac-compose${dropping ? " drop" : ""}`} ref={box}>

@@ -4,12 +4,13 @@ import { listen } from "@tauri-apps/api/event";
 import { ArrowLeft, ArrowRight, Bot, Hand, RotateCw, Undo2, User, X } from "lucide-react";
 import { api, isMac, type BrowserControl } from "../api";
 import { useT } from "../i18n";
-import { approvalReset } from "./agentChat";
+import { approvalReset, useBrowserUi } from "./agentChat";
 import { pageText } from "./approvalState";
 import {
   InputQueue, PAGE, Presses, buttonName, clickCount, createWatchChain, initialTab, inputText, isEscapeHatch, isNoBrowser, keyInput, keyUpOf,
   modifiers, pasteText, tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type KeyInput, type Tab, type TabEvent,
 } from "./browserPaneState";
+import { DialogBox } from "./DialogBox";
 import "./BrowserPane.css";
 
 type Frame = { chatId: string; seq: number; data: string };
@@ -32,8 +33,8 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   const [draft, setDraft] = useState<string | null>(null);
   const [goError, setGoError] = useState("");
   const [pasteCut, setPasteCut] = useState(false);
-  // what the page's last dialog said; it was closed without an answer
-  const [dialog, setDialog] = useState<{ text: string } | null>(null);
+  // the page's own dialog that waits for the user: the page takes no input until it is answered
+  const dialog = useBrowserUi().dialogs.find((d) => d.chatId === chatId);
 
   const presses = useRef(new Presses()).current;
   const heldKeys = useRef(new Map<string, KeyInput>());
@@ -47,9 +48,10 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   const isUser = control === "user";
   const live = tab.phase === "live" && tab.hasFrame;
   const controlRef = useRef(control);
-  const liveRef = useRef(live);
+  const takes = live && !dialog;
+  const takesRef = useRef(takes);
   controlRef.current = control;
-  liveRef.current = live;
+  takesRef.current = takes;
 
   const dispatch = (e: TabEvent): Tab => { tabRef.current = tabReduce(tabRef.current, e); setTab(tabRef.current); return tabRef.current; };
 
@@ -86,7 +88,6 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     });
     on<{ chatId: string; url: string; title: string }>("browser-page", (p) => { if (p.chatId === chatId) dispatch({ type: "page", url: p.url, title: p.title }); });
     on<{ chatId: string; control: BrowserControl }>("browser-control", (p) => { if (p.chatId === chatId) dispatch({ type: "control", control: p.control }); });
-    on<{ chatId: string; text: string }>("browser-dialog", (p) => { if (p.chatId === chatId) setDialog({ text: p.text }); });
     on<{ chatId: string }>("browser-gone", (p) => {
       if (p.chatId !== chatId) return;
       releaseHeld();
@@ -116,8 +117,8 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     return () => { io.disconnect(); document.removeEventListener("visibilitychange", apply); chain.set(false); };
   }, [chain]);
 
-  // the picture went away: nothing stays held
-  useEffect(() => { if (!live) releaseHeld(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [live]);
+  // the picture went away, or the page stands still at a dialog: nothing stays held
+  useEffect(() => { if (!takes) releaseHeld(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [takes]);
 
   // a note about the paste goes away after a few seconds
   useEffect(() => {
@@ -126,13 +127,6 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     return () => window.clearTimeout(id);
   }, [pasteCut]);
 
-  // so does the note about a dialog, with time to read it; a new dialog starts the time again
-  useEffect(() => {
-    if (!dialog) return;
-    const id = window.setTimeout(() => setDialog(null), 15000);
-    return () => window.clearTimeout(id);
-  }, [dialog]);
-
   const rect = () => surfaceRef.current!.getBoundingClientRect();
 
   // the wheel needs a non-passive listener to keep the page from scrolling OpenTerm
@@ -140,7 +134,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     const el = surfaceRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if (!liveRef.current || controlRef.current !== "user") return;
+      if (!takesRef.current || controlRef.current !== "user") return;
       const pt = toPage(e.clientX, e.clientY, el.getBoundingClientRect(), PAGE);
       if (!pt) return;
       e.preventDefault();
@@ -243,8 +237,8 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   const title = pageText(tab.page.title);
   const empty = tab.phase === "nobrowser" || tab.phase === "failed" || tab.phase === "gone" || !tab.hasFrame;
   const who = control === "user" ? t("browser.you") : t("browser.agent");
-  // pointer, wheel and keys only while a live picture is shown; the empty state is outside them
-  const handlers = live ? {
+  // pointer, wheel and keys only while a live picture is shown and the page takes them; the empty state is outside them
+  const handlers = takes ? {
     onPointerDown: (e: PointerEvent) => { try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* the pointer is gone */ } },
     onPointerCancel: () => releaseHeld(),
     onMouseDown, onMouseUp, onMouseMove, onContextMenu: (e: MouseEvent) => e.preventDefault(),
@@ -285,12 +279,12 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
       </div>
       {goError && <div className="bp-note err" role="alert">{goError}</div>}
       {pasteCut && <div className="bp-note" role="status">{t("browser.pasteCut")}</div>}
-      {dialog && <div className="bp-note" role="status">{t("browser.dialogNote", { text: pageText(dialog.text) })}</div>}
-      <div className={`bp-stage${live ? " live" : ""}`}>
+      {dialog && <DialogBox key={dialog.dialog} item={dialog} />}
+      <div className={`bp-stage${live ? " live" : ""}${dialog ? " asks" : ""}`}>
         <div className="bp-surface" ref={surfaceRef} {...handlers}>
           <img ref={imgRef} className="bp-img" alt={t("browser.pageAlt")} draggable={false} />
           <textarea
-            ref={keysRef} className="bp-keys" rows={1} disabled={!live} aria-label={t("browser.keyboard")} aria-description={t("browser.escapeHint")}
+            ref={keysRef} className="bp-keys" rows={1} disabled={!takes} aria-label={t("browser.keyboard")} aria-description={t("browser.escapeHint")}
             autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
             onKeyDown={onKeyDown} onKeyUp={onKeyUp} onCompositionEnd={onCompositionEnd} onPaste={onPaste} onInput={onInput} onBlur={releaseHeld}
           />

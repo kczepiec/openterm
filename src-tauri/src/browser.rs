@@ -401,8 +401,9 @@ fn pump(state: &BrowserState, cdp: Cdp, mut events: mpsc::UnboundedReceiver<Even
             tokio::select! {
                 event = events.recv() => {
                     let Some(event) = event else { break };
-                    // Pictures are many and big, and nobody waits for one.
-                    if event.method != "Page.screencastFrame" {
+                    // Pictures are many and big, and nobody waits for one. The end of a dialog carries
+                    // what the user typed into it.
+                    if !matches!(event.method.as_str(), "Page.screencastFrame" | "Page.javascriptDialogClosed") {
                         let _ = pages.send(event.clone());
                     }
                     // Before `handle`, which forgets a closed tab this still has to name; the page
@@ -437,14 +438,14 @@ fn close_target(cdp: &Cdp, target: String) {
 
 fn handle(cdp: &Cdp, inner: &StdMutex<Inner>, waiting: &mut HashMap<String, String>, event: Event) {
     match event.method.as_str() {
-        // Pages never wait on a dialog: it is dismissed, and the pane passes on what it said. "Leave
-        // this page?" gets a yes: a no would keep a page with unsaved text in its tab for good.
+        // A page's dialog waits for the user (`browser_dialog`). Two do not: "leave this page?" gets a
+        // yes, as a no would keep a page with unsaved text in its tab for good; and a dialog of a page
+        // nobody can see is dismissed.
         "Page.javascriptDialogOpening" => {
-            let cdp = cdp.clone();
-            tokio::spawn(async move {
-                let accept = event.params["type"] == "beforeunload";
-                let _ = cdp.call("Page.handleJavaScriptDialog", json!({"accept": accept}), event.session.as_deref()).await;
-            });
+            let leaving = event.params["type"] == "beforeunload";
+            if leaving || !inner.lock().unwrap().tabs.values().any(|t| Some(t.session.as_str()) == event.session.as_deref()) {
+                drop(cdp.start("Page.handleJavaScriptDialog", json!({"accept": leaving}), event.session.as_deref()));
+            }
         }
         "Target.targetCreated" | "Target.targetInfoChanged" => {
             let info = &event.params["targetInfo"];

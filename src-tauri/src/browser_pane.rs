@@ -4,6 +4,7 @@
 //! not to disk. So `UserInput` has no `Debug`, and every error here is fixed text.
 
 use crate::browser::{self, BrowserState, Control, Inner, VIEWPORT};
+use crate::browser_dialog::{ANSWER_FIRST, Dialogs};
 use crate::browser_focus::{Acting, Focus, rest_later, wake};
 use crate::browser_tools::check_url;
 use crate::cdp::{Cdp, Event};
@@ -68,14 +69,6 @@ pub struct Release {
     pub y: f64,
 }
 
-/// What a page's dialog said: one line, cut. It was dismissed.
-pub struct Dialog {
-    pub kind: &'static str,
-    pub text: String,
-    /// How many there were since the agent was last told, this one among them.
-    pub count: u32,
-}
-
 /// How long a closed session is remembered: longer than any ack of its last picture can take.
 const ENDED_KEEP: Duration = Duration::from_secs(60);
 
@@ -97,8 +90,8 @@ pub struct Pane {
     held: StdMutex<HashMap<String, Held>>,
     releases: StdMutex<Vec<Release>>,
     wake: Notify,
-    // The last dialog of each tab (by session) that the agent has not been told of.
-    dialogs: StdMutex<HashMap<String, Dialog>>,
+    /// The pages' dialogs; see `browser_dialog`.
+    pub dialogs: Dialogs,
     /// Which tabs are awake; see `browser_focus`.
     pub focus: Focus,
 }
@@ -116,7 +109,7 @@ impl Default for Pane {
             held: StdMutex::default(),
             releases: StdMutex::default(),
             wake: Notify::new(),
-            dialogs: StdMutex::default(),
+            dialogs: Dialogs::default(),
             focus: Focus::default(),
         }
     }
@@ -198,7 +191,9 @@ impl Pane {
         self.held.lock().unwrap().clear();
         self.next_ack.lock().unwrap().clear();
         self.pending.lock().unwrap().clear();
-        self.dialogs.lock().unwrap().clear();
+        for session in &sessions {
+            self.dialog_tab_ended(session);
+        }
         self.focus.forget_all();
     }
 
@@ -209,6 +204,7 @@ impl Pane {
         if let Some(session) = session {
             self.tab_ended(chat, session);
         }
+        self.dialogs.forget_chat(chat);
     }
 
     /// Forgets what belongs to a chat's tab that closed or crashed.
@@ -217,29 +213,8 @@ impl Pane {
         self.next_ack.lock().unwrap().remove(session);
         self.held.lock().unwrap().remove(chat);
         self.pending.lock().unwrap().remove(chat);
-        self.dialogs.lock().unwrap().remove(session);
+        self.dialog_tab_ended(session);
         self.focus.forget(session);
-    }
-
-    /// Passes on a dialog a page showed: to the pane at once, and to the agent with its next result,
-    /// unless the user holds the browser (then it answers what the user did, and is not the agent's to
-    /// read). "Leave this page?" is not passed on, and a prompt's filled-in value is not repeated.
-    fn dialog(&self, inner: &StdMutex<Inner>, event: &Event) {
-        let Some(kind) = ["alert", "confirm", "prompt"].into_iter().find(|k| event.params["type"] == *k) else { return };
-        let Some(session) = event.session.as_deref() else { return };
-        let Some((chat, _)) = chat_of(inner, session) else { return };
-        let text = crate::browser_tools::shown(event.params["message"].as_str().unwrap_or(""));
-        if inner.lock().unwrap().control(&chat) == Control::Agent {
-            let mut dialogs = self.dialogs.lock().unwrap();
-            let count = dialogs.get(session).map_or(0, |d| d.count) + 1;
-            dialogs.insert(session.to_string(), Dialog { kind, text: text.clone(), count });
-        }
-        self.emit("browser-dialog", json!({"chatId": chat, "kind": kind, "text": text}));
-    }
-
-    /// The dialog the agent has not been told of yet.
-    pub fn take_dialog(&self, session: &str) -> Option<Dialog> {
-        self.dialogs.lock().unwrap().remove(session)
     }
 
     /// How long to wait before acknowledging a picture of this tab, so that no more than about
@@ -316,11 +291,8 @@ impl Pane {
     pub fn flush_releases(&self, cdp: &Cdp) {
         for r in self.take_releases() {
             for button in r.buttons {
-                let (cdp, session) = (cdp.clone(), r.session.clone());
                 let params = json!({"type": "mouseReleased", "x": r.x, "y": r.y, "button": button, "buttons": 0, "clickCount": 1});
-                tokio::spawn(async move {
-                    let _ = cdp.call("Input.dispatchMouseEvent", params, Some(&session)).await;
-                });
+                drop(self.let_go(cdp, &r.session, "Input.dispatchMouseEvent", params));
             }
         }
     }
@@ -331,7 +303,8 @@ impl Pane {
     pub fn route(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event) -> Option<String> {
         match event.method.as_str() {
             "Page.screencastFrame" => self.frame(inner, cdp, event),
-            "Page.javascriptDialogOpening" => self.dialog(inner, event),
+            "Page.javascriptDialogOpening" => self.dialog_opened(inner, event),
+            "Page.javascriptDialogClosed" => self.dialog_closed(inner, cdp, event.session.as_deref()?),
             "Page.frameNavigated" if event.params["frame"]["parentId"].is_null() => self.page_changed(inner, cdp, event, false),
             "Page.loadEventFired" => self.page_changed(inner, cdp, event, false),
             // The main frame has the id of its target.
@@ -395,7 +368,7 @@ impl Pane {
 }
 
 /// The chat and target of a tab, by its session.
-fn chat_of(inner: &StdMutex<Inner>, session: &str) -> Option<(String, String)> {
+pub(crate) fn chat_of(inner: &StdMutex<Inner>, session: &str) -> Option<(String, String)> {
     inner.lock().unwrap().tabs.iter().find(|(_, t)| t.session == session).map(|(c, t)| (c.clone(), t.target.clone()))
 }
 
@@ -546,19 +519,36 @@ pub async fn input_with(state: &BrowserState, cdp: &Cdp, chat: &str, input: User
     // A button counts as held from the moment its press is sent, not when the browser answers: the
     // agent may take over in between, and then it is let go.
     let pane = state.pane();
-    let _acting = Acting::begin(pane, cdp, chat, &session).await;
-    if let UserInput::Mouse { type_, button, .. } = &input {
-        pane.track_mouse(chat, type_, button, params["x"].as_f64().unwrap_or(0.0), params["y"].as_f64().unwrap_or(0.0));
+    let track = || {
+        if let UserInput::Mouse { type_, button, .. } = &input {
+            pane.track_mouse(chat, type_, button, params["x"].as_f64().unwrap_or(0.0), params["y"].as_f64().unwrap_or(0.0));
+        }
+    };
+    // The page stands still at a dialog and takes nothing; what is let go now is let go after it.
+    if pane.dialogs.waiting(&session).is_some() {
+        if params["type"] != "mouseReleased" && params["type"] != "keyUp" {
+            return Err(ANSWER_FIRST.into());
+        }
+        track();
+        drop(pane.let_go(cdp, &session, method, params));
+        return Ok(());
     }
+    let _acting = Acting::begin(pane, cdp, chat, &session).await;
+    track();
     // The error of the browser is not passed on: it could quote the input.
-    let sent = cdp.call(method, params, Some(&session)).await.map_err(|_| NOT_TAKEN.to_string());
+    // An input that opens a dialog is answered only after it, and is not waited for.
+    let sent = tokio::select! {
+        biased;
+        sent = cdp.start(method, params.clone(), Some(&session)) => sent.map(|_| ()).map_err(|_| NOT_TAKEN.to_string()),
+        _ = pane.dialogs.wait_open(&session) => Ok(()),
+    };
     // The agent took over while the event was on its way: nothing is left held.
     if matches!(input, UserInput::Mouse { .. }) && !input_allowed(state.control(chat)) {
         if let Some(held) = pane.take_held(chat) {
             pane.queue_release(Release { session, buttons: held.buttons, x: held.x, y: held.y });
         }
     }
-    sent.map(|_| ())
+    sent
 }
 
 /// Wakes a chat's tab and starts its picture. A stop always goes first, so a picture already running (and an
@@ -944,17 +934,17 @@ pub(crate) mod tests {
         UserInput::Key { type_: kind.into(), key: key.into(), code: code.into(), text: text.map(String::from), modifiers }
     }
 
-    type Events = Arc<StdMutex<Vec<(String, Value)>>>;
+    pub(crate) type Events = Arc<StdMutex<Vec<(String, Value)>>>;
 
     /// Makes the state's events collectable.
-    fn collect(state: &BrowserState) -> Events {
+    pub(crate) fn collect(state: &BrowserState) -> Events {
         let events = Events::default();
         let sink = events.clone();
         state.set_sink(Arc::new(move |name, payload| sink.lock().unwrap().push((name.to_string(), payload))));
         events
     }
 
-    fn named(events: &Events, name: &str) -> Vec<Value> {
+    pub(crate) fn named(events: &Events, name: &str) -> Vec<Value> {
         events.lock().unwrap().iter().filter(|(n, _)| n == name).map(|(_, v)| v.clone()).collect()
     }
 
@@ -1004,7 +994,7 @@ pub(crate) mod tests {
         (cdp, seen)
     }
 
-    async fn wait_for(seen: &Arc<StdMutex<Vec<Value>>>, method: &str, count: usize) -> Vec<Value> {
+    pub(crate) async fn wait_for(seen: &Arc<StdMutex<Vec<Value>>>, method: &str, count: usize) -> Vec<Value> {
         for _ in 0..200 {
             let found: Vec<Value> = seen.lock().unwrap().iter().filter(|m| m["method"] == method).cloned().collect();
             if found.len() >= count {

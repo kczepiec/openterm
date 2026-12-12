@@ -276,6 +276,20 @@ function mockHandoff(reason = "Log in to the shop, then press Done.", at?: strin
   return request;
 }
 
+/** Preview only: a page's dialog as browser_dialog.rs sends it. */
+type MockDialog = { chatId: string; dialog: number; kind: string; host: string; text: string; cut: boolean; preset: string; row: number };
+const mockDialogs = new Map<string, MockDialog>();
+let mockDialogNo = 0;
+function mockDialog(kind = "confirm", text = "Delete this order?\nThis cannot be undone.", more: Partial<MockDialog> = {}) {
+  const chatId = more.chatId ?? agentChat()?.id;
+  if (!chatId) return "no agent chat";
+  if (!mockBrowser.has(chatId)) mockBrowserOpen(chatId);
+  const d = { chatId, dialog: ++mockDialogNo, kind, host: "accounts.shop.example", text, cut: false, preset: "", row: 1, ...more };
+  mockDialogs.set(chatId, d);
+  void emit("browser-dialog", d);
+  return d.dialog;
+}
+
 /** Preview only: a browser question as board_mcp.rs sends it, with the page context of task 5b. */
 function mockBrowserApproval(kind: "click" | "navigate" | "long" = "click") {
   const chat = agentChat();
@@ -301,7 +315,7 @@ export function installDevMock() {
   (window as unknown as { __agentPropose: typeof mockAgentPropose }).__agentPropose = mockAgentPropose;
   (window as unknown as { __approval: typeof mockApproval }).__approval = mockApproval;
   (window as unknown as { __teamAsk: typeof mockTeamAsk }).__teamAsk = mockTeamAsk;
-  Object.assign(window, { __browserHandoff: mockHandoff, __browserApproval: mockBrowserApproval, __browserPage: () => { const c = agentChat(); if (c) mockBrowserOpen(c.id); return !!c; }, __browserLog: browserLog });
+  Object.assign(window, { __browserHandoff: mockHandoff, __browserApproval: mockBrowserApproval, __browserDialog: mockDialog, __browserPage: () => { const c = agentChat(); if (c) mockBrowserOpen(c.id); return !!c; }, __browserLog: browserLog });
   // ?shot: skip onboarding so a fresh headless browser lands on the main view (README screenshots)
   if (location.search.includes("shot")) localStorage.setItem("openterm.onboarded", "true");
   mockWindows("main");
@@ -487,6 +501,17 @@ case "providers_list": return [
         const chat = mockHandoffs.get(a.request as string);
         if (chat) { mockHandoffs.delete(a.request as string); mockBrowser.set(chat, "agent"); void emit("browser-control", { chatId: chat, control: "agent" }); }
         void emit("browser-handoff-closed", { request: a.request, chatId: chat ?? "" });
+        return null;
+      }
+      case "browser_dialogs": return [...mockDialogs.values()];
+      case "browser_dialog_answer": {
+        // only the choice is logged, never what was typed
+        browserLog.push(`dialog ${a.dialog} ${a.answer}${a.text === undefined ? "" : " with text"}`);
+        const d = mockDialogs.get(a.chatId as string);
+        if (d?.dialog !== a.dialog) throw "This dialog is already closed.";
+        mockDialogs.delete(a.chatId as string);
+        void emit("browser-dialog-closed", { chatId: a.chatId, dialog: a.dialog });
+        if (a.answer === "close") { mockBrowser.delete(a.chatId as string); void emit("browser-gone", { chatId: a.chatId }); }
         return null;
       }
       case "browser_tabs": return [...mockBrowser].filter(([c]) => c !== "user").map(([chatId, control]) => ({ chatId, control, ...loginPage }));

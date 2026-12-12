@@ -3,6 +3,7 @@
 //! mixed with instructions of ours, and agents never type into password fields.
 
 use crate::browser::{self, BrowserState, Control, RefInfo};
+use crate::browser_dialog::{Down, End, Ended, Waits};
 use crate::browser_focus::Acting;
 use crate::cdp::Cdp;
 use serde_json::{json, Value};
@@ -536,8 +537,8 @@ fn role_label(role: &str) -> String {
     if plain { role.to_string() } else { "element".into() }
 }
 
-/// The host (with its port, when it is not the default) of an address `check_url` returned.
-fn host_of(url: &str) -> String {
+/// The host (with its port, when it is not the default) of an address; empty when it has none.
+pub(crate) fn host_of(url: &str) -> String {
     let Ok(u) = tauri::Url::parse(url) else { return String::new() };
     let host = u.host_str().unwrap_or("");
     match u.port() {
@@ -564,6 +565,9 @@ pub async fn approval_context(state: &BrowserState, cdp: Option<&Cdp>, chat: &st
     if state.control(chat) == Control::User {
         return Err(TAKEN_OVER.into());
     }
+    // A page that stands still at a dialog is not asked about: nothing can be done in it.
+    let dialog = || state.tab_ids(chat).and_then(|(_, session)| state.pane().dialogs.waiting(&session)).map_or(Ok(()), |d| Err(waits_note(&d)));
+    dialog()?;
     let info = match ref_arg(args)? {
         Some(r) => Some(state.ref_info(chat, r).ok_or_else(|| unknown_ref(r))?),
         None => None,
@@ -587,6 +591,7 @@ pub async fn approval_context(state: &BrowserState, cdp: Option<&Cdp>, chat: &st
     if state.control(chat) == Control::User {
         return Err(TAKEN_OVER.into());
     }
+    dialog()?;
     Ok(out)
 }
 
@@ -946,6 +951,11 @@ impl Ctx<'_> {
     async fn input(&self, method: &str, params: Value) -> Result<Value, String> {
         self.agent_may_act()?;
         self.call(method, params).await
+    }
+
+    /// A button or key this call puts down (or the listener it sets), with what takes it back.
+    fn down(&self, method: &'static str, up: Value) -> Down<'_> {
+        Down::new(self.state.pane(), self.cdp, &self.session, method, up)
     }
 
     /// Waits until an event of this tab satisfies `done`, for at most `cap`. Giving up is not
@@ -1445,6 +1455,8 @@ impl Ctx<'_> {
             Some(e) => Some(self.hit(e, x, y).await?),
             None => None,
         };
+        // taken back when the click ends before the press, also at a dialog
+        let unwatch = watched.as_ref().map(|found| self.down("Runtime.callFunctionOn", json!({"objectId": found, "functionDeclaration": UNWATCH})));
         let moved = async {
             if let Some(found) = &watched {
                 self.call("Runtime.callFunctionOn", json!({"objectId": found, "functionDeclaration": watch_function()})).await.map_err(|_| HIT_FAILED.to_string())?;
@@ -1460,16 +1472,24 @@ impl Ctx<'_> {
             Ok::<(), String>(())
         };
         if let Err(refusal) = moved.await {
-            if let Some(found) = &watched {
+            if let Some(unwatch) = unwatch {
                 // an error here is a page that is gone, and its listeners with it
-                let _ = self.call("Runtime.callFunctionOn", json!({"objectId": found, "functionDeclaration": UNWATCH})).await;
+                let _ = unwatch.up().await;
             }
             return Err(refusal);
         }
+        if let Some(unwatch) = unwatch {
+            unwatch.forget();
+        }
         let button = |kind: &str| json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1});
-        self.input("Input.dispatchMouseEvent", button("mousePressed")).await?;
-        // Once pressed, the button is always released, also when the user took over meanwhile.
-        self.call("Input.dispatchMouseEvent", button("mouseReleased")).await?;
+        // Once pressed, the button is always released, also when the user took over meanwhile or the
+        // press opened a dialog, which ends this call.
+        let down = self.down("Input.dispatchMouseEvent", button("mouseReleased"));
+        if let Err(e) = self.input("Input.dispatchMouseEvent", button("mousePressed")).await {
+            down.forget();
+            return Err(e);
+        }
+        down.up().await?;
         tokio::time::sleep(SETTLE).await;
         self.page_text().await
     }
@@ -1536,10 +1556,14 @@ impl Ctx<'_> {
         if !focused {
             self.still_approved(None).await?;
         }
-        self.input("Input.dispatchKeyEvent", down).await?;
         let up = json!({"type": "keyUp", "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk});
-        // Once down, the key is always released.
-        self.call("Input.dispatchKeyEvent", up).await?;
+        // Once down, the key is always released, as a button is.
+        let held = self.down("Input.dispatchKeyEvent", up);
+        if let Err(e) = self.input("Input.dispatchKeyEvent", down).await {
+            held.forget();
+            return Err(e);
+        }
+        held.up().await?;
         Ok(Output::Text(format!("Pressed {keys}.")))
     }
 
@@ -1584,32 +1608,66 @@ pub async fn run_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value, 
     run_tool_on(&state, &cdp, chat_id, name, args, approval).await
 }
 
-/// What the agent reads of a dialog that was dismissed: a line of ours, the page's words quoted.
-fn dialog_note(d: &crate::browser_pane::Dialog) -> String {
-    let more = if d.count > 1 { format!(" (It was the last of {} dialogs.)", d.count) } else { String::new() };
-    format!("The page showed {} {} dialog, which was dismissed without an answer. It said: {}{more}", if d.kind == "alert" { "an" } else { "a" }, d.kind, quoted(&d.text))
+/// What the agent reads while a page's dialog waits: lines of ours, the page's words quoted.
+fn waits_note(d: &Waits) -> String {
+    let article = if d.kind == "alert" { "an" } else { "a" };
+    format!("The page shows {article} {} dialog that waits for the user to answer it. It says: {}. Only the user can answer it, and no browser action works before that.", d.kind, quoted(&shown(&d.text)))
+}
+
+/// What goes with it when the dialog cut a call short.
+const CUT_SHORT: &str = "This call ended when the dialog opened. After the answer, look at the page before you do this again.";
+
+/// What the agent reads once after a dialog ended. What the user typed into a prompt is not known here.
+fn ended_note(e: &Ended) -> String {
+    let kind = e.dialog.kind;
+    let what = match e.end {
+        End::Ok | End::Cancel if kind == "alert" => "The user closed the page's alert dialog.".to_string(),
+        End::Ok => format!("The user answered the page's {kind} dialog with OK."),
+        End::Cancel => format!("The user answered the page's {kind} dialog with Cancel."),
+        End::Unanswered => format!("The page's {kind} dialog closed without an answer."),
+        End::PageClosed => format!("The user closed the page while it showed its {kind} dialog."),
+    };
+    let more = if e.count > 1 { format!(" (It was the last of {} dialogs.)", e.count) } else { String::new() };
+    format!("{what} It said: {}{more}", quoted(&shown(&e.dialog.text)))
 }
 
 /// A tool's result with the note of a dialog before it.
 fn with_note(result: Result<Output, String>, note: String) -> Result<Output, String> {
     match result {
         Ok(Output::Text(t)) => Ok(Output::Text(format!("{note}\n{t}"))),
-        Ok(Output::Image { png_base64, .. }) => Ok(Output::Image { png_base64, note: Some(note) }),
+        Ok(Output::Image { png_base64, note: more }) => Ok(Output::Image { png_base64, note: Some(more.map_or(note.clone(), |m| format!("{note}\n{m}"))) }),
         Err(e) => Err(format!("{note}\n{e}")),
     }
 }
 
-/// `run_tool` for a browser that is already running. A dialog the page showed since the last result is
-/// told first.
+/// `run_tool` for a browser that is already running. While a page's dialog waits for the user nothing is
+/// done, and a dialog that opens ends the call at once. How the last dialog ended is told first.
 pub(crate) async fn run_tool_on(state: &BrowserState, cdp: &Cdp, chat_id: &str, name: &str, args: &Value, approval: &Approval) -> Result<Output, String> {
     let (target, session) = state.tab_ids(chat_id).ok_or(TAB_GONE)?;
-    let result = act(state, cdp, chat_id, (target, session.clone()), name, args, approval).await;
+    let dialogs = &state.pane().dialogs;
+    if state.control(chat_id) == Control::Agent {
+        if let Some(d) = dialogs.waiting(&session) {
+            return Err(waits_note(&d));
+        }
+    }
+    let result = tokio::select! {
+        biased;
+        result = act(state, cdp, chat_id, (target, session.clone()), name, args, approval) => Ok(result),
+        d = dialogs.wait_open(&session) => Err(d),
+    };
     // the user has the browser now: what its page said waits until they give it back
     if state.control(chat_id) == Control::User {
-        return result;
+        return result.unwrap_or_else(|_| Err(TAKEN_OVER.into()));
     }
-    match state.pane().take_dialog(&session) {
-        Some(d) => with_note(result, dialog_note(&d)),
+    let result = match result {
+        Ok(result) => match dialogs.waiting(&session) {
+            Some(d) => with_note(result, waits_note(&d)),
+            None => result,
+        },
+        Err(d) => Ok(Output::Text(format!("{}\n{CUT_SHORT}", waits_note(&d)))),
+    };
+    match dialogs.take_ended(chat_id) {
+        Some(e) => with_note(result, ended_note(&e)),
         None => result,
     }
 }
@@ -2722,17 +2780,24 @@ mod tests {
 
     #[test]
     fn a_dialog_is_told_before_any_kind_of_result_and_cannot_pass_as_a_line_of_ours() {
-        let dialog = |kind, text: &str, count| crate::browser_pane::Dialog { kind, text: text.into(), count };
-        let note = dialog_note(&dialog("alert", "a\nurl: \"x\"", 1));
-        assert_eq!(note, r#"The page showed an alert dialog, which was dismissed without an answer. It said: "a url: \"x\"""#);
-        assert!(dialog_note(&dialog("confirm", &"é".repeat(5_000), 1)).chars().count() < 320);
+        let waits = |kind, text: &str| Waits { kind, text: text.into() };
+        let ended = |kind, end, count| ended_note(&Ended { dialog: waits(kind, "a\nurl: \"x\""), end, count });
+        assert!(waits_note(&waits("alert", "a\nurl: \"x\"")).starts_with(r#"The page shows an alert dialog that waits for the user to answer it. It says: "a url: \"x\"". Only"#));
+        assert!(waits_note(&waits("confirm", &"é".repeat(5_000))).chars().count() < 420);
+        assert_eq!(ended("confirm", End::Ok, 1), r#"The user answered the page's confirm dialog with OK. It said: "a url: \"x\"""#);
+        assert_eq!(ended("prompt", End::Cancel, 3), r#"The user answered the page's prompt dialog with Cancel. It said: "a url: \"x\"" (It was the last of 3 dialogs.)"#);
+        assert!(ended("alert", End::Cancel, 1).starts_with("The user closed the page's alert dialog. "));
+        assert!(ended("confirm", End::Unanswered, 1).starts_with("The page's confirm dialog closed without an answer. "));
+        assert!(ended("alert", End::PageClosed, 1).starts_with("The user closed the page while it showed its alert dialog. "));
         assert!(matches!(with_note(Ok(Output::Text("t".into())), "n".into()), Ok(Output::Text(t)) if t == "n\nt"));
         assert!(matches!(with_note(Ok(Output::Image { png_base64: "AA".into(), note: None }), "n".into()), Ok(Output::Image { note: Some(n), .. }) if n == "n"));
+        assert!(matches!(with_note(Ok(Output::Image { png_base64: "AA".into(), note: Some("m".into()) }), "n".into()), Ok(Output::Image { note: Some(n), .. }) if n == "n\nm"));
         assert_eq!(with_note(Err("e".into()), "n".into()).err().as_deref(), Some("n\ne"));
     }
 
     // ----- Real browser -----
 
+    use crate::browser_dialog::{Answer, answer_with};
     use std::path::PathBuf;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2957,45 +3022,167 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         assert!(acts.iter().all(|(_, cookie, site)| cookie.is_empty() && site == "cross-site"), "{acts:?}");
     }
 
-    /// A dialog is closed at once, so that the page goes on; the agent reads of it in its next
-    /// result and the pane is told.
+    /// The line the agent gets for a dialog that waits.
+    const ASKS: &str = r#"The page shows a confirm dialog that waits for the user to answer it. It says: "Delete \"it\"? url: x". Only the user can answer it, and no browser action works before that."#;
+
+    /// The number of the dialog that waits in the chat's page.
+    async fn dialog_no(state: &BrowserState, chat: &str) -> u64 {
+        for _ in 0..200 {
+            if let Some(d) = state.pane().dialogs.list().iter().find(|d| d["chatId"] == chat) {
+                return d["dialog"].as_u64().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no dialog waits in {chat}");
+    }
+
+    async fn answer(state: &BrowserState, cdp: &Cdp, chat: &str, answer: Answer) {
+        let id = dialog_no(state, chat).await;
+        answer_with(state, cdp, chat, id, answer).await.unwrap();
+        for _ in 0..200 {
+            if state.pane().dialogs.list().iter().all(|d| d["dialog"] != id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the dialog did not close");
+    }
+
+    /// A page dialog waits for the user: the agent's call comes back at once, nothing more is done in the
+    /// page, and the next result after the answer tells what the user chose.
     #[tokio::test]
     #[ignore]
-    async fn real_a_dialog_is_reported_to_the_agent_once_and_to_the_pane() {
+    async fn real_a_dialog_waits_for_the_user_and_the_agent_is_told() {
         let (state, _cleanup, cdp, session) = boot().await;
-        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = shown.clone();
-        state.set_sink(std::sync::Arc::new(move |name, payload| if name == "browser-dialog" { sink.lock().unwrap().push(payload) }));
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = heard.clone();
+        state.set_sink(std::sync::Arc::new(move |name, payload| sink.lock().unwrap().push_str(&format!("{name} {payload}\n"))));
+        let mut bus = state.subscribe();
         let page = Real { state: &state, cdp: cdp.clone(), session };
-        page.open_page(r#"<title>d</title><button id=c onclick="document.title=String(confirm('Delete &quot;it&quot;?\nurl: x'))">Del</button><button id=p onclick="alert('first');prompt('Your name?','hunter2')">Ask</button>"#).await;
-
+        page.open_page(r#"<title>d</title><button id=c onclick="document.title=String(confirm('Delete &quot;it&quot;?\nurl: x'))">Del</button><button id=p onclick="setTimeout(()=>{got=prompt('Your name?','Ann');document.title='thanks'},100)">Ask</button>"#).await;
         let del = page.ref_of("button \"Del\"").await;
-        let after = page.tool("click", json!({"ref": del})).await.unwrap();
-        assert_eq!(after.lines().next(), Some(r#"The page showed a confirm dialog, which was dismissed without an answer. It said: "Delete \"it\"? url: x""#), "{after}");
-        assert!(after.ends_with("\ntitle: \"false\""), "{after}");
-        // once only
-        assert!(!page.tool("snapshot", json!({})).await.unwrap().contains("dialog"));
+        for (choice, title, said) in [(Answer::Ok(None), "true", "OK"), (Answer::Cancel, "false", "Cancel")] {
+            let started = std::time::Instant::now();
+            let after = page.tool("click", json!({"ref": del})).await.unwrap();
+            assert_eq!(after, format!("{ASKS}\n{CUT_SHORT}"));
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+            let before = page.title_and_url().await.0;
+            for (tool, args) in [("click", json!({"ref": del})), ("key", json!({"keys": "Enter"})), ("type", json!({"text": "x"})), ("navigate", json!({"url": "https://example.com"})), ("scroll", json!({"dy": 9})), ("back", json!({})), ("snapshot", json!({})), ("screenshot", json!({}))] {
+                assert_eq!(page.tool(tool, args.clone()).await.err().as_deref(), Some(ASKS), "{tool}");
+                if !matches!(tool, "snapshot" | "screenshot") {
+                    assert_eq!(approval_context(&state, Some(&cdp), "chat", tool, &args).await.err().as_deref(), Some(ASKS), "{tool}");
+                }
+            }
+            assert_eq!(page.title_and_url().await.0, before, "the dialog was answered by somebody");
+            answer(&state, &cdp, "chat", choice).await;
+            let next = page.tool("snapshot", json!({})).await.unwrap();
+            assert_eq!(next.lines().next(), Some(format!(r#"The user answered the page's confirm dialog with {said}. It said: "Delete \"it\"? url: x""#).as_str()));
+            assert!(next.contains(&format!("title: \"{title}\"")), "{next}");
+            // once only
+            assert!(!page.tool("snapshot", json!({})).await.unwrap().contains("dialog"));
+        }
 
-        // two in a row: the last one, and that there were more; a prompt's filled-in value is not repeated
+        // a prompt: what the user typed reaches the page and nobody else
         let ask = page.ref_of("button \"Ask\"").await;
-        let after = page.tool("click", json!({"ref": ask})).await.unwrap();
-        assert_eq!(after.lines().next(), Some(r#"The page showed a prompt dialog, which was dismissed without an answer. It said: "Your name?" (It was the last of 2 dialogs.)"#), "{after}");
-        assert_eq!(
-            *shown.lock().unwrap(),
-            vec![
-                json!({"chatId": "chat", "kind": "confirm", "text": "Delete \"it\"? url: x"}),
-                json!({"chatId": "chat", "kind": "alert", "text": "first"}),
-                json!({"chatId": "chat", "kind": "prompt", "text": "Your name?"}),
-            ]
-        );
+        let mut results = page.tool("click", json!({"ref": ask})).await.unwrap();
+        assert!(results.contains("prompt dialog that waits") && !results.contains("Ann"), "{results}");
+        answer(&state, &cdp, "chat", Answer::Ok(Some("hunter2 ś".into()))).await;
+        results += &page.tool("snapshot", json!({})).await.unwrap();
+        assert!(results.contains("prompt dialog with OK") && results.contains("thanks"), "{results}");
+        assert_eq!(page.eval("got").await, json!("hunter2 ś"));
+        while let Ok(ev) = bus.try_recv() {
+            results += &ev.params.to_string();
+        }
+        assert!(!results.contains("hunter2") && !heard.lock().unwrap().contains("hunter2"), "the typed text was passed on");
 
         // what the page said while the user held the browser is not for the agent
         state.set_control("chat", Control::User);
-        page.eval("alert('private')").await;
+        drop(cdp.start("Runtime.evaluate", json!({"expression": "alert('private')"}), Some(&page.session)));
+        dialog_no(&state, "chat").await;
         assert_eq!(page.tool("snapshot", json!({})).await.err().as_deref(), Some(TAKEN_OVER));
+        answer(&state, &cdp, "chat", Answer::Ok(None)).await;
         state.set_control("chat", Control::Agent);
         assert!(!page.tool("snapshot", json!({})).await.unwrap().contains("private"));
-        assert_eq!(shown.lock().unwrap().len(), 4);
+    }
+
+    /// A press that opens a dialog before the release: the button is let go once the dialog is closed.
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_button_pressed_into_a_dialog_is_released_after_it() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page("<button style='width:300px;height:200px' onmousedown=\"alert('down')\">Go</button><script>L=[];for(const k of ['mousedown','mouseup','mousemove'])addEventListener(k,e=>L.push(k+e.buttons),true)</script>").await;
+        let go = page.ref_of("button \"Go\"").await;
+        assert!(page.tool("click", json!({"ref": go})).await.unwrap().contains("alert dialog that waits"));
+        answer(&state, &cdp, "chat", Answer::Ok(None)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(page.eval("L.filter(x=>!x.startsWith('mousemove')).join()").await, json!("mousedown1,mouseup0"));
+    }
+
+    /// Nothing but the page itself stands still at a dialog, and a page that asks for ever can be closed.
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_dialog_holds_up_only_its_own_page_and_a_loop_can_be_closed() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let (port, _) = serve().await;
+        page.tool("navigate", json!({"url": format!("127.0.0.1:{port}/b")})).await.unwrap();
+        drop(cdp.start("Runtime.evaluate", json!({"expression": "setTimeout(()=>{for(;;)alert('again')},0)"}), Some(&page.session)));
+        dialog_no(&state, "chat").await;
+
+        let quick = |what: &'static str| (what, std::time::Instant::now());
+        let done = |(what, at): (&str, std::time::Instant)| assert!(at.elapsed() < Duration::from_secs(3), "{what} took {:?}", at.elapsed());
+        let t = quick("a watch");
+        crate::browser_pane::watch_with(&state, &cdp, "chat", "pane", true).await;
+        done(t);
+        let t = quick("another tab of the same site");
+        let (_, other) = browser::tab_on(&state, cdp.clone(), "other").await.unwrap();
+        cdp.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}/b")}), Some(&other)).await.unwrap();
+        assert!(matches!(run_tool_on(&state, &cdp, "other", "snapshot", &json!({}), &Approval::NotNeeded).await, Ok(Output::Text(_))));
+        done(t);
+        let t = quick("the user's input");
+        state.set_control("chat", Control::User);
+        for input in [json!({"kind": "key", "type": "keyDown", "key": "a", "code": "KeyA", "text": "a", "modifiers": 0}), json!({"kind": "key", "type": "keyUp", "key": "a", "code": "KeyA", "modifiers": 0})] {
+            let _ = crate::browser_pane::input_with(&state, &cdp, "chat", crate::browser_pane::parse_input(input).unwrap()).await;
+        }
+        state.set_control("chat", Control::Agent);
+        done(t);
+        let t = quick("the end of a watch");
+        crate::browser_pane::watch_with(&state, &cdp, "chat", "pane", false).await;
+        done(t);
+
+        for row in 1..=3 {
+            dialog_no(&state, "chat").await;
+            assert_eq!(state.pane().dialogs.list()[0]["row"], row);
+            if row < 3 {
+                answer(&state, &cdp, "chat", Answer::Ok(None)).await;
+            }
+        }
+        let t = quick("closing the page");
+        answer(&state, &cdp, "chat", Answer::ClosePage).await;
+        while state.tab_ids("chat").is_some() && t.1.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        done(t);
+        browser::tab_on(&state, cdp.clone(), "chat").await.unwrap();
+        let next = run_tool_on(&state, &cdp, "chat", "snapshot", &json!({}), &Approval::NotNeeded).await;
+        assert!(matches!(&next, Ok(Output::Text(t)) if t.starts_with("The user closed the page while it showed its alert dialog.") && t.contains("last of 3")));
+
+        // a deleted chat, and the whole browser, go with a dialog open
+        for chat in ["chat", "other"] {
+            let (_, session) = state.tab_ids(chat).unwrap();
+            drop(cdp.start("Runtime.evaluate", json!({"expression": "alert('x')"}), Some(&session)));
+            dialog_no(&state, chat).await;
+        }
+        let t = quick("a deleted chat");
+        crate::browser_pane::close_with(&state, "chat").await;
+        done(t);
+        assert_eq!(state.pane().dialogs.list().len(), 1);
+        let t = quick("clearing the data");
+        let empty = std::env::temp_dir().join(format!("openterm-browser-test-{}", uuid::Uuid::new_v4()));
+        crate::browser_pane::clear_data_with(&state, &empty, &empty).await.unwrap();
+        done(t);
+        assert!(state.pane().dialogs.list().is_empty());
     }
 
     /// The agent's tools in a tab that is not the newest: they act there as in the newest one.

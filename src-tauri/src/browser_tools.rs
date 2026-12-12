@@ -336,12 +336,44 @@ const FOCUS_WALK: &str = r#"(() => {
 /// inherited, so a link or button inside an editor, or a page in design mode, has it too while
 /// the selection (where text goes) can be elsewhere, such as in a password field.
 const EDITING_HOST: &str = r#"function() {
-  const d = this.ownerDocument;
-  if (d.designMode === 'on' || this === d.body || this === d.documentElement) return false;
-  if (this.isContentEditable !== true) return false;
-  if (this.parentElement && this.parentElement.isContentEditable) return false;
-  const s = d.getSelection();
-  return !!s && !!s.anchorNode && !!s.focusNode && this.contains(s.anchorNode) && this.contains(s.focusNode);
+  // The page can shadow properties of an element with named form fields, so everything is read
+  // through the getters of the prototypes of this (isolated) world.
+  const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+  const ownerDocument = getter(Node.prototype, 'ownerDocument');
+  const childNodes = getter(Node.prototype, 'childNodes');
+  const parentElement = getter(Node.prototype, 'parentElement');
+  const nodeType = getter(Node.prototype, 'nodeType');
+  const localName = getter(Element.prototype, 'localName');
+  const shadowRoot = getter(Element.prototype, 'shadowRoot');
+  const editable = getter(HTMLElement.prototype, 'isContentEditable');
+  const designMode = getter(Document.prototype, 'designMode');
+  const body = getter(Document.prototype, 'body');
+  const root = getter(Document.prototype, 'documentElement');
+  const anchor = getter(Selection.prototype, 'anchorNode');
+  const anchorAt = getter(Selection.prototype, 'anchorOffset');
+  const focus = getter(Selection.prototype, 'focusNode');
+  const focusAt = getter(Selection.prototype, 'focusOffset');
+  const d = ownerDocument.call(this);
+  if (designMode.call(d) === 'on') return false;
+  if (this === body.call(d) || this === root.call(d)) return false;
+  if (editable.call(this) !== true) return false;
+  const parent = parentElement.call(this);
+  if (parent && editable.call(parent) === true) return false;
+  const top = Node.prototype.getRootNode.call(this);
+  const sel = typeof top.getSelection === 'function' ? top.getSelection() : d.getSelection();
+  if (!sel) return false;
+  // A caret inside a field is reported on the node around it, as (node, index of the field).
+  const inside = (node, at) => {
+    if (!node || !Node.prototype.contains.call(this, node)) return false;
+    if (nodeType.call(node) !== 1) return true;
+    const next = childNodes.call(node)[at];
+    if (next && nodeType.call(next) === 1) {
+      const tag = localName.call(next);
+      if (tag === 'input' || tag === 'textarea' || shadowRoot.call(next)) return false;
+    }
+    return true;
+  };
+  return inside(anchor.call(sel), anchorAt.call(sel)) && inside(focus.call(sel), focusAt.call(sel));
 }"#;
 
 /// What has the focus, as far as typing is concerned.
@@ -1119,6 +1151,20 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         page.eval("document.getElementById('plain').focus()").await;
         page.tool("type", json!({"text": "ok"})).await.unwrap();
         assert_eq!(page.eval("document.getElementById('plain').textContent.includes('ok')").await, json!(true));
+        // An editor that holds the password field: the caret in the field is reported on the editor.
+        page.open_page(r##"<title>e2</title><div id="k" tabindex="0">a<input id="pw" type="password"></div>"##).await;
+        page.eval("document.getElementById('pw').focus(); document.getElementById('k').focus(); document.getElementById('k').contentEditable = 'true'").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
+        assert_eq!(page.eval("document.getElementById('pw').value").await, json!(""));
+        page.open_page(r##"<title>e3</title><div contenteditable><form id="k" tabindex="0">a<input id="pw" type="password"><input name="parentElement" contenteditable="false"></form></div>"##).await;
+        page.eval("document.getElementById('pw').focus(); document.getElementById('k').focus()").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
+        assert_eq!(page.eval("document.getElementById('pw').value").await, json!(""));
+        // An editor inside an open shadow root takes text.
+        page.open_page(r##"<title>e4</title><div id="h"></div><script>document.getElementById('h').attachShadow({mode:'open'}).innerHTML = '<div id="e" contenteditable>x</div>';</script>"##).await;
+        page.eval("document.getElementById('h').shadowRoot.getElementById('e').focus()").await;
+        page.tool("type", json!({"text": "ok"})).await.unwrap();
+        assert_eq!(page.eval("document.getElementById('h').shadowRoot.getElementById('e').textContent.includes('ok')").await, json!(true));
         page.open_page(PAGE).await;
 
         // Password fields refuse text and printable keys, however the focus got there.

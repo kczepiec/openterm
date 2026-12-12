@@ -1,5 +1,5 @@
 /** What the user sees of an approval box. Every keyboard answer depends on it (ApprovalBox.tsx):
- *  "whole": all it says (heading, page, command or fields) is in view with nothing on top;
+ *  "whole": all it says (heading, page, command or fields, folder and host) is in view with nothing on top;
  *  "part": the box is there, but some of that is scrolled away or covered;
  *  "no": not seen. The window is hidden or not in front, the box is not rendered, inert, scrolled out of
  *  its thread, or under something else (the side panel, the palette, the covering pane). */
@@ -32,7 +32,30 @@ export function boxSeen(p: Probe): Seen {
   return p.says.every(inView) ? "whole" : "part";
 }
 
-const SAYS = ".apv-head, .apv-page, .apv-code";
+export const SAYS = ".apv-head, .apv-where, .apv-code";
+
+/** The command block, which scrolls inside the box. `cut`: lines are left out behind "Show all". */
+export type Block = { scrollTop: number; clientHeight: number; scrollHeight: number; cut: boolean };
+
+/** Whether the user has had the block at its end: the size it had then, or null. It stays read when
+ *  scrolled back, but not when its size changes, which may hide lines that were never seen. */
+export function readToEnd(was: string | null, b: Block): string | null {
+  if (b.cut) return null;
+  const size = `${b.clientHeight}/${b.scrollHeight}`;
+  return was === size || b.scrollTop + b.clientHeight >= b.scrollHeight - 1 ? size : null;
+}
+
+/** `readToEnd` for an approval box on the page. */
+export function readNow(el: HTMLElement, was: string | null, cut: boolean): string | null {
+  const code = el.querySelector(".apv-code");
+  return code && readToEnd(was, { scrollTop: code.scrollTop, clientHeight: code.clientHeight, scrollHeight: code.scrollHeight, cut });
+}
+
+/** Scrolls the command block on by what fits in it, less a line or so that stays for the eye. */
+export function readOn(el: HTMLElement) {
+  const code = el.querySelector(".apv-code");
+  code?.scrollBy({ top: Math.max(18, code.clientHeight - 36), behavior: "instant" });
+}
 
 /** `boxSeen` for an approval box on the page. */
 export function seenNow(el: HTMLElement): Seen {

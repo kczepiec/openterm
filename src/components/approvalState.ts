@@ -286,7 +286,8 @@ export function approvalKey(a: { key: string; shiftKey: boolean; repeat: boolean
 }
 
 /** The rule for every answer made with the keyboard, allow, always and deny alike: the user has seen the
- *  whole box (boxVisible.ts) for a second. `seenSince` is null while they do not. */
+ *  whole box (boxVisible.ts) for a second. `seenSince` is null while they do not. For a yes it counts only
+ *  from when they have also had the command block at its end. */
 export function keysAnswer(seenSince: number | null, now: number): boolean {
   return seenSince !== null && now - seenSince >= 1000;
 }

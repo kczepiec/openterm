@@ -4,7 +4,7 @@ import { useT } from "../i18n";
 import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
 import type { BrowserBox } from "./approvalState";
 import { ASK_TOOL, browserBox, browserHeadline, browserLines, browserVerb, approvalKey, isBrowserTool, isRefused, keysAnswer, parsePatterns, patternLabel, suggestList } from "./approvalState";
-import { bringIntoView, seenNow } from "./boxVisible";
+import { bringIntoView, readNow, readOn, seenNow } from "./boxVisible";
 import { QuestionBox } from "./QuestionBox";
 import "./ApprovalBox.css";
 
@@ -36,25 +36,24 @@ function Clamp({ className, children }: { className: string; children: string })
 }
 
 /** What the agent asks to run, in a few readable lines. */
-function What({ item }: { item: ApprovalItem }) {
-  const t = useT();
-  const [all, setAll] = useState(false);
+function whatText(item: ApprovalItem): string {
   const i = item.input;
-  let text: string;
-  if (item.tool === "Bash") text = str(i.command);
-  else if (EDITS.includes(item.tool)) {
+  if (item.tool === "Bash") return str(i.command);
+  if (EDITS.includes(item.tool)) {
     const parts = [str(i.file_path ?? i.notebook_path)];
     if (i.old_string !== undefined) parts.push(`- ${str(i.old_string)}`, `+ ${str(i.new_string)}`);
     else if (i.content !== undefined) parts.push(str(i.content));
     else if (Array.isArray(i.edits)) parts.push(...i.edits.map((e: { old_string?: string; new_string?: string }) => `- ${e.old_string ?? ""}\n+ ${e.new_string ?? ""}`));
-    text = parts.join("\n");
-  } else if (isBrowserTool(item.tool)) {
-    // the user's yes covers the whole input: every field is shown
-    text = browserLines(i).join("\n");
-  } else {
-    const cmd = i.command ?? i.text;
-    text = typeof cmd === "string" ? cmd : str(i);
+    return parts.join("\n");
   }
+  // the user's yes covers the whole input: every field is shown
+  if (isBrowserTool(item.tool)) return browserLines(i).join("\n");
+  const cmd = i.command ?? i.text;
+  return typeof cmd === "string" ? cmd : str(i);
+}
+
+function What({ text, all, setAll }: { text: string; all: boolean; setAll: (all: boolean) => void }) {
+  const t = useT();
   const lines = text.split("\n");
   const long = lines.length > LINES;
   return (
@@ -94,12 +93,21 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
   const page = isBrowserTool(item.tool) ? browserBox(item.tool, item.browser) : null;
   const head = title(item, t, page);
 
+  const what = whatText(item);
+  const [all, setAll] = useState(false);
+  const cut = !all && what.split("\n").length > LINES;
+
   // since when the user has seen the whole box (null: they do not); keyboard answers count from here
   const seenSince = useRef<number | null>(null);
+  // the same, once they have also had the command block at its end: a yes by key counts from here
+  const read = useRef<string | null>(null);
+  const readSince = useRef<number | null>(null);
   const [visible, setVisible] = useState(false);
   const look = () => {
     const seen = box.current ? seenNow(box.current) : "no";
     seenSince.current = seen === "whole" ? seenSince.current ?? Date.now() : null;
+    if (seen === "whole" && box.current) read.current = readNow(box.current, read.current, cut);
+    readSince.current = seen === "whole" && read.current ? readSince.current ?? Date.now() : null;
     setVisible(seen !== "no");
     return seen;
   };
@@ -116,7 +124,7 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
       window.removeEventListener("blur", look);
       document.removeEventListener("visibilitychange", look);
     };
-  }, [open]);
+  }, [open, cut]);
   // the box takes the focus when it is first seen, never out of a field the user is typing in; when it
   // is seen again (the window is back, an overlay closed), only if nothing else has the focus
   const met = useRef(false);
@@ -134,6 +142,7 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
     if (!back.current) return;
     back.current = false;
     seenSince.current = null;
+    readSince.current = null;
     box.current?.focus({ preventScroll: true });
     look();
   }, [mode]);
@@ -158,12 +167,19 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
   const deny = () => answerApproval(chatId, item.request, "denied", { reason: reason.trim() || undefined });
   const always = (patterns: string[]) => answerApproval(chatId, item.request, "always", { patterns });
   // every answer made with the keyboard goes through here; a box seen in part is first brought into view
-  const byKey = (answer: () => void) => {
-    if (look() === "part" && box.current) { bringIntoView(box.current); look(); }
-    if (keysAnswer(seenSince.current, Date.now())) answer();
+  const byKey = (answer: () => void, since = readSince) => {
+    const seen = look();
+    if (seen === "part" && box.current) { bringIntoView(box.current); look(); return; }
+    // a yes is for the whole command: while lines of it are still hidden, the key shows more of it
+    if (since === readSince && seen === "whole" && box.current && !read.current) {
+      if (cut) setAll(true);
+      else { readOn(box.current); look(); }
+      return;
+    }
+    if (keysAnswer(since.current, Date.now())) answer();
   };
   // Enter or Space on a button is a click with detail 0; a mouse click is on something the user sees
-  const onClick = (answer: () => void) => (e: MouseEvent) => (e.detail === 0 ? byKey(answer) : answer());
+  const onClick = (answer: () => void, since = readSince) => (e: MouseEvent) => (e.detail === 0 ? byKey(answer, since) : answer());
   const RiskIcon = item.risk === "high" ? ShieldAlert : ShieldQuestion;
 
   return (
@@ -177,7 +193,7 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
         e.preventDefault();
         e.stopPropagation();
         if (act === "allow") byKey(allow);
-        if (act === "deny") byKey(deny);
+        if (act === "deny") byKey(deny, seenSince);
         if (act === "always" && editedOk) byKey(() => always(edited));
         if (act === "back") setMode("ask");
       }}>
@@ -194,7 +210,7 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
           {page.url && <Clamp className="apv-pageurl">{page.url}</Clamp>}
         </div>
       )}
-      <What item={item} />
+      <What text={what} all={all} setAll={setAll} />
       {(item.cwd || item.host) && (
         <div className="apv-where">
           {item.cwd && <span>{t("agents.apvIn", { path: item.cwd.replace(/^\/Users\/[^/]+/, "~") })}</span>}
@@ -212,7 +228,7 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
           <div className="apv-row">
             <input className="apv-input" value={reason} placeholder={t("agents.apvReasonPh")} autoFocus onChange={(e) => setReason(e.target.value)} />
             <button className="btn sm ghost" onClick={() => setMode("ask")}>{t("agents.apvBack")}</button>
-            <button className="btn sm danger" onClick={onClick(deny)}>{t("agents.apvDeny")}</button>
+            <button className="btn sm danger" onClick={onClick(deny, seenSince)}>{t("agents.apvDeny")}</button>
           </div>
         ) : (
           <div className="apv-row">

@@ -53,6 +53,9 @@ pub fn launch_args(profile: &Path) -> Vec<String> {
     vec![
         "--headless=new".into(),
         format!("--user-data-dir={}", profile.display()),
+        // Without it the cache of a profile under Application Support goes to ~/Library/Caches, and
+        // would outlive the profile.
+        format!("--disk-cache-dir={}", profile.join("Cache").display()),
         "--remote-debugging-pipe".into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
@@ -537,6 +540,11 @@ pub fn profile_root(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join(PROFILE_DIR))
 }
 
+/// Where an earlier build's browser kept the cache of the profiles in `profile_root`.
+pub fn old_cache_root(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join(PROFILE_DIR))
+}
+
 async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, String> {
     if let Some(cdp) = state.alive() {
         return Ok(cdp);
@@ -577,6 +585,9 @@ async fn attach(cdp: &Cdp, target: &str) -> Result<String, String> {
     let metrics = json!({"width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false});
     cdp.call("Emulation.setDeviceMetricsOverride", metrics, Some(&session)).await?;
     cdp.call("Page.setInterceptFileChooserDialog", json!({"enabled": true}), Some(&session)).await?;
+    // Headless shows only the newest tab: an older one is hidden, sends no picture and has no focus.
+    // With this every tab is visible and focused, for its page and for its picture.
+    cdp.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}), Some(&session)).await?;
     Ok(session)
 }
 
@@ -661,6 +672,7 @@ mod tests {
         assert!(args.contains(&"--remote-debugging-pipe".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--remote-debugging-port")));
         assert!(args.contains(&"--user-data-dir=/tmp/p".to_string()));
+        assert!(args.contains(&"--disk-cache-dir=/tmp/p/Cache".to_string()));
     }
 
     #[tokio::test]

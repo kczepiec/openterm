@@ -2883,6 +2883,34 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         }
     }
 
+    /// The agent's tools in a tab that is not the newest: they act there as in the newest one.
+    #[tokio::test]
+    #[ignore]
+    async fn real_the_tools_work_in_an_older_tab() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page(PAGE).await;
+        browser::tab_on(&state, cdp.clone(), "newer").await.unwrap();
+        assert_eq!(page.eval("[document.visibilityState, document.hasFocus()]").await, json!(["visible", true]));
+
+        let go = page.ref_of("button \"Go\"").await;
+        assert!(page.tool("click", json!({"ref": go})).await.unwrap().ends_with("\ntitle: \"clicked\""));
+        let name = page.ref_of("textbox \"Name\"").await;
+        page.tool("type", json!({"ref": name, "text": "hello"})).await.unwrap();
+        page.tool("key", json!({"keys": "Shift+x"})).await.unwrap();
+        assert_eq!(page.eval("document.getElementById('txt').value").await, json!("helloX"));
+        // the focus guard: password fields and lost focus
+        let secret = page.ref_of("textbox \"Secret\"").await;
+        page.refused("type", json!({"ref": secret, "text": "pw"})).await;
+        page.eval("document.getElementById('pw').focus()").await;
+        page.refused("type", json!({"text": "pw"})).await;
+        page.refused("key", json!({"keys": "a"})).await;
+        page.eval("document.getElementById('pw').blur()").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), Some("No text field has the focus."));
+        assert_eq!(page.eval("document.getElementById('pw').value").await, json!(""));
+        assert!(page.tool("screenshot", json!({})).await.unwrap().starts_with("image:"));
+    }
+
     /// Needs an installed browser. Uses a temp profile and kills only what it starts.
     #[tokio::test]
     #[ignore]

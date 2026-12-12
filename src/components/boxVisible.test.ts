@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { boxSeen, type Probe } from "./boxVisible";
+import { boxSeen, readToEnd, SAYS, type Block, type Probe } from "./boxVisible";
 
 const rect = (left: number, top: number, right: number, bottom: number) => ({ left, top, right, bottom });
 /** A box in a window of 1000 x 800: its heading, then its command, then its buttons. */
@@ -34,4 +34,33 @@ describe("boxSeen: what the user sees of an approval box", () => {
     expect(boxSeen(probe({ topAt: (x, y) => (x > 400 && y < 135 ? "other" : "box") }))).toBe("part");
     expect(boxSeen(probe({ topAt: (_, y) => (y > 330 ? "other" : "box") }))).toBe("part");
   });
+});
+
+describe("readToEnd: the command block scrolls inside, so its lines may be hidden while the box is in view", () => {
+  const block = (over: Partial<Block> = {}): Block => ({ scrollTop: 0, clientHeight: 300, scrollHeight: 900, cut: false, ...over });
+  it("a block that fits is read", () => expect(readToEnd(null, block({ scrollHeight: 300 }))).not.toBeNull());
+  it("a block with lines below is not, at the top or on the way", () => {
+    expect(readToEnd(null, block())).toBeNull();
+    expect(readToEnd(null, block({ scrollTop: 400 }))).toBeNull();
+  });
+  it("scrolled to its end it is read (a pixel of slack), and stays so when scrolled back", () => {
+    const read = readToEnd(null, block({ scrollTop: 599.4 }));
+    expect(read).not.toBeNull();
+    expect(readToEnd(read, block())).toBe(read);
+  });
+  it("with lines left out behind \"Show all\" it is not read, even at its end", () => {
+    expect(readToEnd(null, block({ scrollTop: 600, cut: true }))).toBeNull();
+    const shown = readToEnd(null, block({ scrollTop: 600 }));
+    expect(readToEnd(shown, block({ cut: true }))).toBeNull();
+  });
+  it("when its size changes and lines are hidden again it must be read again", () => {
+    const fitted = readToEnd(null, block({ scrollHeight: 300 }));
+    expect(readToEnd(fitted, block({ scrollHeight: 700 }))).toBeNull();
+    const read = readToEnd(null, block({ scrollTop: 600 }));
+    expect(readToEnd(read, block({ clientHeight: 200 }))).toBeNull();
+  });
+});
+
+it("the line with the folder and the remote host is among what must be in view", () => {
+  expect(SAYS.split(", ")).toEqual([".apv-head", ".apv-where", ".apv-code"]);
 });

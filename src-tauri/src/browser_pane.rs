@@ -24,6 +24,9 @@ pub const USER_CHAT: &str = "user";
 const FRAME_GAP: Duration = Duration::from_millis(66);
 /// How long a picture waits for the page to say it drew it, before it is acknowledged anyway.
 const FRAME_WAIT: Duration = Duration::from_secs(1);
+/// How long starting a picture is tried, and how far apart, while a navigation swaps the page.
+const START_WAIT: Duration = Duration::from_secs(5);
+const START_PAUSE: Duration = Duration::from_millis(20);
 /// How often, and how far apart, deleting the profile folder is tried again: a helper process
 /// may still write for a moment after the kill.
 const DELETE_TRIES: u32 = 5;
@@ -501,12 +504,24 @@ pub async fn input_with(state: &BrowserState, cdp: &Cdp, chat: &str, input: User
     sent.map(|_| ())
 }
 
-/// Starts the picture of a tab. A stop always goes first, so a picture already running (and an
-/// ack it waits for) is restarted, and the page gets a frame of a still page.
-async fn start_screencast(cdp: &Cdp, session: &str) {
-    stop_screencast(cdp, session).await;
-    let params = json!({"format": "jpeg", "quality": 70, "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1, "everyNthFrame": 1});
-    let _ = cdp.call("Page.startScreencast", params, Some(session)).await;
+/// Starts the picture of a chat's tab. A stop always goes first, so a picture already running (and an
+/// ack it waits for) is restarted, and the page gets a frame of a still page. While a navigation
+/// swaps the page the browser refuses the start ("Not attached to an active page"), so it is tried
+/// again until it is taken; once taken, it goes on over later navigations.
+async fn start_screencast(state: &BrowserState, cdp: &Cdp, chat: &str, session: &str) {
+    let until = Instant::now() + START_WAIT;
+    loop {
+        stop_screencast(cdp, session).await;
+        let params = json!({"format": "jpeg", "quality": 70, "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1, "everyNthFrame": 1});
+        if cdp.call("Page.startScreencast", params, Some(session)).await.is_ok() || Instant::now() > until {
+            return;
+        }
+        tokio::time::sleep(START_PAUSE).await;
+        // the tab closed meanwhile: there is nothing to show
+        if state.tab_ids(chat).is_none_or(|(_, now)| now != session) {
+            return;
+        }
+    }
 }
 
 /// A tab was made for a chat: the page learns of it, and the picture starts if someone watches.
@@ -515,7 +530,7 @@ pub async fn tab_created(state: &BrowserState, cdp: &Cdp, chat: &str, session: &
     let lock = state.pane().chat_lock(chat);
     let _turn = lock.lock().await;
     if state.pane().watching(chat) {
-        start_screencast(cdp, session).await;
+        start_screencast(state, cdp, chat, session).await;
     }
 }
 
@@ -538,7 +553,7 @@ pub async fn watch_core(state: &BrowserState, find: impl FnOnce() -> Option<Cdp>
     // No tab yet: the watcher is kept, and the picture starts with the tab.
     let (Some(cdp), Some((_, session))) = (cdp, state.tab_ids(chat)) else { return };
     if on {
-        start_screencast(&cdp, &session).await;
+        start_screencast(state, &cdp, chat, &session).await;
     } else if was && !pane.watching(chat) {
         stop_screencast(&cdp, &session).await;
     }
@@ -657,9 +672,9 @@ async fn remove_profile(root: &Path) -> Result<(), String> {
     }
 }
 
-/// Stops the browser, deletes its profile folder `root` and forgets every tab. Who holds which
-/// chat stays; each chat is told its tab is gone.
-pub async fn clear_data_with(state: &BrowserState, root: &Path) -> Result<(), String> {
+/// Stops the browser, deletes its profile folder `root` and the folder `cache` an earlier build left
+/// its cache in, and forgets every tab. Who holds which chat stays; each chat is told its tab is gone.
+pub async fn clear_data_with(state: &BrowserState, root: &Path, cache: &Path) -> Result<(), String> {
     let _gate = state.gate.lock().await;
     let (child, chats, sessions) = {
         let mut inner = state.inner.lock().unwrap();
@@ -671,9 +686,9 @@ pub async fn clear_data_with(state: &BrowserState, root: &Path) -> Result<(), St
         browser::kill_and_wait(&mut child).await;
     }
     state.pane().forget_tabs(sessions);
-    let result = remove_profile(root).await;
+    let (profile, cache) = (remove_profile(root).await, remove_profile(cache).await);
     state.pane().gone(chats);
-    result
+    profile.and(cache)
 }
 
 /// Changes who holds a chat's browser, as the page asks. The user's own tab never changes hands.
@@ -798,7 +813,7 @@ pub async fn browser_go(app: AppHandle, chat_id: String, action: String, url: Op
 /// Stops the browser and deletes everything it saved: cookies, logins, history.
 #[tauri::command]
 pub async fn browser_clear_data(app: AppHandle) -> Result<(), String> {
-    clear_data_with(&app.state::<BrowserState>(), &browser::profile_root(&app)?).await
+    clear_data_with(&app.state::<BrowserState>(), &browser::profile_root(&app)?, &browser::old_cache_root(&app)?).await
 }
 
 /// The agents' open tabs, so the full-size view lists them right after a reload. Starts nothing.
@@ -882,7 +897,7 @@ mod tests {
                     Some(r) => r.clone(),
                     None => json!({"targetInfo": {"url": "https://example.com/", "title": "Example"}}),
                 };
-                let reply = json!({"id": msg["id"], "result": result});
+                let reply = if result["refused"] == true { json!({"id": msg["id"], "error": {"code": -32000, "message": "Not attached to an active page"}}) } else { json!({"id": msg["id"], "result": result}) };
                 let delay = msg["method"] == slow;
                 log.lock().unwrap().push(msg);
                 if delay {
@@ -1271,6 +1286,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn starting_the_picture_ends_when_the_tab_is_gone() {
+        let state = Arc::new(BrowserState::default());
+        state.add_tab("chat", tab("t", "s"));
+        let (cdp, seen) = fake_cdp_with("", 0, json!({"Page.startScreencast": {"refused": true}}));
+        let on = {
+            let (state, cdp) = (state.clone(), cdp.clone());
+            tokio::spawn(async move { watch_with(&state, &cdp, "chat", "w", true).await })
+        };
+        wait_for(&seen, "Page.startScreencast", 3).await;
+        state.inner.lock().unwrap().tabs.clear();
+        tokio::time::timeout(Duration::from_secs(1), on).await.expect("still trying").unwrap();
+    }
+
+    #[tokio::test]
     async fn an_off_that_comes_while_an_on_is_starting_waits_its_turn_and_stops_the_picture() {
         let state = Arc::new(BrowserState::default());
         state.add_tab("chat", tab("t", "s"));
@@ -1591,12 +1620,18 @@ mod tests {
         state.add_tab("b", tab("t2", "s2"));
         state.set_control("a", Control::User);
 
-        // A real folder goes with its content.
+        // A real folder goes with its content, and so does the cache an earlier build left; what is
+        // beside that stays.
         let root: PathBuf = base.join("browser-profile");
+        let caches = base.join("Caches");
+        let cache = caches.join("browser-profile");
+        std::fs::create_dir_all(cache.join("chrome/Default/Cache")).unwrap();
+        std::fs::create_dir_all(caches.join("shell")).unwrap();
         std::fs::create_dir_all(root.join("chrome/Default")).unwrap();
         std::fs::write(root.join("chrome/Default/Cookies"), "x").unwrap();
-        clear_data_with(&state, &root).await.unwrap();
+        clear_data_with(&state, &root, &cache).await.unwrap();
         assert!(!root.exists());
+        assert!(!cache.exists() && caches.join("shell").exists());
         // Tabs are forgotten and each is announced; control stays.
         assert!(state.tab_ids("a").is_none() && state.tab_ids("b").is_none());
         let mut gone: Vec<String> = named(&events, "browser-gone").iter().map(|v| v["chatId"].as_str().unwrap().to_string()).collect();
@@ -1606,12 +1641,13 @@ mod tests {
 
         // A link in its place is removed itself, not what it points to.
         std::os::unix::fs::symlink(&outside, &root).unwrap();
-        clear_data_with(&state, &root).await.unwrap();
-        assert!(root.symlink_metadata().is_err());
+        std::os::unix::fs::symlink(&outside, &cache).unwrap();
+        clear_data_with(&state, &root, &cache).await.unwrap();
+        assert!(root.symlink_metadata().is_err() && cache.symlink_metadata().is_err());
         assert!(outside.join("keep.txt").exists());
 
         // Nothing there is not an error.
-        clear_data_with(&state, &root).await.unwrap();
+        clear_data_with(&state, &root, &cache).await.unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1772,6 +1808,121 @@ mod tests {
         watch_with(&live.state, &live.cdp, "chat", "view", false).await;
     }
 
+    /// Waits until `done`, confirming every chat's pictures as the page does; at most `limit`.
+    async fn watch_until(live: &Live, chats: &[&str], limit: Duration, done: impl Fn(&[Value]) -> bool) -> bool {
+        let end = Instant::now() + limit;
+        loop {
+            let frames = named(&live.events, "browser-frame");
+            for chat in chats {
+                if let Some(f) = frames.iter().rev().find(|f| f["chatId"] == *chat) {
+                    live.state.pane().frame_done(chat, f["seq"].as_u64().unwrap());
+                }
+            }
+            if done(&frames) {
+                return true;
+            }
+            if Instant::now() > end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// In a headless browser only the newest tab is in front; every tab must have a live picture and
+    /// take input all the same.
+    #[tokio::test]
+    #[ignore]
+    async fn real_every_tab_has_a_live_picture_and_takes_input_not_only_the_newest() {
+        let moving = "<input id=t><p id=n>0</p><script>let k=0;setInterval(()=>n.textContent=++k,50)</script>";
+        // two agents, and an agent with the user's own tab
+        for newer in ["chat-b", USER_CHAT] {
+            let mut live = boot().await;
+            live.load(moving).await;
+            let older = live.session.clone();
+            let (_, session) = crate::browser::tab_on(&live.state, live.cdp.clone(), newer).await.unwrap();
+            live.session = session;
+            live.load(moving).await;
+            live.session = older;
+            for chat in ["chat", newer] {
+                watch_with(&live.state, &live.cdp, chat, "w", true).await;
+            }
+            let count = |frames: &[Value], chat: &str| frames.iter().filter(|f| f["chatId"] == chat).count();
+            watch_until(&live, &["chat", newer], Duration::from_secs(5), |f| count(f, "chat") >= 10 && count(f, newer) >= 10).await;
+            let frames = named(&live.events, "browser-frame");
+            let (old, new) = (count(&frames, "chat"), count(&frames, newer));
+            assert!(old >= 10 && new >= 10, "pictures with {newer} newer: older tab {old}, newer tab {new}");
+            // the user takes over the older tab: a click and typing land there
+            live.state.set_control("chat", Control::User);
+            let at = live.eval("(() => { const r = document.getElementById('t').getBoundingClientRect(); return [r.x + 5, r.y + 5] })()").await;
+            for (kind, n) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)] {
+                live.input(mouse(kind, at[0].as_f64().unwrap(), at[1].as_f64().unwrap(), "left", n)).await.unwrap();
+            }
+            live.type_keys("abc1").await;
+            assert_eq!(live.eval("[document.activeElement.id, document.getElementById('t').value]").await, json!(["t", "abc1"]));
+        }
+    }
+
+    /// Serves one page, still or moving, with enough on it that its picture is far bigger than a
+    /// blank one. Returns the port.
+    async fn serve_page() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let moving = String::from_utf8_lossy(&buf[..n]).starts_with("GET /moving");
+                    let script = if moving { "<script>let k=0;setInterval(()=>n.textContent=++k,50)</script>" } else { "" };
+                    let body = format!("<!doctype html><title>P</title><p id=n>0</p>{}{script}", "<p>The quick brown fox jumps over the lazy dog, again and again.".repeat(20));
+                    let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    /// A watch that starts at any moment around a navigation ends with a picture of the new page.
+    /// While the browser swaps pages it refuses to start the picture, for a few milliseconds that
+    /// move from run to run, so many moments are tried.
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_watch_started_around_a_navigation_always_gets_a_picture() {
+        let live = boot().await;
+        let port = serve_page().await;
+        let (mut missing, mut starts) = (Vec::new(), 0);
+        for round in 0..4 {
+            for page in ["still", "moving"] {
+                for half_ms in 0..30u64 {
+                    let chat = format!("{page}-{round}-{half_ms}");
+                    let (cdp, session) = crate::browser::tab_on(&live.state, live.cdp.clone(), &chat).await.unwrap();
+                    let from = named(&live.events, "browser-frame").len();
+                    let url = format!("http://127.0.0.1:{port}/{page}");
+                    let navigate = {
+                        let (cdp, session) = (cdp.clone(), session.clone());
+                        tokio::spawn(async move { cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await })
+                    };
+                    tokio::time::sleep(Duration::from_micros(half_ms * 500)).await;
+                    watch_with(&live.state, &cdp, &chat, "w", true).await;
+                    navigate.await.unwrap().unwrap();
+                    starts += 1;
+                    // a picture of the page itself, not of the blank one before it; a moving page goes on
+                    let want = if page == "moving" { 3 } else { 1 };
+                    let of_page = |frames: &[Value]| frames[from..].iter().filter(|f| f["chatId"] == chat.as_str() && f["data"].as_str().unwrap().len() > 20_000).count() >= want;
+                    if !watch_until(&live, &[&chat], Duration::from_secs(3), of_page).await {
+                        missing.push(format!("{page} at {} ms", half_ms as f64 / 2.0));
+                    }
+                    watch_with(&live.state, &cdp, &chat, "w", false).await;
+                    let (target, _) = live.state.tab_ids(&chat).unwrap();
+                    let _ = cdp.call("Target.closeTarget", json!({"targetId": target}), None).await;
+                }
+            }
+        }
+        println!("{starts} starts, {} without a picture: {missing:?}", missing.len());
+        assert!(missing.is_empty(), "{} of {starts} starts got no picture: {missing:?}", missing.len());
+    }
+
     #[tokio::test]
     #[ignore]
     async fn real_keys_reach_a_password_field_only_after_the_user_took_control() {
@@ -1832,7 +1983,9 @@ mod tests {
         let base = live.guard.dirs[0].clone();
         let root = base.join("browser-profile");
         assert!(root.join("chrome").exists());
-        clear_data_with(&live.state, &root).await.unwrap();
+        // the browser keeps its cache inside the profile, so it goes with it
+        assert!(root.join("chrome/Cache/Default/Cache").exists());
+        clear_data_with(&live.state, &root, &base.join("old-cache")).await.unwrap();
         assert!(!root.exists());
         assert!(live.state.tab_ids("chat").is_none());
         assert_eq!(named(&live.events, "browser-gone"), vec![json!({"chatId": "chat"})]);

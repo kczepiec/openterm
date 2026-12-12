@@ -108,6 +108,8 @@ export default function App() {
   const [view, setViewRaw] = useState<View>("terminal");
   // the agent chat the Browser view shows first (from a handoff card of a thread that has no pane)
   const [browserFocus, setBrowserFocus] = useState<string | null>(null);
+  // an agent's tab is asked for once: opening the Browser any other way shows the user's own
+  useEffect(() => { if (view !== "browser") setBrowserFocus(null); }, [view]);
   const [slim, setSlim] = useState(() => localStorage.getItem("openterm.sidebar.slim") === "1");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"look" | "mcp" | "providers">("look");

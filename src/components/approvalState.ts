@@ -158,14 +158,14 @@ const escapeHidden = (text: string) => text.replace(HIDDEN, (c) => { const n = c
 const PAGE_TEXT_MAX = 300;
 
 /** Text the page wrote (address, element name) for the box: one line, what cannot be seen shown as
- *  escapes, and cut at 300 characters with a mark. It is data: the box never styles it as its own
+ *  escapes, and cut at 300 characters (or `limit`) with a mark. It is data: the box never styles it as its own
  *  words. A text that ends in a closing quote keeps it when it is cut. */
-export function pageText(text: string): string {
+export function pageText(text: string, limit = PAGE_TEXT_MAX): string {
   // eslint-disable-next-line no-control-regex
   const one = escapeHidden(text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")).replace(/\s+/g, " ").trim();
-  if (one.length <= PAGE_TEXT_MAX) return one;
+  if (one.length <= limit) return one;
   const closed = one.endsWith('"');
-  return `${one.slice(0, PAGE_TEXT_MAX - (closed ? 2 : 1))}…${closed ? '"' : ""}`;
+  return `${one.slice(0, limit - (closed ? 2 : 1))}…${closed ? '"' : ""}`;
 }
 
 /** The short name of a browser tool: `click` for `mcp__openterm_board__browser_click`. */

@@ -34,7 +34,6 @@ export function BrowserSettings() {
   const name = vendor && VENDORS.includes(vendor) ? t(`browser.vendor_${vendor}`) : vendor;
   return (
     <section className="set-group">
-      <h2>{t("browser.settings")}</h2>
       <div className="set-card">
         <Row title={t("browser.inUseBy")} hint={t("browser.settingsHint")}>
           {vendor === undefined ? null : <span className="set-value">{name ?? t("browser.noBrowser")}</span>}

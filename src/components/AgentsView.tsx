@@ -11,6 +11,7 @@ import { KINDS, useProviders } from "./Providers";
 import { AgentAvatar, ago, MODELS, MODES, Pill, ThreadView } from "./AgentsChat";
 import { autoNoticeShown, dismissAutoNotice, setPane, setScreenChat, subscribeAutoNotice, useBrowserUi } from "./agentChat";
 import { BrowserSplit } from "./BrowserSplit";
+import { waitingChats } from "./approvalState";
 import {
   addMemory, agentMood, archiveChat, loadSkills, type Skill, blankAgent, COLORS, importQueueTasks, mainThread, MEMORY_TEXT, nextRun, patchAgent, removeAgent, removeChat,
   removeMemory, runRoutine, saveAgent, saveGroup, startTask, stopChat, TASK_LIMIT,
@@ -127,7 +128,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders, 
                       <span className="agv-item-top">
                         <span className="agv-item-name">{a.name}</span>
                         {a.mode === "plan" && <Lock className="agv-item-lock" size={12} aria-label={t("agents.readOnly")} />}
-                        {ui.tabs.some((x) => mine.some((c) => c.id === x.chatId)) && <Globe className="agv-item-lock" size={12} aria-label={t("browser.inUse")} />}
+                        {mine.some((c) => ui.attention.has(c.id)) && <Globe className="agv-item-lock attn" size={12} aria-label={t("browser.inUse")} />}
                         {role && <span className="agv-item-role">{role}</span>}
                         {latest && <span className="agv-item-when">{clock(latest.updated)}</span>}
                       </span>
@@ -191,8 +192,8 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders, 
                 </span>
               </div>
               <div className="agv-tools" role="toolbar" aria-label={t("app.nav_agents")}>
-                {mainId && <><button className={`icon-btn ghost agv-tool${paneShown ? " on" : ""}`} title={t("browser.title")} aria-label={t("browser.title")} aria-pressed={paneShown}
-                    onClick={toggleBrowser}><Globe size={16} /></button><span className="agv-tools-sep" /></>}
+                {mainId && <><button className={`icon-btn ghost agv-tool${paneShown ? " on" : ""}`} title={t("browser.title")} aria-label={ui.blocked.has(mainId) && !paneShown ? t("browser.usedAside") : t("browser.title")} aria-pressed={paneShown}
+                    onClick={toggleBrowser}><Globe size={16} />{!paneShown && ui.blocked.has(mainId) && <span className="agv-tool-dot" aria-hidden="true" />}</button><span className="agv-tools-sep" /></>}
                 {([
                   ["tasks", ListTodo, t("agents.tabTasks"), chats.filter((c) => c.agentId === agent.id && c.task && (isRunning(c.id) || c.pending !== undefined)).length],
                   ["routines", CalendarClock, t("agents.tabRoutines"), agent.routines.filter((r) => r.enabled).length],
@@ -211,7 +212,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders, 
                   <button className="icon-btn ghost agv-tool" title={t("agents.openTerminal")} aria-label={t("agents.openTerminal")} onClick={() => onOpenTerminal(agent.cwd)}><SquareTerminal size={16} /></button></>}
               </div>
             </header>
-            <BrowserSplit chatId={mainId ?? ""} shown={paneShown} onClose={() => mainId && setPane(mainId, false)}>
+            <BrowserSplit chatId={mainId ?? ""} shown={paneShown} waiting={!!mainChat && (waitingChats([mainChat]).has(mainChat.id) || ui.handoffs.some((h) => h.chatId === mainChat.id))} onClose={() => mainId && setPane(mainId, false)}>
               <ChatTab agent={agent} chats={chats} isRunning={isRunning} onOpenBrowser={mainId ? toggleBrowser : undefined} />
             </BrowserSplit>
             <div className={`agv-scrim${tab ? " on" : ""}`} onClick={() => setTab(null)} />

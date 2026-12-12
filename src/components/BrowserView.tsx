@@ -17,8 +17,9 @@ export default function BrowserView({ focus }: { focus?: string | null }) {
   const [sel, setSel] = useState<string>(focus ?? "user");
   useEffect(() => { loadBrowserTabs(); }, []);
   useEffect(() => { if (focus) setSel(focus); }, [focus]);
-  // a tab that closed leaves the list: back to the user's own browser
-  const shown = sel !== "user" && !ui.tabs.some((x) => x.chatId === sel) ? "user" : sel;
+  // an agent's tab is shown as asked, listed or not (a handoff needs no tab). One that went away shows the
+  // pane's own gone state: never the user's browser, which would start it.
+  const shown = sel;
 
   return (
     <div className="view ag-view chat bv">

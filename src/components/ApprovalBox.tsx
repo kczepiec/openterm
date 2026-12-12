@@ -11,6 +11,29 @@ const EDITS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const LINES = 40;
 const str = (v: unknown) => (typeof v === "string" ? v : v === undefined ? "" : JSON.stringify(v, null, 2));
 
+/** Page-supplied text cut at whole lines (three), with a button for the rest when there is more. */
+function Clamp({ className, children }: { className: string; children: string }) {
+  const t = useT();
+  const ref = useRef<HTMLSpanElement>(null);
+  const [all, setAll] = useState(false);
+  const [more, setMore] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || all) return;
+    const measure = () => setMore(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [children, all]);
+  return (
+    <>
+      <span ref={ref} className={`${className} apv-clamp${all ? " all" : ""}`}>{children}</span>
+      {(more || all) && <button type="button" className="apv-more" aria-expanded={all} onClick={() => setAll(!all)}>{t(all ? "browser.showLess" : "browser.showAll")}</button>}
+    </>
+  );
+}
+
 /** What the agent asks to run, in a few readable lines. */
 function What({ item }: { item: ApprovalItem }) {
   const t = useT();
@@ -108,14 +131,14 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
       <div className="apv-head">
         <head.Icon size={13} /><span>{head.text}</span>
         {/* what the page calls the element: its words, quoted, and never styled as ours */}
-        {page?.target && <span className="apv-target">{page.target}</span>}
+        {page?.target && <Clamp className="apv-target">{page.target}</Clamp>}
         <span className={`apv-risk ${item.risk}`}><RiskIcon size={11} />{t(`agents.apvRisk_${item.risk}`)}
           {item.reasons.length > 0 && ` · ${item.reasons.map((r) => t(`agents.apvWhy_${r.replace(/ /g, "_")}`)).join(", ")}`}</span>
       </div>
       {page && (page.host || page.url) && (
         <div className="apv-where apv-page">
           {page.host && <span className="apv-pagehost">{page.host}</span>}
-          {page.url && <span className="apv-pageurl">{page.url}</span>}
+          {page.url && <Clamp className="apv-pageurl">{page.url}</Clamp>}
         </div>
       )}
       <What item={item} />

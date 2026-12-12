@@ -5,7 +5,7 @@ import { UPDATE_CHECK, UPDATE_RESULT, type UpdateResult } from "./UpdateIsland";
 import { ProvidersSettings } from "./Providers";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Boxes, Copy, Pencil, Play, Plus, RotateCw, Square, Star, Terminal as TermIcon, Trash2, X, Server, ScrollText, Palette, SquareTerminal, Sparkles, Plug, Info } from "lucide-react";
+import { Boxes, Copy, Pencil, Play, Plus, RotateCw, Square, Star, Terminal as TermIcon, Trash2, X, Server, ScrollText, Palette, SquareTerminal, Sparkles, Plug, Info, Globe } from "lucide-react";
 import { getTauriVersion } from "@tauri-apps/api/app";
 import { version as reactVersion } from "react";
 import xtermPkg from "@xterm/xterm/package.json";
@@ -318,6 +318,7 @@ const SETTINGS_TABS = [
   { id: "term", label: "settings.tabTerm", icon: SquareTerminal },
   { id: "ai", label: "settings.tabAi", icon: Sparkles },
   { id: "providers", label: "providers.tab", icon: Boxes },
+  { id: "browser", label: "settings.tabBrowser", icon: Globe },
   { id: "mcp", label: "settings.tabMcp", icon: Plug },
   { id: "about", label: "settings.tabAbout", icon: Info },
 ] as const;
@@ -483,7 +484,8 @@ export function SettingsView({ settings, setSettings, shell, onClose, initialTab
           </div>
             )}
             {tab === "ai" && <AiSettings />}
-            {tab === "providers" && <><ProvidersSettings onCommand={(c, title) => { onClose(); onCommand?.(c, title); }} /><AgentsHomeSettings /><AskAlwaysSettings /><BrowserSettings /></>}
+            {tab === "providers" && <><ProvidersSettings onCommand={(c, title) => { onClose(); onCommand?.(c, title); }} /><AgentsHomeSettings /><AskAlwaysSettings /></>}
+            {tab === "browser" && <BrowserSettings />}
             {tab === "mcp" && <McpSettings />}
             {tab === "about" && <AboutSettings shell={shell} onGuide={onGuide} />}
           </div>

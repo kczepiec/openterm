@@ -23,7 +23,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
-import { applyAnswer, ASK_TOOL, askQuestions, closeStale, redactForStorage, saveAllows, storedApprovalInput, waitingChats, type Decision } from "./approvalState";
+import { applyAnswer, ASK_TOOL, askQuestions, closeStale, pageText, redactForStorage, saveAllows, storedApprovalInput, waitingChats, type Decision } from "./approvalState";
 import { boardUpdate, memoryBlock, searchMemories, WORK_RULES } from "./agentPrompt";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
@@ -725,21 +725,41 @@ type BrowserUi = {
   closed: ReadonlySet<string>;
   /** The chat on screen that can have a browser (a Claude agent's own thread), if any. */
   screen: string | null;
+  /** The pane would cover the thread in the window as it is now. */
+  covers: boolean;
+  /** The on-screen chat used the browser while the pane could not open by itself: the Globe button says so. */
+  blocked: ReadonlySet<string>;
+  /** Chats that used the browser (first page) or asked for a handoff while not on screen: the list says so. */
+  attention: ReadonlySet<string>;
 };
-let browserUi: BrowserUi = { handoffs: [], tabs: [], open: new Set(), closed: new Set(), screen: null };
+let browserUi: BrowserUi = { handoffs: [], tabs: [], open: new Set(), closed: new Set(), screen: null, covers: false, blocked: new Set(), attention: new Set() };
 const browserSubs = new Set<() => void>();
 
-function setBrowserUi(next: Partial<BrowserUi>) {
+/** `agentsToo`: the change shows in the agents' views too (a waiting handoff, a mark). Nothing here is stored. */
+function setBrowserUi(next: Partial<BrowserUi>, agentsToo = false) {
   browserUi = { ...browserUi, ...next };
   browserSubs.forEach((f) => f());
+  if (agentsToo) subs.forEach((f) => f());
 }
 
 const browserSubscribe = (f: () => void) => { browserSubs.add(f); return () => { browserSubs.delete(f); }; };
 export const useBrowserUi = () => useSyncExternalStore(browserSubscribe, () => browserUi);
+export const getBrowserUi = () => browserUi;
+/** The agents' listeners, for views that follow chats (the Board). */
+export function subscribeAgents(f: () => void) { subs.add(f); return () => { subs.delete(f); }; }
+export const getChat = (id: string) => chats.find((c) => c.id === id);
 
-/** The chat on screen that can have a browser, or null. */
+const without = (set: ReadonlySet<string>, id: string) => { const n = new Set(set); n.delete(id); return n; };
+
+/** The chat on screen that can have a browser, or null. Showing a chat clears its mark in the list. */
 export function setScreenChat(id: string | null) {
-  if (browserUi.screen !== id) setBrowserUi({ screen: id });
+  if (browserUi.screen === id) return;
+  setBrowserUi({ screen: id, ...(id && browserUi.attention.has(id) ? { attention: without(browserUi.attention, id) } : {}) }, true);
+}
+
+/** The window is too narrow for the pane beside the thread: it would cover it. */
+export function setPaneCovers(covers: boolean) {
+  if (browserUi.covers !== covers) setBrowserUi({ covers });
 }
 
 /** Opens or closes a chat's pane. Closing it makes the pane stay shut there until the app restarts,
@@ -748,20 +768,42 @@ export function setPane(chatId: string, on: boolean) {
   const open = new Set(browserUi.open);
   const closed = new Set(browserUi.closed);
   if (on) { open.add(chatId); closed.delete(chatId); } else { open.delete(chatId); closed.add(chatId); }
-  setBrowserUi({ open, closed });
+  setBrowserUi({ open, closed, blocked: without(browserUi.blocked, chatId) });
 }
 
-/** Done on a handoff card: the note goes to the agent only through `browser_handoff_done`, and is
- *  kept nowhere else. A second Done for the same request sends nothing. */
-export function finishHandoff(request: string, note: string) {
-  if (!browserUi.handoffs.some((h) => h.request === request)) return;
-  setBrowserUi({ handoffs: handoffsReduce(browserUi.handoffs, { type: "done", request }) });
-  void invoke("browser_handoff_done", { request, note: note.trim() || null }).catch(() => {});
+/** What the user has typed in a handoff card so far (kept while the card lives, in memory only). */
+export function setHandoffNote(request: string, text: string) {
+  setBrowserUi({ handoffs: handoffsReduce(browserUi.handoffs, { type: "note", request, text }) });
 }
+
+/** The backend's answer for a request that is not open any more (board_mcp.rs `HANDOFF_OVER`). */
+const HANDOFF_OVER = "This handoff is already over.";
+
+/** Done on a handoff card: the note goes to the agent only through `browser_handoff_done`, and is kept
+ *  nowhere else. A second Done while one is on its way sends nothing. When it fails the card stays, with
+ *  the note and the reason; when the request is already over the card goes. */
+export async function finishHandoff(request: string) {
+  const h = browserUi.handoffs.find((x) => x.request === request);
+  if (!h || h.sending) return;
+  setBrowserUi({ handoffs: handoffsReduce(browserUi.handoffs, { type: "sending", request }) });
+  try {
+    await invoke("browser_handoff_done", { request, note: h.note.trim() || null });
+    setBrowserUi({ handoffs: handoffsReduce(browserUi.handoffs, { type: "done", request }) }, true);
+  } catch (e) {
+    const error = String(e);
+    setBrowserUi({ handoffs: handoffsReduce(browserUi.handoffs, error.includes(HANDOFF_OVER) ? { type: "done", request } : { type: "failed", request, error }) }, true);
+  }
+}
+
+/** Tabs that went away while the list was being loaded. */
+let goneWhileLoading: Set<string> | null = null;
 
 /** The agents' open tabs, listed again from the backend (after a reload). */
 export function loadBrowserTabs() {
-  void invoke<AgentTab[]>("browser_tabs").then((tabs) => setBrowserUi({ tabs: tabsReduce(browserUi.tabs, { type: "list", tabs }) }), () => {});
+  const gone = (goneWhileLoading = new Set<string>());
+  void invoke<AgentTab[]>("browser_tabs").then((tabs) => {
+    setBrowserUi({ tabs: tabsReduce(browserUi.tabs, { type: "list", tabs, gone: [...gone] }) });
+  }, () => {}).finally(() => { if (goneWhileLoading === gone) goneWhileLoading = null; });
 }
 
 function browserEvents() {
@@ -776,28 +818,34 @@ function browserEvents() {
       if (!chats.some((c) => c.id === e.chatId)) { void invoke("browser_handoff_done", { request: e.request, note: null }).catch(() => {}); return; }
       const next = handoffsReduce(browserUi.handoffs, { type: "open", ...e });
       if (next === browserUi.handoffs) return;
-      setBrowserUi({ handoffs: next });
+      setBrowserUi({ handoffs: next, ...(browserUi.screen !== e.chatId ? { attention: new Set(browserUi.attention).add(e.chatId) } : {}) }, true);
       // the same call for attention as an approval gets
       if (!document.hasFocus()) {
         const chat = chats.find((c) => c.id === e.chatId);
         const who = agents.find((a) => a.id === chat?.agentId)?.name ?? tr("agents.approvalChat");
-        void notify(tr("browser.handoffNotify", { name: who }), e.reason.slice(0, 120));
+        void notify(tr("browser.handoffNotify", { name: who }), tr("browser.handoffReason", { reason: pageText(e.reason, 120) }));
       }
     }),
     on<{ request: string }>("browser-handoff-closed", (e) => {
       const next = handoffsReduce(browserUi.handoffs, { type: "closed", request: e.request });
-      if (next !== browserUi.handoffs) setBrowserUi({ handoffs: next });
+      if (next !== browserUi.handoffs) setBrowserUi({ handoffs: next }, true);
     }),
     on<{ chatId: string; url: string; title: string }>("browser-page", (e) => {
+      const first = !browserUi.tabs.some((t) => t.chatId === e.chatId);
       tabs({ type: "page", ...e });
-      // the agent's first browser use shows its pane, if this is the chat on screen (never for another chat)
-      if (opensPane({ chatId: e.chatId, screen: browserUi.screen, open: browserUi.open.has(e.chatId), closedByUser: browserUi.closed.has(e.chatId), offered: true })) {
-        const open = new Set(browserUi.open).add(e.chatId);
-        setBrowserUi({ open });
+      const onScreen = browserUi.screen === e.chatId;
+      // the agent's first browser use shows its pane, if this is the chat on screen and the pane can sit beside the thread
+      if (opensPane({ chatId: e.chatId, screen: browserUi.screen, open: browserUi.open.has(e.chatId), closedByUser: browserUi.closed.has(e.chatId), covers: browserUi.covers })) {
+        setBrowserUi({ open: new Set(browserUi.open).add(e.chatId) });
+      } else if (first && onScreen && browserUi.covers && !browserUi.open.has(e.chatId) && !browserUi.closed.has(e.chatId)) {
+        setBrowserUi({ blocked: new Set(browserUi.blocked).add(e.chatId) });
+      } else if (first && !onScreen) {
+        // a chat that is not on screen: only a mark in the list
+        setBrowserUi({ attention: new Set(browserUi.attention).add(e.chatId) }, true);
       }
     }),
     on<{ chatId: string; control: "agent" | "user" }>("browser-control", (e) => tabs({ type: "control", ...e })),
-    on<{ chatId: string }>("browser-gone", (e) => tabs({ type: "gone", ...e })),
+    on<{ chatId: string }>("browser-gone", (e) => { goneWhileLoading?.add(e.chatId); tabs({ type: "gone", ...e }); }),
   ];
 }
 

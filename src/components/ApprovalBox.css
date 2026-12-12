@@ -8,8 +8,8 @@
 .apv-head > svg { flex: none; color: var(--text-dim); }
 .apv-risk { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 7px;
   font-size: 11px; font-weight: 500; white-space: nowrap; color: var(--text-dim); background: var(--s-sunken); }
-.apv-risk.medium { color: #e0b357; background: color-mix(in srgb, #eab308 13%, transparent); }
-.apv-risk.high { color: #f87171; background: color-mix(in srgb, #ef4444 14%, transparent); }
+.apv-risk.medium { color: var(--warn-text); background: color-mix(in srgb, #eab308 13%, transparent); }
+.apv-risk.high { color: var(--danger-text); background: color-mix(in srgb, #ef4444 14%, transparent); }
 .apv-code { margin: 0; padding: 9px 11px; border-radius: 9px; max-height: 340px; overflow: auto; background: var(--s-sunken);
   font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .apv-more { align-self: flex-start; padding: 0; font-size: 11.5px; color: var(--text-dim); background: none; }
@@ -18,11 +18,16 @@
 .apv-host { color: #e0b357; }
 /* the page's own words (element name, address): quoted plain text, in no tone of ours */
 /* a long name wraps (a few lines, then it scrolls): its closing quote is always there to read */
-.apv-target { min-width: 0; max-width: 100%; max-height: 4.5em; overflow-y: auto; overflow-wrap: anywhere; font-weight: 400; color: var(--text-soft); }
+.apv-target { min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-weight: 400; color: var(--text-soft); }
 .apv-page { align-items: baseline; }
 /* the whole host wraps rather than being cut: its real domain is the end of it */
 .apv-pagehost { min-width: 0; max-width: 100%; overflow-wrap: anywhere; color: var(--text-soft); }
-.apv-pageurl { min-width: 0; max-width: 100%; max-height: 3em; overflow-y: auto; overflow-wrap: anywhere; }
+.apv-pageurl { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+/* three whole lines, never a line cut through; the button shows the rest */
+.apv-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+.apv-clamp.all { display: inline; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; }
+.apv-more { height: 20px; padding: 0 7px; border-radius: 6px; font-size: 11px; color: var(--text-dim); background: var(--s-sunken); }
+.apv-more:hover { color: var(--text); }
 .apv-note { font-size: 12px; color: var(--text-dim); }
 .apv-row { display: flex; align-items: center; gap: 8px; }
 .apv-row .grow { flex: 1; }

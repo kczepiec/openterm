@@ -729,7 +729,10 @@ pub async fn tabs_with(state: &BrowserState, cdp: Option<&Cdp>) -> Vec<TabSummar
         let text = |k: &str| info.as_ref().ok().and_then(|r| r.as_ref().ok()).and_then(|r| r["targetInfo"][k].as_str()).unwrap_or("").to_string();
         TabSummary { url: text("url"), title: text("title"), control: state.control(&chat), chat_id: chat }
     });
-    futures_util::future::join_all(asks).await
+    let list = futures_util::future::join_all(asks).await;
+    // a tab that went away while we waited is not listed (its `browser-gone` has been sent)
+    let alive: Vec<String> = state.agent_tabs().into_iter().map(|(chat, _)| chat).collect();
+    list.into_iter().filter(|t| alive.contains(&t.chat_id)).collect()
 }
 
 /// The chat's tab and the connection to its browser, when it is open. Makes neither.
@@ -1868,6 +1871,20 @@ mod tests {
         let state = BrowserState::default();
         state.add_tab("chat-a", tab("T1", "S1"));
         assert!(tabs_with(&state, None).await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_that_goes_away_while_the_list_waits_is_not_listed() {
+        let state = BrowserState::default();
+        state.add_tab("chat-a", tab("T1", "S1"));
+        state.add_tab("chat-b", tab("T2", "S2"));
+        let (cdp, _) = fake_cdp_slow("Target.getTargetInfo", 1_000);
+        let gone = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            state.inner.lock().unwrap().tabs.remove("chat-a");
+        };
+        let (list, _) = tokio::join!(tabs_with(&state, Some(&cdp)), gone);
+        assert_eq!(list.iter().map(|t| t.chat_id.as_str()).collect::<Vec<_>>(), ["chat-b"]);
     }
 
     #[tokio::test(start_paused = true)]

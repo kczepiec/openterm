@@ -3,7 +3,7 @@ import {
   PANE_MIN, THREAD_MIN, handoffs, hostOf, opensPane, paneLayout, paneWidthAfterKey, tabLabel, tabsReduce, type AgentTab, type Handoff,
 } from "./browserHandoff";
 
-const h = (request: string, chatId = "c1", reason = "Log in"): Handoff => ({ request, chatId, reason });
+const h = (request: string, chatId = "c1", reason = "Log in"): Handoff => ({ request, chatId, reason, note: "" });
 const open = (request: string, chatId = "c1", reason = "Log in") => ({ type: "open" as const, request, chatId, reason });
 
 describe("handoffs", () => {
@@ -25,6 +25,24 @@ describe("handoffs", () => {
   it("the same request opened twice is one card", () => {
     const s = handoffs([], open("r1"));
     expect(handoffs(s, open("r1"))).toBe(s);
+  });
+  it("keeps a half-typed note on the card, and drops it with the card", () => {
+    let s = handoffs([h("r1")], { type: "note", request: "r1", text: "logged in" });
+    expect(s[0].note).toBe("logged in");
+    s = handoffs(s, { type: "closed", request: "r1" });
+    expect(s).toEqual([]);
+  });
+  it("a note for an unknown request changes nothing", () => {
+    const s = [h("r1")];
+    expect(handoffs(s, { type: "note", request: "zz", text: "x" })).toBe(s);
+  });
+  it("sending marks the card; a failure keeps the card and its note and shows the error; a new try clears it", () => {
+    let s = handoffs([{ ...h("r1"), note: "keep me" }], { type: "sending", request: "r1" });
+    expect(s[0].sending).toBe(true);
+    s = handoffs(s, { type: "failed", request: "r1", error: "No answer" });
+    expect(s[0]).toMatchObject({ sending: false, error: "No answer", note: "keep me" });
+    s = handoffs(s, { type: "sending", request: "r1" });
+    expect(s[0].error).toBeUndefined();
   });
   it("keeps handoffs of other chats apart", () => {
     const s = handoffs(handoffs([], open("r1", "a")), open("r2", "b"));
@@ -54,6 +72,9 @@ describe("agent tabs", () => {
     expect(tabsReduce(s, { type: "gone", chatId: "c1" })).toEqual([tab("c2")]);
     expect(tabsReduce(s, { type: "gone", chatId: "zz" })).toBe(s);
   });
+  it("a list that was loading while a tab went away does not bring it back", () => {
+    expect(tabsReduce([], { type: "list", tabs: [tab("c1"), tab("c2")], gone: ["c1"] })).toEqual([tab("c2")]);
+  });
   it("a list from the backend adds what events did not already tell, and keeps the newer event data", () => {
     const s = tabsReduce([tab("c1", "https://new.test/", "New")], { type: "list", tabs: [tab("c1", "https://old.test/", "Old"), tab("c2")] });
     expect(s).toEqual([tab("c1", "https://new.test/", "New"), tab("c2")]);
@@ -76,15 +97,13 @@ describe("labels", () => {
 });
 
 describe("when the pane opens by itself", () => {
-  const base = { chatId: "c1", screen: "c1" as string | null, open: false, closedByUser: false, offered: true };
+  const base = { chatId: "c1", screen: "c1" as string | null, open: false, closedByUser: false, covers: false };
   it("opens for the chat on screen", () => expect(opensPane(base)).toBe(true));
   it("not for another chat", () => expect(opensPane({ ...base, screen: "c2" })).toBe(false));
   it("not when no chat is on screen", () => expect(opensPane({ ...base, screen: null })).toBe(false));
   it("not once the user closed it in that chat", () => expect(opensPane({ ...base, closedByUser: true })).toBe(false));
-  it("not when it is open already, or the chat can have no browser", () => {
-    expect(opensPane({ ...base, open: true })).toBe(false);
-    expect(opensPane({ ...base, offered: false })).toBe(false);
-  });
+  it("not when it is open already", () => expect(opensPane({ ...base, open: true })).toBe(false));
+  it("not when the pane would cover the thread", () => expect(opensPane({ ...base, covers: true })).toBe(false));
 });
 
 describe("pane width", () => {

@@ -3,7 +3,7 @@ import type { Agent, ApprovalItem, Chat } from "./agentChat";
 import { patternLabel, parsePatterns, saveAllows, suggestList } from "./approvalState";
 import { browserBox, browserHeadline, browserLines, redactForStorage, storedApprovalInput, storedAddress, stripQuery } from "./approvalState";
 import agents from "../locales/agents";
-import { applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
+import { pageText, applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
   ({ role: "approval", request, tool: "Bash", input: { command: "git push" }, risk: "medium", reasons: [], state });
@@ -325,5 +325,14 @@ describe("what a browser approval is for", () => {
     const typed = approval(tool("type"), { text: "hunter2", ref: "e1" });
     typed.browser = { ...page, target: 'textbox "Name"' };
     expect(JSON.stringify(redactForStorage([chat("c", [typed])]))).not.toContain("hunter2");
+  });
+});
+
+describe("pageText limit", () => {
+  it("keeps 300 characters by default and as many as asked for a longer text", () => {
+    const long = "x".repeat(500);
+    expect(pageText(long)).toHaveLength(300);
+    expect(pageText(long, 500)).toBe(long);
+    expect(pageText(long + "y", 500)).toHaveLength(500);
   });
 });

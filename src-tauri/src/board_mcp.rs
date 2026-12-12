@@ -410,14 +410,22 @@ pub fn approval_reset(app: AppHandle) {
 
 /// The user is done with a handed-off browser, with an optional note for the agent.
 #[tauri::command]
-pub fn browser_handoff_done(app: AppHandle, request: String, note: Option<String>) {
+pub fn browser_handoff_done(app: AppHandle, request: String, note: Option<String>) -> Result<(), String> {
     // The browser goes back and the card closes here, not in the waiting call: the turn may end
     // in between, and a takeover right after Done must not be overwritten later.
     let chat = finish_handoff(&mut app.state::<BoardMcpState>().handoffs.lock().unwrap(), &app.state::<crate::browser::BrowserState>(), &request, note.unwrap_or_default());
-    if let Some(chat_id) = chat {
-        let _ = app.emit("browser-handoff-closed", json!({ "request": request, "chatId": chat_id }));
+    match chat {
+        Some(chat_id) => {
+            let _ = app.emit("browser-handoff-closed", json!({ "request": request, "chatId": chat_id }));
+            Ok(())
+        }
+        // the page removes a card whose request is gone (the turn ended, or the page was reloaded)
+        None => Err(HANDOFF_OVER.into()),
     }
 }
+
+/// What `browser_handoff_done` answers for a request that is not open (the page matches this text).
+const HANDOFF_OVER: &str = "This handoff is already over.";
 
 /// The user gave the browser back: every open handoff of the chat ends as Done, with no note, so
 /// the agent never waits for a user who is no longer there. Returns the request ids.

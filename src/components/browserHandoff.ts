@@ -4,19 +4,31 @@ import { pageText } from "./approvalState";
 
 // ---------- handoff cards ----------
 
-/** The agent asks the user to take over the browser (board_mcp.rs `handoff`). */
-export type Handoff = { request: string; chatId: string; reason: string };
+/** The agent asks the user to take over the browser (board_mcp.rs `handoff`). `note` is what the user
+ *  has typed so far: it lives only while the card does, in memory. `error` is why Done did not go through. */
+export type Handoff = { request: string; chatId: string; reason: string; note: string; sending?: boolean; error?: string };
 export type HandoffEvent =
   | { type: "open"; request: string; chatId: string; reason: string }
   /** `browser-handoff-closed`: it can come twice, or for a request this page never saw. */
   | { type: "closed"; request: string }
-  /** The user pressed Done here. */
-  | { type: "done"; request: string };
+  /** The user pressed Done here and it went through. */
+  | { type: "done"; request: string }
+  | { type: "note"; request: string; text: string }
+  | { type: "sending"; request: string }
+  | { type: "failed"; request: string; error: string };
 
 /** The open cards. A change that does nothing returns the same list. */
 export function handoffs(state: Handoff[], e: HandoffEvent): Handoff[] {
-  if (e.type === "open") return state.some((x) => x.request === e.request) ? state : [...state, { request: e.request, chatId: e.chatId, reason: e.reason }];
-  return state.some((x) => x.request === e.request) ? state.filter((x) => x.request !== e.request) : state;
+  const has = state.some((x) => x.request === e.request);
+  if (e.type === "open") return has ? state : [...state, { request: e.request, chatId: e.chatId, reason: e.reason, note: "" }];
+  if (!has) return state;
+  const patch = (p: Partial<Handoff>) => state.map((x) => (x.request === e.request ? { ...x, ...p } : x));
+  switch (e.type) {
+    case "note": return patch({ note: e.text });
+    case "sending": return patch({ sending: true, error: undefined });
+    case "failed": return patch({ sending: false, error: e.error });
+    default: return state.filter((x) => x.request !== e.request);
+  }
 }
 
 // ---------- the agents' open tabs ----------
@@ -27,7 +39,7 @@ export type TabsEvent =
   | { type: "control"; chatId: string; control: "agent" | "user" }
   | { type: "gone"; chatId: string }
   /** The backend's list (`browser_tabs`): it adds tabs events did not tell, never overwrites them. */
-  | { type: "list"; tabs: AgentTab[] };
+  | { type: "list"; tabs: AgentTab[]; /** Chats whose tab went away while the list was loading. */ gone?: string[] };
 
 /** The user's own tab is not an agent's: it is never listed. */
 const USER = "user";
@@ -47,7 +59,7 @@ export function tabsReduce(state: AgentTab[], e: TabsEvent): AgentTab[] {
         : state;
     case "gone": return state.some((t) => t.chatId === e.chatId) ? state.filter((t) => t.chatId !== e.chatId) : state;
     case "list": {
-      const add = e.tabs.filter((t) => t.chatId !== USER && !state.some((x) => x.chatId === t.chatId));
+      const add = e.tabs.filter((t) => t.chatId !== USER && !e.gone?.includes(t.chatId) && !state.some((x) => x.chatId === t.chatId));
       return add.length ? [...state, ...add] : state;
     }
   }
@@ -67,11 +79,11 @@ export const tabLabel = (chatTitle: string, url: string): { name: string; host: 
 
 // ---------- the pane ----------
 
-/** When `browser-page` of a chat opens the pane by itself: only the chat on screen, only when the
- *  chat can have a browser, and only if the user has not closed the pane in that chat since the app
- *  started. */
-export const opensPane = (a: { chatId: string; screen: string | null; open: boolean; closedByUser: boolean; offered: boolean }): boolean =>
-  a.offered && !a.open && !a.closedByUser && a.screen === a.chatId;
+/** When `browser-page` of a chat opens the pane by itself: only the chat on screen (`screen` is set only
+ *  for chats that can have a browser), only if the user has not closed the pane in that chat since the app
+ *  started, and never when the pane would cover the thread. */
+export const opensPane = (a: { chatId: string; screen: string | null; open: boolean; closedByUser: boolean; covers: boolean }): boolean =>
+  !a.open && !a.closedByUser && !a.covers && a.screen === a.chatId;
 
 export const PANE_MIN = 360;
 export const THREAD_MIN = 420;

@@ -731,14 +731,13 @@ async fn remove_profile(root: &Path) -> Result<(), String> {
 /// its cache in, and forgets every tab. Who holds which chat stays; each chat is told its tab is gone.
 pub async fn clear_data_with(state: &BrowserState, root: &Path, cache: &Path) -> Result<(), String> {
     let _gate = state.gate.lock().await;
-    let (child, chats, sessions) = {
+    let (cdp, child, chats, sessions) = {
         let mut inner = state.inner.lock().unwrap();
-        inner.cdp = None;
         let (chats, sessions): (Vec<String>, Vec<String>) = inner.tabs.drain().map(|(chat, tab)| (chat, tab.session)).unzip();
-        (inner.child.take(), chats, sessions)
+        (inner.cdp.take(), inner.child.take(), chats, sessions)
     };
     if let Some(mut child) = child {
-        browser::kill_and_wait(&mut child).await;
+        browser::quit(cdp, &mut child).await;
     }
     state.pane().forget_tabs(sessions);
     let (profile, cache) = (remove_profile(root).await, remove_profile(cache).await);

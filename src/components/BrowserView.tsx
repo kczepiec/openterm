@@ -20,6 +20,8 @@ export default function BrowserView({ focus }: { focus?: string | null }) {
   // an agent's tab is shown as asked, listed or not (a handoff needs no tab). One that went away shows the
   // pane's own gone state: never the user's browser, which would start it.
   const shown = sel;
+  // a chat that was deleted has no browser any more
+  const deleted = shown !== "user" && !chats.some((c) => c.id === shown);
   // a chat shown here gets no mark
   useEffect(() => { setViewingChat(shown === "user" ? null : shown); return () => setViewingChat(null); }, [shown]);
 
@@ -57,7 +59,9 @@ export default function BrowserView({ focus }: { focus?: string | null }) {
           )}
         </aside>
         <section className="ac-main bv-main">
-          {shown === "user" ? <BrowserPane chatId="user" userOnly /> : <BrowserPane chatId={shown} />}
+          {shown === "user" ? <BrowserPane chatId="user" userOnly />
+            : deleted ? <div className="bp"><div className="bp-stage"><div className="bp-empty"><p>{t("browser.gone")}</p></div></div></div>
+            : <BrowserPane chatId={shown} />}
         </section>
       </div>
     </div>

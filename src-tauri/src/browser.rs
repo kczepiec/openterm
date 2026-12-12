@@ -5,7 +5,7 @@ use crate::browser_pane::{Pane, Release, USER_CHAT};
 use crate::cdp::{Cdp, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -95,6 +95,16 @@ pub(crate) struct Inner {
     // after a crash, a restart or cleared data stays with whoever held it. Missing means the
     // agent; only the user's hold is stored.
     controls: HashMap<String, Control>,
+    // Chats that were deleted. Their ids never come back, and none of them gets a tab again: not for
+    // a call still on its way, not for a pane still on screen.
+    deleted: HashSet<String>,
+}
+
+impl Inner {
+    /// Who holds the chat's browser; see `BrowserState::control`.
+    pub(crate) fn control(&self, chat_id: &str) -> Control {
+        if chat_id == USER_CHAT { Control::User } else { self.controls.get(chat_id).copied().unwrap_or(Control::Agent) }
+    }
 }
 
 pub struct BrowserState {
@@ -142,10 +152,23 @@ impl BrowserState {
     /// Who holds the chat's browser; the agent unless the user took it. The user's own tab is
     /// always the user's.
     pub(crate) fn control(&self, chat_id: &str) -> Control {
-        if chat_id == USER_CHAT {
-            return Control::User;
-        }
-        self.inner.lock().unwrap().controls.get(chat_id).copied().unwrap_or(Control::Agent)
+        self.inner.lock().unwrap().control(chat_id)
+    }
+
+    /// Notes that the chat is deleted: it gets no tab any more.
+    pub(crate) fn mark_deleted(&self, chat_id: &str) {
+        self.inner.lock().unwrap().deleted.insert(chat_id.to_string());
+    }
+
+    fn refuse_deleted(&self, chat_id: &str) -> Result<(), String> {
+        if self.inner.lock().unwrap().deleted.contains(chat_id) { Err("This conversation was deleted.".into()) } else { Ok(()) }
+    }
+
+    /// Forgets the chat's tab and who held it; returns the tab.
+    pub(crate) fn forget_chat(&self, chat_id: &str) -> Option<Tab> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.controls.remove(chat_id);
+        inner.tabs.remove(chat_id)
     }
 
     /// Changes who holds the chat's browser and tells the page. Mouse buttons the user still
@@ -412,11 +435,13 @@ fn close_target(cdp: &Cdp, target: String) {
 
 fn handle(cdp: &Cdp, inner: &StdMutex<Inner>, waiting: &mut HashMap<String, String>, event: Event) {
     match event.method.as_str() {
-        // Pages never wait on a dialog: it is dismissed.
+        // Pages never wait on a dialog: it is dismissed, and the pane passes on what it said. "Leave
+        // this page?" gets a yes: a no would keep a page with unsaved text in its tab for good.
         "Page.javascriptDialogOpening" => {
             let cdp = cdp.clone();
             tokio::spawn(async move {
-                let _ = cdp.call("Page.handleJavaScriptDialog", json!({"accept": false}), event.session.as_deref()).await;
+                let accept = event.params["type"] == "beforeunload";
+                let _ = cdp.call("Page.handleJavaScriptDialog", json!({"accept": accept}), event.session.as_deref()).await;
             });
         }
         "Target.targetCreated" | "Target.targetInfoChanged" => {
@@ -424,10 +449,15 @@ fn handle(cdp: &Cdp, inner: &StdMutex<Inner>, waiting: &mut HashMap<String, Stri
             let (Some("page"), Some(id)) = (info["type"].as_str(), info["targetId"].as_str()) else { return };
             let url = info["url"].as_str().unwrap_or("");
             let opener = if event.method == "Target.targetCreated" {
-                match info["openerId"].as_str() {
-                    Some(o) if !o.is_empty() => o.to_string(),
-                    _ => return,
+                let Some(opener) = info["openerId"].as_str().filter(|o| !o.is_empty()) else { return };
+                // Only the page itself may move its tab. A window a frame opened is closed: loaded by
+                // the page around the frame it would go out as that page's own request, with its
+                // cookies. The main frame has the id of its target.
+                if info["openerFrameId"] != opener {
+                    close_target(cdp, id.to_string());
+                    return;
                 }
+                opener.to_string()
             } else {
                 match waiting.get(id) {
                     Some(o) => o.clone(),
@@ -556,14 +586,6 @@ async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, Stri
     restart(state, &installed, &profile).await
 }
 
-/// Starts the browser if it is not running, without making a tab. No caller yet.
-#[allow(dead_code)]
-pub async fn ensure(app: &AppHandle) -> Result<Cdp, String> {
-    let state = app.state::<BrowserState>();
-    let _gate = state.gate.lock().await;
-    start_locked(app, &state).await
-}
-
 async fn open_tab(cdp: &Cdp) -> Result<Tab, String> {
     let target = cdp.call("Target.createTarget", json!({"url": "about:blank"}), None).await?["targetId"].as_str().ok_or("no target id")?.to_string();
     match attach(cdp, &target).await {
@@ -600,6 +622,7 @@ pub async fn tab(app: &AppHandle, chat_id: &str) -> Result<(Cdp, String), String
         return Ok(found);
     }
     let _gate = state.gate.lock().await;
+    state.refuse_deleted(chat_id)?;
     let cdp = start_locked(app, &state).await?;
     tab_on(&state, cdp, chat_id).await
 }
@@ -615,6 +638,7 @@ pub(crate) async fn tab_on(state: &BrowserState, cdp: Cdp, chat_id: &str) -> Res
     if let Some(session) = state.inner.lock().unwrap().tabs.get(chat_id).map(|t| t.session.clone()) {
         return Ok((cdp, session));
     }
+    state.refuse_deleted(chat_id)?;
     let tab = open_tab(&cdp).await?;
     let (target, session) = (tab.target.clone(), tab.session.clone());
     state.inner.lock().unwrap().tabs.insert(chat_id.to_string(), tab);

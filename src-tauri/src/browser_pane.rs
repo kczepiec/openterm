@@ -66,6 +66,14 @@ pub struct Release {
     pub y: f64,
 }
 
+/// What a page's dialog said: one line, cut. It was dismissed.
+pub struct Dialog {
+    pub kind: &'static str,
+    pub text: String,
+    /// How many there were since the agent was last told, this one among them.
+    pub count: u32,
+}
+
 /// How long a closed session is remembered: longer than any ack of its last picture can take.
 const ENDED_KEEP: Duration = Duration::from_secs(60);
 
@@ -87,6 +95,8 @@ pub struct Pane {
     held: StdMutex<HashMap<String, Held>>,
     releases: StdMutex<Vec<Release>>,
     wake: Notify,
+    // The last dialog of each tab (by session) that the agent has not been told of.
+    dialogs: StdMutex<HashMap<String, Dialog>>,
 }
 
 impl Default for Pane {
@@ -102,6 +112,7 @@ impl Default for Pane {
             held: StdMutex::default(),
             releases: StdMutex::default(),
             wake: Notify::new(),
+            dialogs: StdMutex::default(),
         }
     }
 }
@@ -182,6 +193,46 @@ impl Pane {
         self.held.lock().unwrap().clear();
         self.next_ack.lock().unwrap().clear();
         self.pending.lock().unwrap().clear();
+        self.dialogs.lock().unwrap().clear();
+    }
+
+    /// Forgets what belongs to one chat that is deleted, and its closed tab if it had one.
+    fn forget_chat(&self, chat: &str, session: Option<&str>) {
+        self.watchers.lock().unwrap().remove(chat);
+        self.chat_locks.lock().unwrap().remove(chat);
+        if let Some(session) = session {
+            self.tab_ended(chat, session);
+        }
+    }
+
+    /// Forgets what belongs to a chat's tab that closed or crashed.
+    fn tab_ended(&self, chat: &str, session: &str) {
+        self.mark_ended(session, Instant::now());
+        self.next_ack.lock().unwrap().remove(session);
+        self.held.lock().unwrap().remove(chat);
+        self.pending.lock().unwrap().remove(chat);
+        self.dialogs.lock().unwrap().remove(session);
+    }
+
+    /// Passes on a dialog a page showed: to the pane at once, and to the agent with its next result,
+    /// unless the user holds the browser (then it answers what the user did, and is not the agent's to
+    /// read). "Leave this page?" is not passed on, and a prompt's filled-in value is not repeated.
+    fn dialog(&self, inner: &StdMutex<Inner>, event: &Event) {
+        let Some(kind) = ["alert", "confirm", "prompt"].into_iter().find(|k| event.params["type"] == *k) else { return };
+        let Some(session) = event.session.as_deref() else { return };
+        let Some((chat, _)) = chat_of(inner, session) else { return };
+        let text = crate::browser_tools::shown(event.params["message"].as_str().unwrap_or(""));
+        if inner.lock().unwrap().control(&chat) == Control::Agent {
+            let mut dialogs = self.dialogs.lock().unwrap();
+            let count = dialogs.get(session).map_or(0, |d| d.count) + 1;
+            dialogs.insert(session.to_string(), Dialog { kind, text: text.clone(), count });
+        }
+        self.emit("browser-dialog", json!({"chatId": chat, "kind": kind, "text": text}));
+    }
+
+    /// The dialog the agent has not been told of yet.
+    pub fn take_dialog(&self, session: &str) -> Option<Dialog> {
+        self.dialogs.lock().unwrap().remove(session)
     }
 
     /// How long to wait before acknowledging a picture of this tab, so that no more than about
@@ -273,6 +324,7 @@ impl Pane {
     pub fn route(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event) -> Option<String> {
         match event.method.as_str() {
             "Page.screencastFrame" => self.frame(inner, cdp, event),
+            "Page.javascriptDialogOpening" => self.dialog(inner, event),
             "Page.frameNavigated" if event.params["frame"]["parentId"].is_null() => self.page_changed(inner, cdp, event, false),
             "Page.loadEventFired" => self.page_changed(inner, cdp, event, false),
             // The main frame has the id of its target.
@@ -281,10 +333,7 @@ impl Pane {
                 let id = event.params["targetId"].as_str()?;
                 let found = inner.lock().unwrap().tabs.iter().find(|(_, t)| t.target == id).map(|(c, t)| (c.clone(), t.session.clone()));
                 let (chat, session) = found?;
-                self.mark_ended(&session, Instant::now());
-                self.next_ack.lock().unwrap().remove(&session);
-                self.held.lock().unwrap().remove(&chat);
-                self.pending.lock().unwrap().remove(&chat);
+                self.tab_ended(&chat, &session);
                 return Some(chat);
             }
             _ => {}
@@ -691,6 +740,24 @@ pub async fn clear_data_with(state: &BrowserState, root: &Path, cache: &Path) ->
     profile.and(cache)
 }
 
+/// Closes the tab of a chat that was deleted and forgets the chat: who held it, who watched it. It gets
+/// no tab again (`BrowserState::mark_deleted`). Other chats' tabs and the user's own stay.
+pub async fn close_with(state: &BrowserState, chat: &str) {
+    state.mark_deleted(chat);
+    let (tab, cdp) = {
+        // a tab that is being made for the chat is made first, and then closed
+        let _gate = state.gate.lock().await;
+        (state.forget_chat(chat), state.inner.lock().unwrap().cdp.clone())
+    };
+    state.pane().forget_chat(chat, tab.as_ref().map(|t| t.session.as_str()));
+    if let Some(tab) = tab {
+        state.pane().gone(vec![chat.to_string()]);
+        if let Some(cdp) = cdp {
+            let _ = cdp.call("Target.closeTarget", json!({"targetId": tab.target}), None).await;
+        }
+    }
+}
+
 /// Changes who holds a chat's browser, as the page asks. The user's own tab never changes hands.
 pub fn set_control_checked(state: &BrowserState, chat: &str, control: Control) -> Result<(), String> {
     if chat == USER_CHAT {
@@ -814,6 +881,18 @@ pub async fn browser_go(app: AppHandle, chat_id: String, action: String, url: Op
 #[tauri::command]
 pub async fn browser_clear_data(app: AppHandle) -> Result<(), String> {
     clear_data_with(&app.state::<BrowserState>(), &browser::profile_root(&app)?, &browser::old_cache_root(&app)?).await
+}
+
+/// A chat was deleted: its tab closes, and what the agent still had open for it (a wait for the user,
+/// approvals not used yet) ends.
+#[tauri::command]
+pub async fn browser_close(app: AppHandle, chat_id: String) -> Result<(), String> {
+    if chat_id == USER_CHAT {
+        return Err("The user's own browser is not a conversation's.".into());
+    }
+    crate::board_mcp::drop_chat(&app, &chat_id);
+    close_with(&app.state::<BrowserState>(), &chat_id).await;
+    Ok(())
 }
 
 /// The agents' open tabs, so the full-size view lists them right after a reload. Starts nothing.
@@ -1606,6 +1685,59 @@ mod tests {
         assert_eq!(named(&events, "browser-page").len(), 1);
     }
 
+    // --- deleting a chat ---
+
+    #[tokio::test]
+    async fn a_deleted_chat_loses_its_tab_and_everything_kept_for_it_and_others_stay() {
+        let state = BrowserState::default();
+        let events = collect(&state);
+        let (cdp, seen) = fake_cdp();
+        state.inner.lock().unwrap().cdp = Some(cdp.clone());
+        for (chat, t, s) in [("chat", "t", "s"), ("other", "t2", "s2"), (USER_CHAT, "t3", "s3")] {
+            state.add_tab(chat, tab(t, s));
+            watch_with(&state, &cdp, chat, "w", true).await;
+        }
+        state.set_control("chat", Control::User);
+        state.set_control("other", Control::User);
+        state.pane().track_mouse("chat", "mousePressed", "left", 1.0, 1.0);
+
+        close_with(&state, "chat").await;
+        let closed = wait_for(&seen, "Target.closeTarget", 1).await;
+        assert_eq!(closed.iter().map(|m| m["params"]["targetId"].clone()).collect::<Vec<_>>(), [json!("t")]);
+        assert!(state.tab_ids("chat").is_none() && !state.pane().watching("chat") && state.pane().take_held("chat").is_none());
+        assert_eq!(state.control("chat"), Control::Agent);
+        assert_eq!(named(&events, "browser-gone"), vec![json!({"chatId": "chat"})]);
+        // a pane still on screen, or a call on its way, gets no new tab
+        assert!(crate::browser::tab_on(&state, cdp.clone(), "chat").await.is_err());
+        assert!(seen.lock().unwrap().iter().all(|m| m["method"] != "Target.createTarget"));
+
+        assert!(state.tab_ids("other").is_some() && state.tab_ids(USER_CHAT).is_some());
+        assert!(state.pane().watching("other") && state.pane().watching(USER_CHAT));
+        assert_eq!(state.control("other"), Control::User);
+        // a chat that never had a tab: nothing to close, nothing to say
+        close_with(&state, "never").await;
+        assert_eq!(named(&events, "browser-gone").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tab_being_made_while_its_chat_is_deleted_does_not_stay() {
+        let state = Arc::new(BrowserState::default());
+        let (cdp, seen) = fake_cdp_with("Target.createTarget", 200, json!({"Target.createTarget": {"targetId": "t"}, "Target.attachToTarget": {"sessionId": "s"}}));
+        state.inner.lock().unwrap().cdp = Some(cdp.clone());
+        let making = {
+            let (state, cdp) = (state.clone(), cdp.clone());
+            tokio::spawn(async move {
+                let _gate = state.gate.lock().await;
+                crate::browser::tab_on(&state, cdp, "chat").await
+            })
+        };
+        wait_for(&seen, "Target.createTarget", 1).await;
+        close_with(&state, "chat").await;
+        assert!(making.await.unwrap().is_ok());
+        assert!(state.tab_ids("chat").is_none());
+        wait_for(&seen, "Target.closeTarget", 1).await;
+    }
+
     // --- clearing the data ---
 
     #[tokio::test]
@@ -1921,6 +2053,80 @@ mod tests {
         }
         println!("{starts} starts, {} without a picture: {missing:?}", missing.len());
         assert!(missing.is_empty(), "{} of {starts} starts got no picture: {missing:?}", missing.len());
+    }
+
+    const GUARDED: &str = "<title>form</title><textarea id=t style='width:600px;height:400px'></textarea><script>onbeforeunload = (e) => { e.preventDefault(); e.returnValue = 'x' }</script>";
+
+    /// A page that asks before it is left ("unsaved changes") asks only after a click, so the user
+    /// clicks and types first.
+    async fn fill_guarded(live: &Live) {
+        live.load(GUARDED).await;
+        for (kind, n) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)] {
+            live.input(mouse(kind, 100.0, 100.0, "left", n)).await.unwrap();
+        }
+        live.type_keys("draft").await;
+        assert_eq!(live.eval("document.getElementById('t').value").await, "draft");
+    }
+
+    /// Whether the expression gives `want` within a few seconds.
+    async fn becomes(live: &Live, expression: &str, want: Value) -> bool {
+        for _ in 0..40 {
+            if live.eval(expression).await == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_page_with_unsaved_text_can_be_left_reloaded_and_closed() {
+        let live = boot().await;
+        live.state.set_control("chat", Control::User);
+        let port = serve_page().await;
+        let page = format!("http://127.0.0.1:{port}/still");
+        let mut stuck = Vec::new();
+
+        fill_guarded(&live).await;
+        let went = go_with(&live.state, &live.cdp, "chat", Go::Url(page)).await;
+        if went.is_err() || !becomes(&live, "document.title", json!("P")).await {
+            stuck.push(format!("navigate {went:?}"));
+            return assert!(stuck.is_empty(), "the page could not be left: {stuck:?}");
+        }
+        fill_guarded(&live).await;
+        go_with(&live.state, &live.cdp, "chat", Go::Reload).await.unwrap();
+        if !becomes(&live, "document.getElementById('t').value", json!("")).await {
+            stuck.push("reload".into());
+        }
+        fill_guarded(&live).await;
+        // two forms in a row are in the history: back goes to a page without the text
+        go_with(&live.state, &live.cdp, "chat", Go::Back).await.unwrap();
+        if !becomes(&live, "(document.getElementById('t') || {value: ''}).value", json!("")).await {
+            stuck.push("back".into());
+        }
+        fill_guarded(&live).await;
+        let (target, _) = live.state.tab_ids("chat").unwrap();
+        // the user's own tab stays when a chat is deleted
+        crate::browser::tab_on(&live.state, live.cdp.clone(), USER_CHAT).await.unwrap();
+        close_with(&live.state, "chat").await;
+        let mut open = true;
+        for _ in 0..40 {
+            let targets = live.cdp.call("Target.getTargets", json!({}), None).await.unwrap();
+            open = targets["targetInfos"].as_array().unwrap().iter().any(|t| t["targetId"] == target.as_str());
+            if !open {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if open {
+            stuck.push("close".into());
+        }
+        let (own, _) = live.state.tab_ids(USER_CHAT).unwrap();
+        live.cdp.call("Target.getTargetInfo", json!({"targetId": own}), None).await.unwrap();
+        assert!(stuck.is_empty(), "the page could not be left: {stuck:?}");
+        // leaving is not a dialog anybody is told of
+        assert!(named(&live.events, "browser-dialog").is_empty());
     }
 
     #[tokio::test]

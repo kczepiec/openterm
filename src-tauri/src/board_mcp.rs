@@ -250,6 +250,28 @@ fn drop_handoffs_for(token: &str, map: &mut HashMap<String, PendingHandoff>) -> 
     ids.into_iter().filter_map(|id| map.remove(&id).map(|h| (id, h.chat_id))).collect()
 }
 
+/// Ends what the turns of a deleted chat still have open: approvals not used yet, and handoffs, without
+/// a Done. Returns the request ids of those handoffs.
+fn drop_chat_of(runs: &HashMap<String, BoardRun>, grants: &mut Vec<Grant>, handoffs: &mut HashMap<String, PendingHandoff>, chat_id: &str) -> Vec<String> {
+    let tokens = runs.iter().filter(|(_, r)| r.chat_id == chat_id).map(|(t, _)| t);
+    tokens
+        .flat_map(|token| {
+            drop_grants_for(token, grants);
+            drop_handoffs_for(token, handoffs)
+        })
+        .map(|(request, _)| request)
+        .collect()
+}
+
+/// `drop_chat_of` for the app: the cards of those handoffs close.
+pub fn drop_chat(app: &AppHandle, chat_id: &str) {
+    let st = app.state::<BoardMcpState>();
+    let closed = drop_chat_of(&st.runs.lock().unwrap(), &mut st.grants.lock().unwrap(), &mut st.handoffs.lock().unwrap(), chat_id);
+    for request in closed {
+        let _ = app.emit("browser-handoff-closed", json!({ "request": request, "chatId": chat_id }));
+    }
+}
+
 /// Counts one ask of a member; `Err` is the text the orchestrator gets when a limit is reached.
 fn count_round(rounds: &mut HashMap<String, u32>, agent_id: &str, max_rounds: u32) -> Result<(), String> {
     if rounds.get(agent_id).copied().unwrap_or(0) >= max_rounds {
@@ -763,7 +785,11 @@ async fn browser_call(app: &AppHandle, run: &BoardRun, token: &str, name: &str, 
     };
     match result {
         Ok(crate::browser_tools::Output::Text(t)) => text(t, false),
-        Ok(crate::browser_tools::Output::Image { png_base64 }) => json!({ "content": [{ "type": "image", "data": png_base64, "mimeType": "image/png" }], "isError": false }),
+        Ok(crate::browser_tools::Output::Image { png_base64, note }) => {
+            let mut content: Vec<Value> = note.map(|n| json!({ "type": "text", "text": n })).into_iter().collect();
+            content.push(json!({ "type": "image", "data": png_base64, "mimeType": "image/png" }));
+            json!({ "content": content, "isError": false })
+        }
         Err(e) => text(e, true),
     }
 }
@@ -1472,6 +1498,24 @@ mod tests {
         assert!(map.contains_key("r2") && map.len() == 1);
         // the wait ends: nothing will answer it
         assert!(matches!(rxs.remove(0).try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn a_deleted_chat_loses_its_unused_approvals_and_its_waiting_handoff_only() {
+        let of = |chat: &str| BoardRun { chat_id: chat.into(), ..run(false) };
+        let runs = HashMap::from([("t".to_string(), of("gone")), ("u".to_string(), of("stays"))]);
+        let (mut grants, mut handoffs) = (Vec::new(), HashMap::new());
+        let mut waits = Vec::new();
+        for (token, request, chat) in [("t", "r1", "gone"), ("u", "r2", "stays")] {
+            add_grant(&mut grants, token, CLICK, &json!({"ref": "e1"}), None, Instant::now());
+            let (tx, rx) = oneshot::channel();
+            waits.push(rx);
+            handoffs.insert(request.to_string(), PendingHandoff { token: token.into(), chat_id: chat.into(), tx });
+        }
+        assert_eq!(drop_chat_of(&runs, &mut grants, &mut handoffs, "gone"), ["r1"]);
+        assert_eq!(grants.iter().map(|g| g.token.as_str()).collect::<Vec<_>>(), ["u"]);
+        assert!(handoffs.contains_key("r2") && handoffs.len() == 1);
+        assert!(matches!(waits[0].try_recv(), Err(oneshot::error::TryRecvError::Closed)));
     }
 
     const CLICK: &str = "mcp__openterm_board__browser_click";

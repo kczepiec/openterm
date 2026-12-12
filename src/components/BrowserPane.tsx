@@ -32,6 +32,8 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   const [draft, setDraft] = useState<string | null>(null);
   const [goError, setGoError] = useState("");
   const [pasteCut, setPasteCut] = useState(false);
+  // what the page's last dialog said; it was closed without an answer
+  const [dialog, setDialog] = useState<{ text: string } | null>(null);
 
   const presses = useRef(new Presses()).current;
   const heldKeys = useRef(new Map<string, KeyInput>());
@@ -84,6 +86,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     });
     on<{ chatId: string; url: string; title: string }>("browser-page", (p) => { if (p.chatId === chatId) dispatch({ type: "page", url: p.url, title: p.title }); });
     on<{ chatId: string; control: BrowserControl }>("browser-control", (p) => { if (p.chatId === chatId) dispatch({ type: "control", control: p.control }); });
+    on<{ chatId: string; text: string }>("browser-dialog", (p) => { if (p.chatId === chatId) setDialog({ text: p.text }); });
     on<{ chatId: string }>("browser-gone", (p) => {
       if (p.chatId !== chatId) return;
       releaseHeld();
@@ -122,6 +125,13 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     const id = window.setTimeout(() => setPasteCut(false), 6000);
     return () => window.clearTimeout(id);
   }, [pasteCut]);
+
+  // so does the note about a dialog, with time to read it; a new dialog starts the time again
+  useEffect(() => {
+    if (!dialog) return;
+    const id = window.setTimeout(() => setDialog(null), 15000);
+    return () => window.clearTimeout(id);
+  }, [dialog]);
 
   const rect = () => surfaceRef.current!.getBoundingClientRect();
 
@@ -275,6 +285,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
       </div>
       {goError && <div className="bp-note err" role="alert">{goError}</div>}
       {pasteCut && <div className="bp-note" role="status">{t("browser.pasteCut")}</div>}
+      {dialog && <div className="bp-note" role="status">{t("browser.dialogNote", { text: pageText(dialog.text) })}</div>}
       <div className={`bp-stage${live ? " live" : ""}`}>
         <div className="bp-surface" ref={surfaceRef} {...handlers}>
           <img ref={imgRef} className="bp-img" alt={t("browser.pageAlt")} draggable={false} />

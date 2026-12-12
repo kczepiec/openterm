@@ -74,8 +74,10 @@ Routines run only while OpenTerm is open.
 Claude Code agents can open pages, read them, take screenshots, click, type and scroll in a browser built into OpenTerm. The page shows live beside the conversation, and the *Browser* view has a tab of your own.
 
 - **Every action asks.** Opening a page, clicking, typing, pressing a key, scrolling and going back each wait for your approval, in every access mode, with no *Always allow*. The box names the page and the element. Reading a page follows the agent's normal rules.
-- **You log in, not the agent.** When a site needs a login, the agent hands the browser to you. Sign in on the live page and press *Done*. You can also take over at any time, and the agent waits until you give the browser back.
+- **You log in, not the agent.** When a site needs a login, the agent hands the browser to you. Sign in on the live page and press *Done*. You can also take over at any time: the agent cannot act until you give the browser back, and its turn may end meanwhile.
 - **One shared profile.** All agents and your own tab use the same browser profile, kept apart from your everyday browser. A site you sign in to stays signed in after a restart, and every agent with the browser can use that login. *Settings → Browser → Clear browser data* signs you out of everything.
+- **What stays elsewhere.** Claude Code keeps its own transcripts of each conversation, with the text agents typed and the screenshots they took. Clearing browser data does not remove them.
+- **Dialogs are not answered.** A page's alert, confirm or prompt is closed without an answer, for you as well as for the agent. The pane shows what it said, and the agent reads it when the dialog came while the agent had the browser. A button that asks *Are you sure?* this way does nothing here. Leaving a page with unsaved changes is always allowed.
 
 It needs Google Chrome, Microsoft Edge, Brave or Chromium installed. Codex agents, group chats and read-only mode do not get the browser.
 

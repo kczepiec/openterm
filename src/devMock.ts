@@ -478,6 +478,9 @@ case "providers_list": return [
         if (a.control === "agent") for (const [r, c] of mockHandoffs) if (c === a.chatId) { mockHandoffs.delete(r); void emit("browser-handoff-closed", { request: r, chatId: c }); }
         return null;
       }
+      case "browser_close": browserLog.push(`close ${a.chatId}`);
+        if (mockBrowser.delete(a.chatId as string)) void emit("browser-gone", { chatId: a.chatId });
+        return null;
       case "browser_go": browserLog.push(`go ${a.chatId} ${a.action}`); return null;
       case "browser_handoff_done": {
         browserLog.push(`handoff_done ${a.note ? "with note" : "no note"}`);

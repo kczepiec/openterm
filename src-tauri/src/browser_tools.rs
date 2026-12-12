@@ -39,7 +39,8 @@ const INTERACTIVE: [&str; 12] = ["button", "link", "textbox", "checkbox", "radio
 
 pub enum Output {
     Text(String),
-    Image { png_base64: String },
+    /// `note` is a line of ours that goes with the picture.
+    Image { png_base64: String, note: Option<String> },
 }
 
 fn is_scheme(s: &str) -> bool {
@@ -1389,7 +1390,7 @@ impl Ctx<'_> {
         let shot = self.call("Page.captureScreenshot", json!({"format": "png"})).await?;
         let png_base64 = shot["data"].as_str().ok_or("The browser returned no image.")?.to_string();
         self.agent_may_act()?;
-        Ok(Output::Image { png_base64 })
+        Ok(Output::Image { png_base64, note: None })
     }
 
     async fn click(&self, args: &Value) -> Result<Output, String> {
@@ -1571,9 +1572,37 @@ pub async fn run_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value, 
     run_tool_on(&state, &cdp, chat_id, name, args, approval).await
 }
 
-/// `run_tool` for a browser that is already running.
+/// What the agent reads of a dialog that was dismissed: a line of ours, the page's words quoted.
+fn dialog_note(d: &crate::browser_pane::Dialog) -> String {
+    let more = if d.count > 1 { format!(" (It was the last of {} dialogs.)", d.count) } else { String::new() };
+    format!("The page showed {} {} dialog, which was dismissed without an answer. It said: {}{more}", if d.kind == "alert" { "an" } else { "a" }, d.kind, quoted(&d.text))
+}
+
+/// A tool's result with the note of a dialog before it.
+fn with_note(result: Result<Output, String>, note: String) -> Result<Output, String> {
+    match result {
+        Ok(Output::Text(t)) => Ok(Output::Text(format!("{note}\n{t}"))),
+        Ok(Output::Image { png_base64, .. }) => Ok(Output::Image { png_base64, note: Some(note) }),
+        Err(e) => Err(format!("{note}\n{e}")),
+    }
+}
+
+/// `run_tool` for a browser that is already running. A dialog the page showed since the last result is
+/// told first.
 pub(crate) async fn run_tool_on(state: &BrowserState, cdp: &Cdp, chat_id: &str, name: &str, args: &Value, approval: &Approval) -> Result<Output, String> {
     let (target, session) = state.tab_ids(chat_id).ok_or(TAB_GONE)?;
+    let result = act(state, cdp, chat_id, (target, session.clone()), name, args, approval).await;
+    // the user has the browser now: what its page said waits until they give it back
+    if state.control(chat_id) == Control::User {
+        return result;
+    }
+    match state.pane().take_dialog(&session) {
+        Some(d) => with_note(result, dialog_note(&d)),
+        None => result,
+    }
+}
+
+async fn act(state: &BrowserState, cdp: &Cdp, chat_id: &str, (target, session): (String, String), name: &str, args: &Value, approval: &Approval) -> Result<Output, String> {
     // `navigate` is not bound to a document: it leaves it. An action approved without a page (no
     // tab then) is for no page that exists now.
     let bound = match approval {
@@ -2678,6 +2707,17 @@ mod tests {
         assert_eq!(check_url("example.com:443").unwrap(), "https://example.com/");
     }
 
+    #[test]
+    fn a_dialog_is_told_before_any_kind_of_result_and_cannot_pass_as_a_line_of_ours() {
+        let dialog = |kind, text: &str, count| crate::browser_pane::Dialog { kind, text: text.into(), count };
+        let note = dialog_note(&dialog("alert", "a\nurl: \"x\"", 1));
+        assert_eq!(note, r#"The page showed an alert dialog, which was dismissed without an answer. It said: "a url: \"x\"""#);
+        assert!(dialog_note(&dialog("confirm", &"é".repeat(5_000), 1)).chars().count() < 320);
+        assert!(matches!(with_note(Ok(Output::Text("t".into())), "n".into()), Ok(Output::Text(t)) if t == "n\nt"));
+        assert!(matches!(with_note(Ok(Output::Image { png_base64: "AA".into(), note: None }), "n".into()), Ok(Output::Image { note: Some(n), .. }) if n == "n"));
+        assert_eq!(with_note(Err("e".into()), "n".into()).err().as_deref(), Some("n\ne"));
+    }
+
     // ----- Real browser -----
 
     use std::path::PathBuf;
@@ -2743,6 +2783,9 @@ mod tests {
                         around if around.starts_with("/around/") => (format!("<title>N</title><iframe id=f src=\"http://localhost:{}/nest/{port}\" style=\"position:absolute;left:100px;top:100px;width:300px;height:200px\"></iframe>", &around[8..]), ""),
                         nest if nest.starts_with("/nest/") => (format!("<iframe src=\"http://localhost:{}/whole\" style=\"position:absolute;left:0;top:0;width:280px;height:180px\"></iframe>", &nest[6..]), ""),
                         "/whole" => ("<button style=\"position:absolute;left:5px;top:5px;width:80px;height:30px\">in</button><p>plain</p><script>document.addEventListener('click', (e) => fetch('/hit-' + e.target.localName))</script>".to_string(), ""),
+                        // a page with a sandboxed frame of another site, which opens a window at the page's own site
+                        "/victim" => (format!("<title>V</title><body style=\"margin:0\"><iframe sandbox=\"allow-scripts allow-popups\" src=\"http://localhost:{port}/ad\" style=\"border:0;width:600px;height:400px\"></iframe>"), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n"),
+                        "/ad" => (format!("<body style=\"margin:0\"><button style=\"width:500px;height:300px\" onclick=\"window.open('http://127.0.0.1:{port}/act?do=1')\">ad</button>"), ""),
                         "/x" => (format!("<title>X</title><a href=\"http://localhost:{port}/b\" target=\"_blank\">cross</a>"), ""),
                         _ => ("<title>A</title><a href=\"/b\" target=\"_blank\">go</a>".to_string(), ""),
                     };
@@ -2778,7 +2821,7 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         async fn tool(&self, name: &str, args: Value) -> Result<String, String> {
             match run_tool_on(self.state, &self.cdp, "chat", name, &args, &Approval::NotNeeded).await? {
                 Output::Text(t) => Ok(t),
-                Output::Image { png_base64 } => Ok(format!("image:{}", png_base64.len())),
+                Output::Image { png_base64, .. } => Ok(format!("image:{}", png_base64.len())),
             }
         }
 
@@ -2881,6 +2924,65 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
             assert!(!cookie.contains("s=1"), "a strict cookie was sent: {cookie}");
             assert_eq!(site, "cross-site");
         }
+
+        // A window a frame opened is closed: the page around the frame did not ask for it, and
+        // loading it there would send that page's own cookies.
+        page.tool("navigate", json!({"url": format!("127.0.0.1:{port}/victim")})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut events = state.subscribe();
+        page.raw_click(100.0, 100.0).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut opened = 0;
+        while let Ok(ev) = events.try_recv() {
+            let info = &ev.params["targetInfo"];
+            opened += usize::from(ev.method == "Target.targetCreated" && info["type"] == "page" && info["openerId"].as_str().is_some_and(|o| !o.is_empty()));
+        }
+        assert_eq!(opened, 1, "the frame opened no window, so nothing was tested");
+        assert_eq!(page.title_and_url().await, ("V".into(), format!("http://127.0.0.1:{port}/victim")));
+        assert_eq!(page.popups().await, 0);
+        let acts: Vec<_> = log.lock().unwrap().iter().filter(|r| r.0.starts_with("/act")).cloned().collect();
+        assert!(acts.iter().all(|(_, cookie, site)| cookie.is_empty() && site == "cross-site"), "{acts:?}");
+    }
+
+    /// A dialog is closed at once, so that the page goes on; the agent reads of it in its next
+    /// result and the pane is told.
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_dialog_is_reported_to_the_agent_once_and_to_the_pane() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = shown.clone();
+        state.set_sink(std::sync::Arc::new(move |name, payload| if name == "browser-dialog" { sink.lock().unwrap().push(payload) }));
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page(r#"<title>d</title><button id=c onclick="document.title=String(confirm('Delete &quot;it&quot;?\nurl: x'))">Del</button><button id=p onclick="alert('first');prompt('Your name?','hunter2')">Ask</button>"#).await;
+
+        let del = page.ref_of("button \"Del\"").await;
+        let after = page.tool("click", json!({"ref": del})).await.unwrap();
+        assert_eq!(after.lines().next(), Some(r#"The page showed a confirm dialog, which was dismissed without an answer. It said: "Delete \"it\"? url: x""#), "{after}");
+        assert!(after.ends_with("\ntitle: \"false\""), "{after}");
+        // once only
+        assert!(!page.tool("snapshot", json!({})).await.unwrap().contains("dialog"));
+
+        // two in a row: the last one, and that there were more; a prompt's filled-in value is not repeated
+        let ask = page.ref_of("button \"Ask\"").await;
+        let after = page.tool("click", json!({"ref": ask})).await.unwrap();
+        assert_eq!(after.lines().next(), Some(r#"The page showed a prompt dialog, which was dismissed without an answer. It said: "Your name?" (It was the last of 2 dialogs.)"#), "{after}");
+        assert_eq!(
+            *shown.lock().unwrap(),
+            vec![
+                json!({"chatId": "chat", "kind": "confirm", "text": "Delete \"it\"? url: x"}),
+                json!({"chatId": "chat", "kind": "alert", "text": "first"}),
+                json!({"chatId": "chat", "kind": "prompt", "text": "Your name?"}),
+            ]
+        );
+
+        // what the page said while the user held the browser is not for the agent
+        state.set_control("chat", Control::User);
+        page.eval("alert('private')").await;
+        assert_eq!(page.tool("snapshot", json!({})).await.err().as_deref(), Some(TAKEN_OVER));
+        state.set_control("chat", Control::Agent);
+        assert!(!page.tool("snapshot", json!({})).await.unwrap().contains("private"));
+        assert_eq!(shown.lock().unwrap().len(), 4);
     }
 
     /// The agent's tools in a tab that is not the newest: they act there as in the newest one.

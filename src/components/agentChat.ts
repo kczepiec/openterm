@@ -311,7 +311,11 @@ export const autoNoticeShown = () => localStorage.getItem(AUTO_NOTICE_KEY) === "
 export function dismissAutoNotice() { localStorage.removeItem(AUTO_NOTICE_KEY); }
 export function subscribeAutoNotice(f: () => void) { noticeSubs.add(f); return () => { noticeSubs.delete(f); }; }
 
+/** A chat that is gone for good: its page in the built-in browser closes and gets no new one. */
+const closeBrowser = (id: string) => { void invoke("browser_close", { chatId: id }).catch(() => {}); };
+
 function commit() {
+  chats.slice(MAX_CHATS).forEach((c) => closeBrowser(c.id));
   chats = chats.slice(0, MAX_CHATS);
   try { localStorage.setItem(CHATS_KEY, JSON.stringify(redactForStorage(chats))); } catch { /* full: keep in memory */ }
   try { localStorage.setItem(AGENTS_KEY, JSON.stringify(agents)); } catch { /* ignore */ }
@@ -368,6 +372,7 @@ export function patchAgent(id: string, patch: Partial<Agent>) {
 export function removeAgent(id: string) {
   chats.filter((c) => c.agentId === id).forEach((c) => running.get(c.id)?.());
   [...running].filter(([k]) => k.endsWith(`:${id}`)).forEach(([, stop]) => stop());
+  chats.filter((c) => c.agentId === id).forEach((c) => closeBrowser(c.id));
   chats = chats.filter((c) => c.agentId !== id);
   agents = agents.filter((a) => a.id !== id);
   // its cards go back to anybody; a card it was working on waits again
@@ -475,6 +480,7 @@ export function removeMemory(agentId: string, memoryId: string) {
 export function removeChat(id: string) {
   running.get(id)?.();
   stopGroup(id);
+  closeBrowser(id);
   chats = chats.filter((c) => c.id !== id);
   commit();
 }

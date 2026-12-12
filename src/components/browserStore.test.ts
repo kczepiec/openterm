@@ -6,9 +6,11 @@ let failDone: string | null = null;
 let tabsReply: unknown[] = [];
 const handlers = new Map<string, (p: unknown) => void>();
 vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class { onmessage = () => {}; },
   invoke: (cmd: string, args: Record<string, unknown> = {}) => {
     calls.push({ cmd, args });
     if (cmd === "browser_handoff_done" && failDone) return Promise.reject(failDone);
+    if (cmd === "skills_list") return Promise.resolve([]);
     if (cmd === "browser_tabs") return Promise.resolve(tabsReply);
     return Promise.resolve(cmd === "agent_workspace" ? "" : null);
   },
@@ -143,5 +145,35 @@ describe("the pane opens by itself", () => {
     fire("browser-handoff", { request: "v1", chatId, reason: "x" });
     expect(store.getBrowserUi().attention.has(chatId)).toBe(false);
     store.setViewingChat(null);
+  });
+});
+
+describe("a deleted chat closes its browser tab", () => {
+  const closed = () => calls.filter((c) => c.cmd === "browser_close").map((c) => c.args.chatId);
+  it("not when it is archived: an archived thread can be opened and continued", () => {
+    store.archiveChat(chatId, true);
+    expect(closed()).toEqual([]);
+  });
+  it("when its thread is deleted, and only that one", () => {
+    const agent = store.getChat(chatId)!.agentId!;
+    const task = store.startTask(agent, "look something up");
+    store.removeChat(task);
+    expect(closed()).toEqual([task]);
+  });
+  it("when its agent is deleted: every thread of the agent", () => {
+    const agent = store.getChat(chatId)!.agentId!;
+    const task = store.startTask(agent, "look something up");
+    store.removeAgent(agent);
+    expect(closed().sort()).toEqual([chatId, task].sort());
+  });
+  it("when it is dropped as the oldest over the limit", () => {
+    for (let i = 0; i < 200; i++) {
+      const a = store.blankAgent(`A${i}`, "/tmp", "#fff");
+      store.saveAgent(a);
+      store.mainThread(a.id);
+    }
+    expect(store.getChat(chatId)).toBeUndefined();
+    expect(closed()).toContain(chatId);
+    expect(new Set(closed()).size).toBe(closed().length);
   });
 });

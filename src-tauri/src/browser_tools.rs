@@ -6,6 +6,7 @@ use crate::browser::{self, BrowserState, Control};
 use crate::cdp::Cdp;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tokio::sync::broadcast;
@@ -281,6 +282,12 @@ fn num_arg(args: &Value, name: &str) -> Result<Option<f64>, String> {
     }
 }
 
+/// The address and title of a page as labelled, quoted lines: a title can then never pass as
+/// a line of ours.
+fn page_header(url: &str, title: &str) -> String {
+    format!("url: {}\ntitle: {}", quoted(url), quoted(title))
+}
+
 /// The `ref` argument. A ref that is not text is an error, not a missing ref.
 fn ref_arg(args: &Value) -> Result<Option<&str>, String> {
     match &args["ref"] {
@@ -324,6 +331,18 @@ const FOCUS_WALK: &str = r#"(() => {
   }
   return null;
 })()"#;
+
+/// True when `this` is an editing host that holds the text selection. `isContentEditable` is
+/// inherited, so a link or button inside an editor, or a page in design mode, has it too while
+/// the selection (where text goes) can be elsewhere, such as in a password field.
+const EDITING_HOST: &str = r#"function() {
+  const d = this.ownerDocument;
+  if (d.designMode === 'on' || this === d.body || this === d.documentElement) return false;
+  if (this.isContentEditable !== true) return false;
+  if (this.parentElement && this.parentElement.isContentEditable) return false;
+  const s = d.getSelection();
+  return !!s && !!s.anchorNode && !!s.focusNode && this.contains(s.anchorNode) && this.contains(s.focusNode);
+}"#;
 
 /// What has the focus, as far as typing is concerned.
 #[derive(PartialEq)]
@@ -391,7 +410,7 @@ impl Ctx<'_> {
         let (url, title) = self.page_info().await?;
         // The user may have taken over while the page was read.
         self.agent_may_act()?;
-        Ok(Output::Text(format!("{url}\n{title}")))
+        Ok(Output::Text(page_header(&url, &title)))
     }
 
     /// The viewport in CSS pixels.
@@ -444,9 +463,10 @@ impl Ctx<'_> {
             let kind = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("type")).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default();
             let text_input = tag == "input" && ["", "text", "search", "url", "tel", "email", "number"].contains(&kind.as_str());
             if tag == "textarea" || text_input {
-                return Ok(Focus::Editable);
+                let locked = attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("readonly") || k.eq_ignore_ascii_case("disabled"));
+                return Ok(if locked { Focus::Other } else { Focus::Editable });
             }
-            let editable = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": "function() { return this.isContentEditable === true; }", "returnByValue": true})).await?;
+            let editable = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": EDITING_HOST, "returnByValue": true})).await?;
             Ok(if editable["result"]["value"] == true { Focus::Editable } else { Focus::Other })
         };
         check.await.map_err(|_| CHECK_FAILED.to_string())
@@ -463,8 +483,21 @@ impl Ctx<'_> {
         // A move inside the same document sends no load event. Otherwise wait for the load of
         // this navigation's own document, not of one that was already on its way.
         if let Some(loader) = reply["loaderId"].as_str() {
-            let own_load = |ev: &crate::cdp::Event| ev.method == "Page.lifecycleEvent" && ev.params["name"] == "load" && ev.params["loaderId"] == loader;
-            self.wait_for(rx, own_load, LOAD_WAIT).await;
+            // A page that redirects itself before its load never finishes this document: once
+            // it has committed, the load of a later document of the frame ends the wait too.
+            let committed = AtomicBool::new(false);
+            let frame = reply["frameId"].as_str().unwrap_or("");
+            let loaded = |ev: &crate::cdp::Event| match ev.method.as_str() {
+                "Page.frameNavigated" => {
+                    if ev.params["frame"]["loaderId"] == loader {
+                        committed.store(true, Ordering::SeqCst);
+                    }
+                    false
+                }
+                "Page.lifecycleEvent" => ev.params["name"] == "load" && (ev.params["loaderId"] == loader || (committed.load(Ordering::SeqCst) && ev.params["frameId"] == frame)),
+                _ => false,
+            };
+            self.wait_for(rx, loaded, LOAD_WAIT).await;
         }
         self.page_text().await
     }
@@ -478,14 +511,14 @@ impl Ctx<'_> {
     async fn snapshot(&self) -> Result<Output, String> {
         let before = self.loader_id().await?;
         let tree = self.call("Accessibility.getFullAXTree", json!({})).await?;
-        // Refs from a tree of another document would point at the wrong nodes.
+        let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
+        let (url, title) = self.page_info().await?;
+        // Checked after everything else was read, so the refs match the page the lines show.
         if self.loader_id().await? != before {
             return Err("The page changed while it was read. Call browser_snapshot again.".into());
         }
-        let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-        let (url, title) = self.page_info().await?;
         let note = if has_frames(&nodes) { format!("{FRAMES_NOTE}\n") } else { String::new() };
-        let header = format!("url: {}\ntitle: {}\n{note}", quoted(&url), quoted(&title));
+        let header = format!("{}\n{note}", page_header(&url, &title));
         let mut refs = HashMap::new();
         let lines = snapshot_lines(&nodes, &mut refs, TOOL_MAX_CHARS.saturating_sub(header.len()));
         self.agent_may_act()?;
@@ -892,6 +925,7 @@ mod tests {
                     let (body, extra) = match path.as_str() {
                         "/b" => ("<title>B</title>second page".to_string(), ""),
                         "/c" => ("<title>C</title>cookie".to_string(), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n"),
+                        "/r" => ("<title>R</title><script>location.replace('/b')</script>".to_string(), ""),
                         "/x" => (format!("<title>X</title><a href=\"http://localhost:{port}/b\" target=\"_blank\">cross</a>"), ""),
                         _ => ("<title>A</title><a href=\"/b\" target=\"_blank\">go</a>".to_string(), ""),
                     };
@@ -1025,7 +1059,7 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         assert!(snap.contains(FRAMES_NOTE), "{snap}");
         let go = page.ref_of("button \"Go\"").await;
         let after = page.tool("click", json!({"ref": go})).await.unwrap();
-        assert!(after.ends_with("\nclicked"), "{after}");
+        assert!(after.ends_with("\ntitle: \"clicked\""), "{after}");
         assert_eq!(page.tool("click", json!({"ref": "e999"})).await.err().as_deref(), Some("Unknown ref e999: call browser_snapshot again."));
         let err = page.tool("click", json!({"x": 5000, "y": 5})).await.err().unwrap();
         assert!(err.contains("outside the viewport"), "{err}");
@@ -1060,6 +1094,32 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         let btn = page.ref_of("button \"Go\"").await;
         assert_eq!(page.tool("type", json!({"ref": btn, "text": "pw"})).await.err().as_deref(), no_field);
         assert_eq!(page.eval("document.getElementById('pw').value + document.getElementById('same').contentDocument.querySelector('input').value").await, json!(""));
+
+        // Editing hosts: the selection decides where text goes, and focus inside an editor does
+        // not move it.
+        page.open_page(r##"<title>e</title><div id="ed" contenteditable><p id="k" tabindex="0">p</p><a id="l" href="#" tabindex="0">lnk</a><button id="b">bt</button><span id="s" contenteditable="true" tabindex="0">s</span></div>
+<div id="plain" contenteditable>x</div><input id="pw" type="password" aria-label="Secret"><input id="ro" readonly value="r"><button id="out">out</button>"##).await;
+        for inner in ["k", "l", "b", "s"] {
+            page.eval(&format!("document.getElementById('pw').focus(); document.getElementById('{inner}').focus()")).await;
+            assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field, "{inner}");
+        }
+        let link = page.ref_of("link \"lnk\"").await;
+        page.eval("document.getElementById('pw').focus()").await;
+        assert_eq!(page.tool("type", json!({"ref": link, "text": "pw"})).await.err().as_deref(), no_field);
+        let button = page.ref_of("button \"bt\"").await;
+        assert_eq!(page.tool("type", json!({"ref": button, "text": "pw"})).await.err().as_deref(), no_field);
+        page.eval("document.designMode = 'on'; document.getElementById('pw').focus(); document.getElementById('pw').blur()").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
+        page.eval("document.designMode = 'off'; document.body.contentEditable = true; document.getElementById('pw').focus(); document.getElementById('pw').blur()").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
+        page.eval("document.body.contentEditable = false; document.getElementById('ro').focus()").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
+        assert_eq!(page.eval("document.getElementById('pw').value").await, json!(""));
+        // A plain editor still takes text.
+        page.eval("document.getElementById('plain').focus()").await;
+        page.tool("type", json!({"text": "ok"})).await.unwrap();
+        assert_eq!(page.eval("document.getElementById('plain').textContent.includes('ok')").await, json!(true));
+        page.open_page(PAGE).await;
 
         // Password fields refuse text and printable keys, however the focus got there.
         let secret = page.ref_of("textbox \"Secret\"").await;
@@ -1097,7 +1157,13 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         assert!(err.contains("net::ERR_"), "{err}");
         let (port, _log) = serve().await;
         let first = page.tool("navigate", json!({"url": format!("localhost:{port}")})).await.unwrap();
-        assert_eq!(first, format!("http://localhost:{port}/\nA"));
+        assert_eq!(first, format!("url: \"http://localhost:{port}/\"\ntitle: \"A\""));
+        // A page that redirects by script before its own load does not stall the call.
+        let started = std::time::Instant::now();
+        let redirected = page.tool("navigate", json!({"url": format!("localhost:{port}/r")})).await.unwrap();
+        assert!(redirected.ends_with("title: \"B\""), "{redirected}");
+        assert!(started.elapsed() < Duration::from_secs(8), "took {:?}", started.elapsed());
+        page.tool("navigate", json!({"url": format!("localhost:{port}")})).await.unwrap();
         // A ref does not survive a navigation, whatever element it would now point at.
         let stale = page.ref_of("link \"go\"").await;
         page.tool("navigate", json!({"url": format!("localhost:{port}/b")})).await.unwrap();
@@ -1121,7 +1187,7 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(page.popups().await, 0);
         let back = page.tool("back", json!({})).await.unwrap();
-        assert!(back.ends_with("\nA"), "{back}");
+        assert!(back.ends_with("title: \"A\""), "{back}");
 
         // A window left blank is closed after a while.
         page.eval("window.open('about:blank'); 0").await;

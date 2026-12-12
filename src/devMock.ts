@@ -484,6 +484,9 @@ case "providers_list": return [
         if (a.chatId !== "user" && mockBrowser.get(a.chatId as string) !== "user") throw "The agent holds the browser.";
         return null;
       }
+      case "browser_copy":
+        browserLog.push(`copy ${a.chatId}${a.cut ? " cut" : ""}`);
+        return localStorage.getItem("openterm.mock.copy") ?? "all";
       case "browser_control": {
         browserLog.push(`control ${a.chatId} ${a.control}`);
         if (a.chatId === "user") throw "The user's own browser always stays with the user.";

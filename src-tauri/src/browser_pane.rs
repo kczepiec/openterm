@@ -41,8 +41,8 @@ const KEY_MAX: usize = 64;
 const KEY_TEXT_MAX: usize = 32;
 /// Largest wheel step on one axis.
 const WHEEL_MAX: f64 = 10_000.0;
-const NOT_YOURS: &str = "The agent holds the browser. Take it over first.";
-const NO_PAGE: &str = "No browser page is open.";
+pub const NOT_YOURS: &str = "The agent holds the browser. Take it over first.";
+pub const NO_PAGE: &str = "No browser page is open.";
 const BAD_INPUT: &str = "That input is not valid.";
 const NOT_TAKEN: &str = "The browser did not take the input.";
 

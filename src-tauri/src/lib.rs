@@ -1,5 +1,6 @@
 mod cdp;
 mod browser;
+mod browser_copy;
 mod browser_dialog;
 mod browser_focus;
 mod browser_tools;
@@ -168,6 +169,7 @@ pub fn run() {
             board_mcp::approval_reply,
             board_mcp::approval_reset,
             board_mcp::browser_handoff_done,
+            browser_copy::browser_copy,
             browser_dialog::browser_dialog_answer,
             browser_dialog::browser_dialogs,
             browser_pane::browser_open,

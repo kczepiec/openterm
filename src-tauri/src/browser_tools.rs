@@ -599,7 +599,7 @@ pub async fn approval_context(state: &BrowserState, cdp: Option<&Cdp>, chat: &st
 /// `walk()` returns that element, or null when it cannot look further (a frame of another origin, a
 /// custom element without a readable shadow root). Runs in an isolated world, so a page
 /// script cannot change what these DOM getters return.
-const WALK: &str = r#"const walk = () => {
+pub(crate) const WALK: &str = r#"const walk = () => {
   let el = document.activeElement;
   for (let i = 0; i < 64 && el; i++) {
     const tag = el.localName;
@@ -3183,6 +3183,89 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         crate::browser_pane::clear_data_with(&state, &empty, &empty).await.unwrap();
         done(t);
         assert!(state.pane().dialogs.list().is_empty());
+    }
+
+    /// What the user selected goes to the clipboard (here: to the test), and only that.
+    #[tokio::test]
+    #[ignore]
+    async fn real_the_users_copy_takes_the_selected_text_and_never_a_password() {
+        use crate::browser_copy::{Copied, copy_with};
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page(r#"<meta charset=utf-8><p id=p>Hello <b>big</b> world</p><p id=q>second ś😀</p><input id=i value="one two three"><input id=e type=email value="a@b.example">
+          <input id=r readonly value="read only"><input id=w type=password value="hunter2"><input id=s name=user_password value="hunter2"><input id=c value="hunter2" style="-webkit-text-security:disc">
+          <div id=d contenteditable>edit me now</div><div id=h></div><iframe id=f srcdoc="<p id=x>in the frame</p><input id=y value='frame field'>"></iframe>
+          <script>asked=0;h.attachShadow({mode:'open'}).innerHTML='<input value="in a shadow">';addEventListener('copy',()=>asked++);addEventListener('cut',()=>asked++)</script>"#).await;
+        let wrote = std::sync::Mutex::new(Vec::<String>::new());
+        let copy = async |cut: bool| {
+            let done = copy_with(&state, &cdp, "chat", cut, async |text: String| { wrote.lock().unwrap().push(text); Ok(()) }).await;
+            (done, wrote.lock().unwrap().pop())
+        };
+        let all = |text: &str| (Ok(Copied::All), Some(text.to_string()));
+
+        // the agent holds the browser: nobody copies
+        page.eval("getSelection().selectAllChildren(p)").await;
+        assert_eq!(copy(false).await, (Err(crate::browser_pane::NOT_YOURS.to_string()), None));
+        state.set_control("chat", Control::User);
+        assert_eq!(copy(false).await, all("Hello big world"));
+        // a part, and more than one line
+        page.eval("getSelection().setBaseAndExtent(p.firstChild, 2, q.firstChild, 6)").await;
+        assert_eq!(copy(false).await, all("llo big world\n\nsecond"));
+        for (select, text) in [
+            ("i.focus();i.setSelectionRange(4,7)", "two"),
+            ("e.focus();e.select()", "a@b.example"),
+            ("h.shadowRoot.firstChild.focus();h.shadowRoot.firstChild.select()", "in a shadow"),
+            ("f.contentDocument.activeElement.blur();f.contentWindow.focus();f.contentWindow.getSelection().selectAllChildren(f.contentDocument.getElementById('x'))", "in the frame"),
+            ("f.contentDocument.getElementById('y').focus();f.contentDocument.getElementById('y').select()", "frame field"),
+        ] {
+            page.eval(select).await;
+            assert_eq!(copy(false).await, all(text), "{select}");
+        }
+        // only a caret, or nothing
+        page.eval("i.focus();i.setSelectionRange(4,4)").await;
+        assert_eq!(copy(true).await, (Ok(Copied::Nothing), None));
+        page.eval("i.blur();getSelection().removeAllRanges()").await;
+        assert_eq!(copy(false).await, (Ok(Copied::Nothing), None));
+        // a password, shown or not, and also when the field lost the focus
+        for id in ["w", "s", "c"] {
+            page.eval(&format!("{id}.focus();{id}.select()")).await;
+            assert_eq!(copy(true).await, (Ok(Copied::Password), None), "{id}");
+            page.eval(&format!("{id}.blur()")).await;
+            let (done, text) = copy(false).await;
+            assert!(done.is_ok() && !text.unwrap_or_default().contains("hunter2"), "{id} after blur");
+        }
+        page.eval("getSelection().selectAllChildren(document.body)").await;
+        assert!(!copy(false).await.1.unwrap().contains("hunter2"));
+
+        // cut takes the text away where it can be edited, and the page can undo it
+        page.eval("i.focus();i.setSelectionRange(3,7)").await;
+        assert_eq!(copy(true).await, all(" two"));
+        assert_eq!(page.eval("i.value").await, json!("one three"));
+        page.eval("document.execCommand('undo')").await;
+        assert_eq!(page.eval("i.value").await, json!("one two three"));
+        page.eval("d.focus();getSelection().setBaseAndExtent(d.firstChild,0,d.firstChild,5)").await;
+        assert_eq!(copy(true).await, all("edit "));
+        assert_eq!(page.eval("d.textContent").await, json!("me now"));
+        for (select, text, still) in [("r.focus();r.select()", "read only", "r.value"), ("r.blur();getSelection().selectAllChildren(q)", "second ś😀", "q.textContent")] {
+            page.eval(select).await;
+            assert_eq!(copy(true).await, all(text));
+            assert_eq!(page.eval(still).await, json!(text));
+        }
+        // a text that did not reach the clipboard is not deleted
+        page.eval("i.focus();i.select()").await;
+        assert!(copy_with(&state, &cdp, "chat", true, async |_| Err("no".to_string())).await.is_err());
+        assert_eq!(page.eval("i.value").await, json!("one two three"));
+        // too long: the first part, and nothing is cut
+        page.eval("i.value='x'.repeat(99999)+'😀y';i.select()").await;
+        let (done, text) = copy(true).await;
+        assert_eq!((done, text.unwrap().chars().filter(|c| *c == 'x').count()), (Ok(Copied::Part), 99_999));
+        assert_eq!(page.eval("i.value.length").await, json!(100_002));
+        assert_eq!(page.eval("asked").await, json!(0), "the page saw the copy");
+
+        // a dialog stands in the way
+        drop(cdp.start("Runtime.evaluate", json!({"expression": "alert(1)"}), Some(&page.session)));
+        dialog_no(&state, "chat").await;
+        assert_eq!(copy(false).await, (Err(crate::browser_dialog::ANSWER_FIRST.to_string()), None));
     }
 
     /// The agent's tools in a tab that is not the newest: they act there as in the newest one.

@@ -52,7 +52,10 @@ export type MouseInput = { kind: "mouse"; type: "mouseMoved" | "mousePressed" | 
 export type WheelInput = { kind: "wheel"; x: number; y: number; dx: number; dy: number };
 export type KeyInput = { kind: "key"; type: "keyDown" | "keyUp"; key: string; code: string; text?: string; modifiers: number };
 export type TextInput = { kind: "text"; text: string };
-export type PaneInput = MouseInput | WheelInput | KeyInput | TextInput;
+/** Not an input of the page: the pane copies its selection (`browser_copy`). It waits in the same line, so
+ *  the keys that made the selection come first. */
+export type CopyInput = { kind: "copy"; cut: boolean };
+export type PaneInput = MouseInput | WheelInput | KeyInput | TextInput | CopyInput;
 
 export const buttonName = (n: number): "left" | "middle" | "right" | null => (n === 0 ? "left" : n === 1 ? "middle" : n === 2 ? "right" : null);
 
@@ -100,6 +103,13 @@ export function keyInput(type: "keyDown" | "keyUp", e: KeyLike, mac = false): Ke
   const out: KeyInput = { kind: "key", type, key: e.key, code: e.code, modifiers: mods };
   if (typed && type === "keyDown") out.text = e.key;
   return out;
+}
+
+/** Cmd+C and Cmd+X on a Mac: OpenTerm copies the page's selection, and the page does not see the key. */
+export function copyKey(e: KeyLike & { repeat: boolean }, mac: boolean): CopyInput | null {
+  if (!mac || !e.metaKey || e.altKey || e.ctrlKey || e.shiftKey || e.repeat) return null;
+  const key = e.key.toLowerCase();
+  return key === "c" || key === "x" ? { kind: "copy", cut: key === "x" } : null;
 }
 
 /** The keyUp that matches a keyDown sent earlier. */

@@ -59,6 +59,8 @@ export const api = {
   browserInput: (chatId: string, input: object) => invoke<void>("browser_input", { chatId, input }),
   browserControl: (chatId: string, control: BrowserControl) => invoke<void>("browser_control", { chatId, control }),
   browserGo: (chatId: string, action: "back" | "forward" | "reload" | "url", url?: string) => invoke<void>("browser_go", { chatId, action, url }),
+  /** What became of the copy; the text itself never comes here. */
+  browserCopy: (chatId: string, cut: boolean) => invoke<"all" | "part" | "nothing" | "password">("browser_copy", { chatId, cut }),
   browserDialogAnswer: (chatId: string, dialog: number, answer: "ok" | "cancel" | "close", text?: string) => invoke<void>("browser_dialog_answer", { chatId, dialog, answer, text }),
   browserClearData: () => invoke<void>("browser_clear_data"),
   browserInfo: () => invoke<string | null>("browser_info"),

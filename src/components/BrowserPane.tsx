@@ -7,8 +7,8 @@ import { useT } from "../i18n";
 import { approvalReset, useBrowserUi } from "./agentChat";
 import { pageText } from "./approvalState";
 import {
-  InputQueue, PAGE, Presses, buttonName, clickCount, createWatchChain, initialTab, inputText, isEscapeHatch, isNoBrowser, keyInput, keyUpOf,
-  modifiers, pasteText, tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type KeyInput, type Tab, type TabEvent,
+  InputQueue, PAGE, Presses, buttonName, clickCount, copyKey, createWatchChain, initialTab, inputText, isEscapeHatch, isNoBrowser, keyInput, keyUpOf,
+  modifiers, pasteText, tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type CopyInput, type KeyInput, type Tab, type TabEvent,
 } from "./browserPaneState";
 import { DialogBox } from "./DialogBox";
 import "./BrowserPane.css";
@@ -32,7 +32,8 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
   const [goError, setGoError] = useState("");
-  const [pasteCut, setPasteCut] = useState(false);
+  // a word about the last copy or paste, when it did not take everything
+  const [note, setNote] = useState<"" | "pasteCut" | "copyCut" | "copyPassword">("");
   // the page's own dialog that waits for the user: the page takes no input until it is answered
   const dialog = useBrowserUi().dialogs.find((d) => d.chatId === chatId);
 
@@ -42,7 +43,13 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   // one id and one chain for the life of this pane, so a double mount ends with one watcher
   const watcher = useRef(crypto.randomUUID()).current;
   const chain = useRef(createWatchChain((on) => api.browserWatch(chatId, watcher, on), approvalReset)).current;
-  const queue = useMemo(() => new InputQueue((input) => api.browserInput(chatId, input)), [chatId]);
+  const queue = useMemo(() => {
+    const copy = async (i: CopyInput) => {
+      const done = await api.browserCopy(chatId, i.cut);
+      setNote(done === "part" ? "copyCut" : done === "password" ? "copyPassword" : "");
+    };
+    return new InputQueue((input) => (input.kind === "copy" ? copy(input) : api.browserInput(chatId, input)));
+  }, [chatId]);
 
   const control: BrowserControl = userOnly ? "user" : tab.control;
   const isUser = control === "user";
@@ -120,12 +127,12 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   // the picture went away, or the page stands still at a dialog: nothing stays held
   useEffect(() => { if (!takes) releaseHeld(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [takes]);
 
-  // a note about the paste goes away after a few seconds
+  // the note goes away after a few seconds
   useEffect(() => {
-    if (!pasteCut) return;
-    const id = window.setTimeout(() => setPasteCut(false), 6000);
+    if (!note) return;
+    const id = window.setTimeout(() => setNote(""), 6000);
     return () => window.clearTimeout(id);
-  }, [pasteCut]);
+  }, [note]);
 
   const rect = () => surfaceRef.current!.getBoundingClientRect();
 
@@ -186,13 +193,14 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     // Escape that ends a composition belongs to the IME: OpenTerm must not close a panel on it
     if (ev.key === "Escape" && (ev.isComposing || ev.keyCode === 229)) e.stopPropagation();
     if (controlRef.current !== "user") return;
-    const k = keyInput("keyDown", ev, isMac);
+    const k = copyKey(ev, isMac) ?? keyInput("keyDown", ev, isMac);
     if (!k) return;
     // the page's keys are not OpenTerm's: window listeners (a side panel closing on Escape) must not see them
     e.preventDefault();
     e.stopPropagation();
-    setPasteCut(false);
+    setNote("");
     queue.push(k);
+    if (k.kind === "copy") return;
     // with Cmd held WebKit sends no keyup for the letter, so the key is released at once
     if (k.modifiers & 4) queue.push(keyUpOf(k));
     else heldKeys.current.set(e.code, k);
@@ -217,13 +225,13 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     const el = e.currentTarget;
     const text = controlRef.current === "user" ? inputText(ne.inputType, ne.isComposing, el.value) : null;
     if (!ne.isComposing) el.value = "";
-    if (text) { setPasteCut(false); queue.push({ kind: "text", text }); }
+    if (text) { setNote(""); queue.push({ kind: "text", text }); }
   };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     e.preventDefault();
     if (controlRef.current !== "user") return;
     const { text, cut } = pasteText(e.clipboardData.getData("text/plain"));
-    setPasteCut(cut);
+    setNote(cut ? "pasteCut" : "");
     if (text) queue.push({ kind: "text", text });
   };
 
@@ -278,7 +286,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
         )}
       </div>
       {goError && <div className="bp-note err" role="alert">{goError}</div>}
-      {pasteCut && <div className="bp-note" role="status">{t("browser.pasteCut")}</div>}
+      {note && <div className="bp-note" role="status">{t(`browser.${note}`)}</div>}
       {dialog && <DialogBox key={dialog.dialog} item={dialog} />}
       <div className={`bp-stage${live ? " live" : ""}${dialog ? " asks" : ""}`}>
         <div className="bp-surface" ref={surfaceRef} {...handlers}>

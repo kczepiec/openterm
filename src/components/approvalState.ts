@@ -154,7 +154,7 @@ export function browserLines(input: Record<string, unknown>): string[] {
   return Object.entries(input).map(([k, v]) => `${k}: ${escapeHidden(JSON.stringify(v))}`);
 }
 
-const escapeHidden = (text: string) => text.replace(HIDDEN, (c) => { const n = c.codePointAt(0)!; return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, "0")}`; });
+export const escapeHidden = (text: string) => text.replace(HIDDEN, (c) => { const n = c.codePointAt(0)!; return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, "0")}`; });
 const PAGE_TEXT_MAX = 300;
 
 /** Text the page wrote (address, element name) for the box: one line, what cannot be seen shown as

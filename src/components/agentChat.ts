@@ -30,6 +30,7 @@ import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowSt
 import { findProposal, proposalItem, proposedAgent, type AgentProposalItem } from "./agentProposal";
 import { AUTO_MIGRATION_KEY, autoMigration, codexPick } from "./autoMode";
 import { handoffs as handoffsReduce, opensPane, tabsReduce, type AgentTab, type Handoff } from "./browserHandoff";
+import { dialogs as dialogsReduce, type DialogEvent, type PageDialog } from "./browserDialog";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -382,8 +383,11 @@ export function removeAgent(id: string) {
   pump();
 }
 
+/** A handoff, or a dialog of the chat's page, waits for the user. */
+const asksInBrowser = (id: string) => browserUi.handoffs.some((h) => h.chatId === id) || browserUi.dialogs.some((d) => d.chatId === id);
+
 export function threadStatus(c: Chat): "waiting" | "running" | "queued" | "failed" | "done" | "idle" {
-  if (c.items.some((i) => i.role === "approval" && i.state === "pending") || browserUi.handoffs.some((h) => h.chatId === c.id)) return "waiting";
+  if (c.items.some((i) => i.role === "approval" && i.state === "pending") || asksInBrowser(c.id)) return "waiting";
   if (busy(c.id)) return "running";
   if (c.pending !== undefined) return "queued";
   const last = [...c.items].reverse().find((i) => i.role !== "memory" && i.role !== "board" && i.role !== "card" && i.role !== "approval");
@@ -396,7 +400,7 @@ export type Mood = "idle" | "working" | "waiting" | "error";
 /** How the agent is doing, for its mascot: working beats waiting beats a failed last thread. */
 export function agentMood(agentId: string, list: Chat[] = chats): Mood {
   const own = list.filter((c) => c.agentId === agentId && !c.groupId && !c.archived);
-  const asking = new Set([...waitingChats(own), ...own.filter((c) => browserUi.handoffs.some((h) => h.chatId === c.id)).map((c) => c.id)]);
+  const asking = new Set([...waitingChats(own), ...own.filter((c) => asksInBrowser(c.id)).map((c) => c.id)]);
   if (own.some((c) => running.has(c.id) && !asking.has(c.id))) return "working";
   if (asking.size || own.some((c) => c.pending !== undefined)) return "waiting";
   const last = own.reduce<Chat | null>((m, c) => (!m || c.updated > m.updated ? c : m), null);
@@ -690,6 +694,7 @@ export function startApprovals() {
   // questions open before a reload show as stopped; tell the CLI so too
   void invoke("approval_reset").catch(() => {}).finally(resetDone);
   loadBrowserTabs();
+  loadBrowserDialogs();
   const offs = [
     ...browserEvents(),
     listen<ApprovalEvent>("approval-request", ({ payload: e }) => {
@@ -724,6 +729,8 @@ export function startApprovals() {
 type BrowserUi = {
   /** Open handoffs: the agent waits for the user in the browser. They are not kept over a reload. */
   handoffs: Handoff[];
+  /** Dialogs of pages (also of the user's own tab) that wait for the user's answer. */
+  dialogs: PageDialog[];
   tabs: AgentTab[];
   /** Chats whose pane is open beside the thread. */
   open: ReadonlySet<string>;
@@ -740,7 +747,7 @@ type BrowserUi = {
   /** Chats that used the browser (first page) or asked for a handoff while not on screen: the list says so. */
   attention: ReadonlySet<string>;
 };
-let browserUi: BrowserUi = { handoffs: [], tabs: [], open: new Set(), closed: new Set(), screen: null, viewing: null, covers: false, blocked: new Set(), attention: new Set() };
+let browserUi: BrowserUi = { handoffs: [], dialogs: [], tabs: [], open: new Set(), closed: new Set(), screen: null, viewing: null, covers: false, blocked: new Set(), attention: new Set() };
 const browserSubs = new Set<() => void>();
 
 /** `agentsToo`: the change shows in the agents' views too (a waiting handoff, a mark). Nothing here is stored. */
@@ -820,6 +827,21 @@ export function loadBrowserTabs() {
   }, () => {}).finally(() => { if (goneWhileLoading === gone) goneWhileLoading = null; });
 }
 
+/** Dialogs that closed while the list was being loaded. */
+let endedWhileLoading: number[] | null = null;
+
+/** The pages' dialogs that wait, listed again from the backend (after a reload). */
+export function loadBrowserDialogs() {
+  const ended: number[] = (endedWhileLoading = []);
+  void invoke<PageDialog[] | null>("browser_dialogs").then((list) => setDialogs({ type: "list", list: list ?? [], ended }), () => {})
+    .finally(() => { if (endedWhileLoading === ended) endedWhileLoading = null; });
+}
+
+function setDialogs(e: DialogEvent) {
+  const next = dialogsReduce(browserUi.dialogs, e);
+  if (next !== browserUi.dialogs) setBrowserUi({ dialogs: next }, true);
+}
+
 const shownNow = (id: string) => browserUi.screen === id || browserUi.viewing === id;
 
 function browserEvents() {
@@ -846,6 +868,18 @@ function browserEvents() {
       const next = handoffsReduce(browserUi.handoffs, { type: "closed", request: e.request });
       if (next !== browserUi.handoffs) setBrowserUi({ handoffs: next }, true);
     }),
+    on<PageDialog>("browser-dialog", (e) => {
+      setDialogs({ type: "open", dialog: e });
+      const chat = chats.find((c) => c.id === e.chatId);
+      // the user's own tab has no thread to mark; of dialogs in a row only the first calls
+      if (!chat || e.row > 1) return;
+      if (!shownNow(e.chatId)) setBrowserUi({ attention: new Set(browserUi.attention).add(e.chatId) }, true);
+      if (!document.hasFocus()) {
+        const who = agents.find((a) => a.id === chat.agentId)?.name ?? tr("agents.approvalChat");
+        void notify(tr("browser.dialogNotify", { name: who }), pageText(e.host));
+      }
+    }),
+    on<{ dialog: number }>("browser-dialog-closed", (e) => { endedWhileLoading?.push(e.dialog); setDialogs({ type: "closed", dialog: e.dialog }); }),
     on<{ chatId: string; url: string; title: string }>("browser-page", (e) => {
       const first = !browserUi.tabs.some((t) => t.chatId === e.chatId);
       tabs({ type: "page", ...e });
@@ -861,7 +895,7 @@ function browserEvents() {
       }
     }),
     on<{ chatId: string; control: "agent" | "user" }>("browser-control", (e) => tabs({ type: "control", ...e })),
-    on<{ chatId: string }>("browser-gone", (e) => { goneWhileLoading?.add(e.chatId); tabs({ type: "gone", ...e }); }),
+    on<{ chatId: string }>("browser-gone", (e) => { goneWhileLoading?.add(e.chatId); tabs({ type: "gone", ...e }); setDialogs({ type: "gone", chatId: e.chatId }); }),
   ];
 }
 

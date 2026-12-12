@@ -49,10 +49,14 @@
 
 /* thread */
 .tm-scroll { gap: 14px; }
+/* a long thread scrolls: its lines never shrink to fit (those that hide their overflow would be cut) */
+.tm-scroll > :not(.ac-empty) { flex: none; }
 .tm-user { margin-top: 8px; }
 .tm-reply { gap: 6px; }
 .tm-who { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; color: color-mix(in srgb, var(--tm-c) 72%, var(--text)); }
 .tm-line { align-self: flex-start; }
+/* tools and answered approvals in a row read as one block */
+.tm-scroll > :is(.ac-tools, .tm-approval:has(> .apv-done)) + :is(.ac-tools, .tm-approval:has(> .apv-done)) { margin-top: -7px; }
 .tm-handoff { align-self: flex-start; display: flex; align-items: center; gap: 7px; max-width: min(760px, 100%); margin-left: 30px; padding: 5px 12px; border-radius: 99px;
   font-size: 12px; text-align: left; color: var(--text-dim); background: color-mix(in srgb, var(--text) 4%, transparent); cursor: pointer;
   transition: background-color .12s ease; }
@@ -69,7 +73,7 @@
 .tm-asks { font-size: 12px; font-weight: 600; color: color-mix(in srgb, var(--tm-c) 72%, var(--text)); }
 .tm-working { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
 .tm-working .ac-thinking { margin-left: 0; padding: 0; }
-.tm-working.waiting { padding-left: 26px; color: var(--text-faint); }
+.tm-working.waiting { padding-left: 30px; color: var(--text-faint); }
 
 /* chips */
 .tm-chip { display: inline-block; padding: 0 6px; margin: 0 1px; border-radius: 6px; font-weight: 600; line-height: 1.45;

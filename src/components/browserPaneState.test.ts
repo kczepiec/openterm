@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   InputQueue, Presses, clickCount, createWatchChain, initialTab, inputText, isEscapeHatch, isNoBrowser, keyInput, keyUpOf, modifiers, pasteText,
-  tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type PaneInput, type Tab,
+  tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type PaneInput, type Tab, copyKey, screenshotLines
 } from "./browserPaneState";
 
 const PAGE = { width: 1280, height: 800 };
@@ -230,6 +230,7 @@ describe("watch chain", () => {
 describe("isNoBrowser", () => {
   it("recognises the missing-browser error", () => {
     expect(isNoBrowser("No Chromium browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium to use the OpenTerm browser.")).toBe(true);
+    expect(isNoBrowser("The built-in browser is not available on this system.")).toBe(true);
     expect(isNoBrowser("something else")).toBe(false);
   });
 });
@@ -384,5 +385,35 @@ describe("tab state", () => {
   });
   it("a failed answer after a frame does not hide the picture", () => {
     expect(run(initialTab(), { type: "start" }, { type: "frame" }, { type: "failed", attempt: 1, noBrowser: false }).phase).toBe("live");
+  });
+});
+
+describe("copy and cut", () => {
+  const ev = (key: string, more = {}) => ({ key, code: `Key${key.toUpperCase()}`, altKey: false, ctrlKey: false, metaKey: true, shiftKey: false, repeat: false, ...more });
+  it("are the user's own Cmd+C and Cmd+X on a Mac, pressed once", () => {
+    expect(copyKey(ev("c"), true)).toEqual({ kind: "copy", cut: false });
+    expect(copyKey(ev("x"), true)).toEqual({ kind: "copy", cut: true });
+    for (const other of [ev("v"), ev("c", { shiftKey: true }), ev("c", { altKey: true }), ev("c", { ctrlKey: true }), ev("c", { metaKey: false }), ev("c", { repeat: true })]) expect(copyKey(other, true)).toBeNull();
+    expect(copyKey(ev("c"), false)).toBeNull();
+  });
+  it("wait for the keys before them, so the selection is the one the user made", async () => {
+    const sent: string[] = [];
+    const q = new InputQueue(async (i) => { sent.push(i.kind); await Promise.resolve(); });
+    q.push({ kind: "key", type: "keyDown", key: "ArrowRight", code: "ArrowRight", modifiers: 8 });
+    q.push({ kind: "copy", cut: false });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sent).toEqual(["key", "copy"]);
+  });
+});
+
+describe("what removing the screenshots did", () => {
+  const none = { removed: 0, unsure: 0, busy: 0, failed: 0 };
+  it("says what was removed, and names every reason a conversation was left", () => {
+    expect(screenshotLines({ ...none, removed: 3 })).toEqual([["browser.shotsRemoved", 3]]);
+    expect(screenshotLines({ removed: 1, unsure: 2, busy: 1, failed: 4 })).toEqual([["browser.shotsRemoved", 1], ["browser.shotsUnsure", 2], ["browser.shotsBusy", 1], ["browser.shotsFailed", 4]]);
+  });
+  it("says so when there was nothing to remove", () => {
+    expect(screenshotLines(none)).toEqual([["browser.shotsNone", 0]]);
+    expect(screenshotLines({ ...none, busy: 1 })).toEqual([["browser.shotsBusy", 1]]);
   });
 });

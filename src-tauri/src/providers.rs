@@ -142,6 +142,11 @@ fn config_dir(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
     Ok(base_dir(app)?.join("providers").join(id))
 }
 
+/// The config folders of the Claude accounts.
+pub(crate) fn claude_dirs(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
+    load(app).accounts.iter().filter(|e| e.kind == Kind::Claude).map(|e| config_dir(app, &e.id)).collect()
+}
+
 /// Reads the store; the first version saved a bare list of Claude accounts.
 fn parse_store(s: &str) -> Store {
     if s.trim_start().starts_with('[') {
@@ -973,6 +978,11 @@ pub(crate) async fn run_turn(
         Some(c) => cmd.current_dir(c),
         None => cmd.current_dir(dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))),
     };
+    // declared before the child, so the conversation is free only once the CLI is gone
+    let mut turn = match acc.kind {
+        Kind::Claude => Some(crate::transcripts::Turn::begin(app, session.as_deref()).await?),
+        Kind::Codex => None,
+    };
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     // the prompt goes through stdin, so its length and contents never touch argv
     if let Some(mut stdin) = child.stdin.take() {
@@ -991,6 +1001,7 @@ pub(crate) async fn run_turn(
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
+                    if let Some(turn) = &mut turn { turn.saw(&l).await; }
                     let events = match acc.kind { Kind::Claude => parse_claude(&l), Kind::Codex => parse_codex(&l, &mut last) };
                     for ev in events {
                         if let AgentEvent::Usage { usage } = &ev { record_usage(app, &acc.id, usage); }
@@ -1176,7 +1187,7 @@ mod tests {
             }
         }
         // a plain agent turn does get them
-        assert!(crate::board_mcp::browser_offered(&board_run(b(), None, false, browser_turn(Kind::Claude, false, "default"))));
+        assert_eq!(crate::board_mcp::browser_offered(&board_run(b(), None, false, browser_turn(Kind::Claude, false, "default"))), crate::browser::AVAILABLE);
         // a judgement turn, a Codex turn and a plan turn do not
         assert!(!browser_turn(Kind::Claude, true, "default") && !browser_turn(Kind::Codex, false, "default") && !browser_turn(Kind::Claude, false, "plan"));
     }

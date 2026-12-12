@@ -52,7 +52,10 @@ export type MouseInput = { kind: "mouse"; type: "mouseMoved" | "mousePressed" | 
 export type WheelInput = { kind: "wheel"; x: number; y: number; dx: number; dy: number };
 export type KeyInput = { kind: "key"; type: "keyDown" | "keyUp"; key: string; code: string; text?: string; modifiers: number };
 export type TextInput = { kind: "text"; text: string };
-export type PaneInput = MouseInput | WheelInput | KeyInput | TextInput;
+/** Not an input of the page: the pane copies its selection (`browser_copy`). It waits in the same line, so
+ *  the keys that made the selection come first. */
+export type CopyInput = { kind: "copy"; cut: boolean };
+export type PaneInput = MouseInput | WheelInput | KeyInput | TextInput | CopyInput;
 
 export const buttonName = (n: number): "left" | "middle" | "right" | null => (n === 0 ? "left" : n === 1 ? "middle" : n === 2 ? "right" : null);
 
@@ -100,6 +103,13 @@ export function keyInput(type: "keyDown" | "keyUp", e: KeyLike, mac = false): Ke
   const out: KeyInput = { kind: "key", type, key: e.key, code: e.code, modifiers: mods };
   if (typed && type === "keyDown") out.text = e.key;
   return out;
+}
+
+/** Cmd+C and Cmd+X on a Mac: OpenTerm copies the page's selection, and the page does not see the key. */
+export function copyKey(e: KeyLike & { repeat: boolean }, mac: boolean): CopyInput | null {
+  if (!mac || !e.metaKey || e.altKey || e.ctrlKey || e.shiftKey || e.repeat) return null;
+  const key = e.key.toLowerCase();
+  return key === "c" || key === "x" ? { kind: "copy", cut: key === "x" } : null;
 }
 
 /** The keyUp that matches a keyDown sent earlier. */
@@ -328,5 +338,16 @@ export function tabReduce(s: Tab, e: TabEvent): Tab {
   }
 }
 
-/** True for the backend's "no browser installed" error. */
-export const isNoBrowser = (err: unknown): boolean => String(err).startsWith("No Chromium browser found");
+/** True for the backend's errors "no browser installed" and "not available on this system": trying again is no use. */
+export const isNoBrowser = (err: unknown): boolean => /^(No Chromium browser found|The built-in browser is not available)/.test(String(err));
+
+/** What removing the screenshots from the conversations did (src-tauri/src/transcripts.rs). `removed`
+ *  counts screenshots; the others count conversations that were left, each for its own reason. */
+export interface ScreenshotReport { removed: number; unsure: number; busy: number; failed: number }
+
+/** The lines that tell the user what happened: a text key and its count. */
+export function screenshotLines(r: ScreenshotReport): [string, number][] {
+  const lines: [string, number][] = [["browser.shotsRemoved", r.removed], ["browser.shotsUnsure", r.unsure], ["browser.shotsBusy", r.busy], ["browser.shotsFailed", r.failed]];
+  const said = lines.filter(([, n]) => n > 0);
+  return said.length ? said : [["browser.shotsNone", 0]];
+}

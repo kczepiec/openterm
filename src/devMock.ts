@@ -276,6 +276,20 @@ function mockHandoff(reason = "Log in to the shop, then press Done.", at?: strin
   return request;
 }
 
+/** Preview only: a page's dialog as browser_dialog.rs sends it. */
+type MockDialog = { chatId: string; dialog: number; kind: string; host: string; text: string; cut: boolean; preset: string; row: number };
+const mockDialogs = new Map<string, MockDialog>();
+let mockDialogNo = 0;
+function mockDialog(kind = "confirm", text = "Delete this order?\nThis cannot be undone.", more: Partial<MockDialog> = {}) {
+  const chatId = more.chatId ?? agentChat()?.id;
+  if (!chatId) return "no agent chat";
+  if (!mockBrowser.has(chatId)) mockBrowserOpen(chatId);
+  const d = { chatId, dialog: ++mockDialogNo, kind, host: "accounts.shop.example", text, cut: false, preset: "", row: 1, ...more };
+  mockDialogs.set(chatId, d);
+  void emit("browser-dialog", d);
+  return d.dialog;
+}
+
 /** Preview only: a browser question as board_mcp.rs sends it, with the page context of task 5b. */
 function mockBrowserApproval(kind: "click" | "navigate" | "long" = "click") {
   const chat = agentChat();
@@ -301,7 +315,7 @@ export function installDevMock() {
   (window as unknown as { __agentPropose: typeof mockAgentPropose }).__agentPropose = mockAgentPropose;
   (window as unknown as { __approval: typeof mockApproval }).__approval = mockApproval;
   (window as unknown as { __teamAsk: typeof mockTeamAsk }).__teamAsk = mockTeamAsk;
-  Object.assign(window, { __browserHandoff: mockHandoff, __browserApproval: mockBrowserApproval, __browserPage: () => { const c = agentChat(); if (c) mockBrowserOpen(c.id); return !!c; }, __browserLog: browserLog });
+  Object.assign(window, { __browserHandoff: mockHandoff, __browserApproval: mockBrowserApproval, __browserDialog: mockDialog, __browserPage: () => { const c = agentChat(); if (c) mockBrowserOpen(c.id); return !!c; }, __browserLog: browserLog });
   // ?shot: skip onboarding so a fresh headless browser lands on the main view (README screenshots)
   if (location.search.includes("shot")) localStorage.setItem("openterm.onboarded", "true");
   mockWindows("main");
@@ -470,6 +484,9 @@ case "providers_list": return [
         if (a.chatId !== "user" && mockBrowser.get(a.chatId as string) !== "user") throw "The agent holds the browser.";
         return null;
       }
+      case "browser_copy":
+        browserLog.push(`copy ${a.chatId}${a.cut ? " cut" : ""}`);
+        return localStorage.getItem("openterm.mock.copy") ?? "all";
       case "browser_control": {
         browserLog.push(`control ${a.chatId} ${a.control}`);
         if (a.chatId === "user") throw "The user's own browser always stays with the user.";
@@ -489,12 +506,26 @@ case "providers_list": return [
         void emit("browser-handoff-closed", { request: a.request, chatId: chat ?? "" });
         return null;
       }
+      case "browser_dialogs": return [...mockDialogs.values()];
+      case "browser_dialog_answer": {
+        // only the choice is logged, never what was typed
+        browserLog.push(`dialog ${a.dialog} ${a.answer}${a.text === undefined ? "" : " with text"}`);
+        const d = mockDialogs.get(a.chatId as string);
+        if (d?.dialog !== a.dialog) throw "This dialog is already closed.";
+        mockDialogs.delete(a.chatId as string);
+        void emit("browser-dialog-closed", { chatId: a.chatId, dialog: a.dialog });
+        if (a.answer === "close") { mockBrowser.delete(a.chatId as string); void emit("browser-gone", { chatId: a.chatId }); }
+        return null;
+      }
       case "browser_tabs": return [...mockBrowser].filter(([c]) => c !== "user").map(([chatId, control]) => ({ chatId, control, ...loginPage }));
       case "browser_info": return localStorage.getItem("openterm.mock.browser") === "none" ? null : localStorage.getItem("openterm.mock.browser") ?? "chrome";
       case "browser_clear_data":
         browserLog.push("clear_data");
         if (localStorage.getItem("openterm.mock.clearFail")) throw "Could not delete the browser data: Directory not empty";
         return null;
+      case "browser_screenshots_remove":
+        browserLog.push(`screenshots ${a.apply ? "remove" : "count"}`);
+        return JSON.parse(localStorage.getItem("openterm.mock.screenshots") ?? '{"removed":12,"unsure":0,"busy":0,"failed":0}');
       case "team_reset": mockTeamAsks.clear(); return null;
       case "team_reply": mockTeamAsks.delete(a.request as string); return null;
       case "agent_run": return a.teamRole ? mockTeamRun(a) : /\b(question|pytani)/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockAskRun(a) : /\bagent/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockPlainRun(a) : null;

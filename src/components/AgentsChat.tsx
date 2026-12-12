@@ -10,7 +10,9 @@ import { sendChat, stopChat, useBrowserUi, type Agent, type Chat, type ChatItem,
 import { stageLine } from "./flowState";
 import { AgentProposalBox, CardBox, PinnedCards } from "./BoardChat";
 import { ApprovalBox } from "./ApprovalBox";
+import { DialogNotice } from "./DialogBox";
 import { HandoffBox } from "./HandoffBox";
+import { toolLine } from "./toolLine";
 
 export const MODES: { id: PermissionMode; label: string }[] = [
   { id: "auto", label: "agents.auto" },
@@ -25,16 +27,6 @@ export const MODELS: Record<string, string[]> = {
   claude: ["fable", "opus", "sonnet", "haiku"],
   codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
 };
-
-/** "Bash, Bash, Read" reads as "Bash ×2 · Read". */
-function toolLine(names: string[]) {
-  const runs: { name: string; n: number }[] = [];
-  for (const n of names) {
-    const last = runs[runs.length - 1];
-    if (last?.name === n) last.n++; else runs.push({ name: n, n: 1 });
-  }
-  return runs.map((r) => (r.n > 1 ? `${r.name} ×${r.n}` : r.name)).join(" · ");
-}
 
 /** A flow run's stages in one quiet line, "Plan → Do (2/3) → Check", the running one marked. */
 function FlowLine({ item }: { item: FlowItem }) {
@@ -205,6 +197,8 @@ export function ThreadView({ chat, agent, busy, empty, pins = true, onOpenBrowse
   const t = useT();
   const ui = useBrowserUi();
   const handoffs = ui.handoffs.filter((h) => h.chatId === chat.id);
+  // a page's dialog is answered in the pane: while that is closed, the thread says so
+  const dialog = ui.open.has(chat.id) ? undefined : ui.dialogs.find((d) => d.chatId === chat.id);
   const [text, setText] = useState("");
   const [files, setFiles] = useState<string[]>([]);
   const [fileError, setFileError] = useState("");
@@ -244,7 +238,7 @@ export function ThreadView({ chat, agent, busy, empty, pins = true, onOpenBrowse
     return () => { dead = true; off?.(); };
   }, []);
 
-  const count = chat.items.length + handoffs.length;
+  const count = chat.items.length + handoffs.length + (dialog ? 1 : 0);
   useEffect(() => { scroller.current?.scrollTo({ top: scroller.current.scrollHeight }); }, [count, chat.id]);
   useEffect(() => { area.current?.focus(); }, [chat.id]);
 
@@ -274,7 +268,7 @@ export function ThreadView({ chat, agent, busy, empty, pins = true, onOpenBrowse
                         : <div key={j} className="ac-msg agent"><Message text={it.text} /></div>)
                       : it.role === "flow" ? <FlowLine key={j} item={it} />
                       : it.role === "step" ? <StepItem key={j} name={it.name} text={it.text} ok={it.ok} />
-                      : it.role === "tools" ? <div key={j} className="ac-tools"><Wrench size={11} /> {toolLine(it.names)}</div>
+                      : it.role === "tools" ? <div key={j} className="ac-tools"><Wrench size={12} /><span>{toolLine(it.names)}</span></div>
                       : it.role === "memory" ? <div key={j} className="ac-memory"><Brain size={12} /> {t("agents.remembered")}: {it.text}</div>
                       : it.role === "board" ? <div key={j} className="ac-memory"><SquareKanban size={12} /> {t("board.note")}: {it.text}</div>
                       : it.role === "card" ? <CardBox key={j} item={it} chatId={chat.id} index={it.at ?? -1} />
@@ -287,6 +281,7 @@ export function ThreadView({ chat, agent, busy, empty, pins = true, onOpenBrowse
               </div>
             ))}
         {handoffs.map((h) => <HandoffBox key={h.request} item={h} paneOpen={ui.open.has(chat.id)} onOpenBrowser={onOpenBrowser} />)}
+        {dialog && <DialogNotice item={dialog} onOpenBrowser={onOpenBrowser} />}
       </div>
 
       <div className={`ac-compose${dropping ? " drop" : ""}`} ref={box}>

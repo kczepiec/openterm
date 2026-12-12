@@ -6,20 +6,31 @@ use crate::cdp::{Cdp, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
+#[cfg(unix)]
 use tokio::net::unix::pipe;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+#[cfg(unix)]
+use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, Mutex};
 
+/// Whether the built-in browser works on this system. Elsewhere the crate compiles without it: agents are
+/// offered no browser tools, and the Browser view says that it is not available.
+pub const AVAILABLE: bool = cfg!(target_os = "macos");
+const NOT_HERE: &str = "The built-in browser is not available on this system.";
 const NO_BROWSER: &str = "No Chromium browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium to use the OpenTerm browser.";
 const IN_USE: &str = "The browser profile is in use by another OpenTerm or the browser failed to start.";
 const FIRST_REPLY: Duration = Duration::from_secs(10);
+/// How long the browser may take to quit by itself before it is killed.
+const QUIT_WAIT: Duration = Duration::from_secs(3);
 /// How long a new window may stay blank before it is closed. A link that opens a window
 /// reports its address a moment after the window appears.
 const POPUP_WAIT: Duration = Duration::from_secs(5);
@@ -250,6 +261,7 @@ impl BrowserState {
 
 /// Kills the browser and everything it started. The browser leads its own process group.
 pub(crate) fn kill(child: &mut Child) {
+    #[cfg(unix)]
     if let Some(pid) = child.id() {
         unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
     }
@@ -268,18 +280,49 @@ pub fn set_control(app: &AppHandle, chat_id: &str, control: Control) {
     app.state::<BrowserState>().set_control(chat_id, control);
 }
 
-/// Called when OpenTerm exits.
-pub fn shutdown(app: &AppHandle) {
-    let state = app.state::<BrowserState>();
-    state.closing.store(true, Ordering::SeqCst);
-    let mut inner = state.inner.lock().unwrap();
-    inner.cdp = None;
-    inner.tabs.clear();
-    if let Some(mut child) = inner.child.take() {
-        kill(&mut child);
+/// Asks the browser to quit and waits until it and every process it started are gone. Only then is
+/// what it saves with a delay, such as the cookies of a login made just before, on the disk. What has
+/// not quit in `QUIT_WAIT` is killed.
+pub(crate) async fn quit(cdp: Option<Cdp>, child: &mut Child) {
+    if let Some(cdp) = cdp {
+        drop(cdp.start("Browser.close", json!({}), None));
+    }
+    #[cfg(unix)]
+    let group = child.id().map(|pid| pid as i32);
+    let gone = async {
+        let _ = child.wait().await;
+        #[cfg(unix)]
+        while group.is_some_and(|group| unsafe { libc::killpg(group, 0) } == 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    if tokio::time::timeout(QUIT_WAIT, gone).await.is_err() {
+        #[cfg(unix)]
+        if let Some(group) = group {
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        kill_and_wait(child).await;
     }
 }
 
+/// Called when OpenTerm exits, also for the restart after an update. Waits until the browser is gone.
+pub fn shutdown(app: &AppHandle) {
+    tauri::async_runtime::block_on(shutdown_with(&app.state::<BrowserState>()));
+}
+
+async fn shutdown_with(state: &BrowserState) {
+    state.closing.store(true, Ordering::SeqCst);
+    let (cdp, child) = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.tabs.clear();
+        (inner.cdp.take(), inner.child.take())
+    };
+    if let Some(mut child) = child {
+        quit(cdp, &mut child).await;
+    }
+}
+
+#[cfg(unix)]
 fn cloexec(fd: RawFd) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
@@ -287,6 +330,7 @@ fn cloexec(fd: RawFd) {
     }
 }
 
+#[cfg(unix)]
 fn nonblocking(fd: RawFd) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -295,6 +339,7 @@ fn nonblocking(fd: RawFd) {
 }
 
 /// A pipe with close-on-exec set on both ends: (read, write).
+#[cfg(unix)]
 fn make_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as RawFd; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -308,6 +353,7 @@ fn make_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 /// Runs `program` with one pipe it reads on fd 3 and one it writes on fd 4. Only the
 /// child holds those ends; ours are close-on-exec, so no other process we start can
 /// inherit control of the program, and we see EOF when it dies.
+#[cfg(unix)]
 fn launch(program: &Path, args: &[String]) -> std::io::Result<(Child, pipe::Sender, pipe::Receiver)> {
     let (child_reads, we_write) = make_pipe()?;
     let (we_read, child_writes) = make_pipe()?;
@@ -337,6 +383,12 @@ fn launch(program: &Path, args: &[String]) -> std::io::Result<(Child, pipe::Send
     Ok((child, tx, rx))
 }
 
+/// Never reached: without `AVAILABLE` nothing is started.
+#[cfg(not(unix))]
+fn launch(_program: &Path, _args: &[String]) -> std::io::Result<(Child, tokio::io::Empty, tokio::io::Empty)> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 pub struct Running {
     pub cdp: Cdp,
     pub child: Child,
@@ -357,12 +409,14 @@ pub async fn spawn(installed: &Installed, profile: &Path) -> Result<Running, Str
     }
 }
 
-/// Settings every browser gets right after it starts.
-async fn configure(cdp: &Cdp) -> Result<(), String> {
+/// Settings every browser gets right after it starts. Returns the blank page it starts with.
+async fn configure(cdp: &Cdp) -> Result<Option<String>, String> {
     cdp.call("Browser.setDownloadBehavior", json!({"behavior": "deny"}), None).await?;
     // Target events let the pump follow popups and notice closed tabs.
     cdp.call("Target.setDiscoverTargets", json!({"discover": true}), None).await?;
-    Ok(())
+    let targets = cdp.call("Target.getTargets", json!({}), None).await?;
+    let blank = targets["targetInfos"].as_array().and_then(|all| all.iter().find(|t| t["type"] == "page")).and_then(|t| t["targetId"].as_str());
+    Ok(blank.map(String::from))
 }
 
 /// What to do with a window opened by one of our tabs, from its current address.
@@ -399,8 +453,9 @@ fn pump(state: &BrowserState, cdp: Cdp, mut events: mpsc::UnboundedReceiver<Even
             tokio::select! {
                 event = events.recv() => {
                     let Some(event) = event else { break };
-                    // Pictures are many and big, and nobody waits for one.
-                    if event.method != "Page.screencastFrame" {
+                    // Pictures are many and big, and nobody waits for one. The end of a dialog carries
+                    // what the user typed into it.
+                    if !matches!(event.method.as_str(), "Page.screencastFrame" | "Page.javascriptDialogClosed") {
                         let _ = pages.send(event.clone());
                     }
                     // Before `handle`, which forgets a closed tab this still has to name; the page
@@ -435,14 +490,14 @@ fn close_target(cdp: &Cdp, target: String) {
 
 fn handle(cdp: &Cdp, inner: &StdMutex<Inner>, waiting: &mut HashMap<String, String>, event: Event) {
     match event.method.as_str() {
-        // Pages never wait on a dialog: it is dismissed, and the pane passes on what it said. "Leave
-        // this page?" gets a yes: a no would keep a page with unsaved text in its tab for good.
+        // A page's dialog waits for the user (`browser_dialog`). Two do not: "leave this page?" gets a
+        // yes, as a no would keep a page with unsaved text in its tab for good; and a dialog of a page
+        // nobody can see is dismissed.
         "Page.javascriptDialogOpening" => {
-            let cdp = cdp.clone();
-            tokio::spawn(async move {
-                let accept = event.params["type"] == "beforeunload";
-                let _ = cdp.call("Page.handleJavaScriptDialog", json!({"accept": accept}), event.session.as_deref()).await;
-            });
+            let leaving = event.params["type"] == "beforeunload";
+            if leaving || !inner.lock().unwrap().tabs.values().any(|t| Some(t.session.as_str()) == event.session.as_deref()) {
+                drop(cdp.start("Page.handleJavaScriptDialog", json!({"accept": leaving}), event.session.as_deref()));
+            }
         }
         "Target.targetCreated" | "Target.targetInfoChanged" => {
             let info = &event.params["targetInfo"];
@@ -527,21 +582,20 @@ fn handle(cdp: &Cdp, inner: &StdMutex<Inner>, waiting: &mut HashMap<String, Stri
 }
 
 /// Returns the running browser, replacing it when there is none or it died or lost its
-/// pipe. The old process is killed and gone before the new one starts, because it holds the
+/// pipe. The old process has quit or is killed, and gone, before the new one starts, because it holds the
 /// profile lock. Call with the gate held.
 pub(crate) async fn restart(state: &BrowserState, installed: &Installed, profile: &Path) -> Result<Cdp, String> {
     if let Some(cdp) = state.alive() {
         return Ok(cdp);
     }
-    let (old, gone, sessions) = {
+    let (cdp, old, gone, sessions) = {
         let mut inner = state.inner.lock().unwrap();
-        inner.cdp = None;
         // Tabs of the old browser are gone with it.
         let (gone, sessions): (Vec<String>, Vec<String>) = inner.tabs.drain().map(|(chat, tab)| (chat, tab.session)).unzip();
-        (inner.child.take(), gone, sessions)
+        (inner.cdp.take(), inner.child.take(), gone, sessions)
     };
     if let Some(mut old) = old {
-        kill_and_wait(&mut old).await;
+        quit(cdp, &mut old).await;
     }
     state.pane.forget_tabs(sessions);
     state.pane.gone(gone);
@@ -549,9 +603,12 @@ pub(crate) async fn restart(state: &BrowserState, installed: &Installed, profile
         return Err("OpenTerm is closing.".into());
     }
     let mut running = spawn(installed, profile).await?;
-    if let Err(e) = configure(&running.cdp).await {
-        kill_and_wait(&mut running.child).await;
-        return Err(e);
+    match configure(&running.cdp).await {
+        Ok(home) => state.pane.focus.set_home(home),
+        Err(e) => {
+            kill_and_wait(&mut running.child).await;
+            return Err(e);
+        }
     }
     pump(state, running.cdp.clone(), running.events);
     let mut inner = state.inner.lock().unwrap();
@@ -579,6 +636,9 @@ async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, Stri
     if let Some(cdp) = state.alive() {
         return Ok(cdp);
     }
+    if !AVAILABLE {
+        return Err(NOT_HERE.into());
+    }
     let home = dirs::home_dir().unwrap_or_default();
     let installed = find_browser(&home, |p| p.exists()).ok_or(NO_BROWSER)?;
     let profile = profile_root(app)?.join(installed.vendor);
@@ -587,7 +647,8 @@ async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, Stri
 }
 
 async fn open_tab(cdp: &Cdp) -> Result<Tab, String> {
-    let target = cdp.call("Target.createTarget", json!({"url": "about:blank"}), None).await?["targetId"].as_str().ok_or("no target id")?.to_string();
+    // In the background: it rests until someone watches it or acts in it (`browser_focus`).
+    let target = cdp.call("Target.createTarget", json!({"url": "about:blank", "background": true}), None).await?["targetId"].as_str().ok_or("no target id")?.to_string();
     match attach(cdp, &target).await {
         Ok(session) => Ok(Tab { target, session, refs: HashMap::new() }),
         Err(e) => {
@@ -607,9 +668,6 @@ async fn attach(cdp: &Cdp, target: &str) -> Result<String, String> {
     let metrics = json!({"width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false});
     cdp.call("Emulation.setDeviceMetricsOverride", metrics, Some(&session)).await?;
     cdp.call("Page.setInterceptFileChooserDialog", json!({"enabled": true}), Some(&session)).await?;
-    // Headless shows only the newest tab: an older one is hidden, sends no picture and has no focus.
-    // With this every tab is visible and focused, for its page and for its picture.
-    cdp.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}), Some(&session)).await?;
     Ok(session)
 }
 
@@ -944,5 +1002,191 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(state.tab_ids("chat").is_some());
         assert!(gone.lock().unwrap().is_empty());
+    }
+
+    // --- quitting ---
+
+    /// A browser on a temp profile that is killed, and the profile removed, also when a test fails.
+    struct Quitting {
+        state: BrowserState,
+        installed: Installed,
+        profile: PathBuf,
+        pids: Vec<i32>,
+    }
+
+    impl Drop for Quitting {
+        fn drop(&mut self) {
+            for pid in &self.pids {
+                unsafe { libc::killpg(*pid, libc::SIGKILL) };
+            }
+            let _ = std::fs::remove_dir_all(&self.profile);
+        }
+    }
+
+    impl Quitting {
+        async fn new() -> Self {
+            let (state, installed, profile) = restart_fixture().await;
+            Quitting { state, installed, profile, pids: vec![] }
+        }
+
+        /// A running browser with a tab on `url`, fully loaded.
+        async fn open(&mut self, url: &str) -> (Cdp, String) {
+            let cdp = restart(&self.state, &self.installed, &self.profile).await.unwrap();
+            self.pids.push(self.state.inner.lock().unwrap().child.as_ref().unwrap().id().unwrap() as i32);
+            let (cdp, session) = tab_on(&self.state, cdp, "chat").await.unwrap();
+            let mut pages = self.state.subscribe();
+            cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await.unwrap();
+            let loaded = async { while pages.recv().await.unwrap().method != "Page.loadEventFired" {} };
+            tokio::time::timeout(Duration::from_secs(10), loaded).await.expect("page did not load");
+            (cdp, session)
+        }
+
+        /// Whether any process of the last browser is left.
+        fn left(&self) -> bool {
+            group_alive(*self.pids.last().unwrap())
+        }
+    }
+
+    fn group_alive(pid: i32) -> bool {
+        unsafe { libc::killpg(pid, 0) == 0 }
+    }
+
+    /// A site that signs in whoever opens /login, and says on / whether the visitor is signed in.
+    async fn serve_login() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let cookie = if request.starts_with("GET /login") { "Set-Cookie: login=made-up; Max-Age=86400\r\n" } else { "" };
+                    let body = format!("<!doctype html><title>{}</title><textarea id=t></textarea>", if request.contains("login=made-up") { "in" } else { "out" });
+                    let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        site
+    }
+
+    async fn value(cdp: &Cdp, session: &str, expression: &str) -> Value {
+        cdp.call("Runtime.evaluate", json!({"expression": expression, "userGesture": true}), Some(session)).await.unwrap()["result"]["value"].clone()
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_login_made_just_before_openterm_exits_survives() {
+        let mut q = Quitting::new().await;
+        let site = serve_login().await;
+        q.open(&format!("{site}/login")).await;
+        let started = std::time::Instant::now();
+        shutdown_with(&q.state).await;
+        println!("exit took {:?}", started.elapsed());
+        assert!(!q.left(), "a browser process is left");
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert!(q.state.inner.lock().unwrap().child.is_none());
+        // the next start of OpenTerm
+        q.state = BrowserState::default();
+        let (cdp, session) = q.open(&site).await;
+        assert_eq!(value(&cdp, &session, "document.title").await, "in");
+    }
+
+    /// Opens a page that does `before`, exits, and returns how long that took.
+    async fn exit_with(before: &str) -> Duration {
+        let mut q = Quitting::new().await;
+        let site = serve_login().await;
+        let (cdp, session) = q.open(&format!("{site}/login")).await;
+        // typed text makes the page count as used, which a "leave site?" question needs
+        cdp.call("Runtime.evaluate", json!({"expression": "t.focus()", "userGesture": true}), Some(&session)).await.unwrap();
+        for kind in ["keyDown", "keyUp"] {
+            cdp.call("Input.dispatchKeyEvent", json!({"type": kind, "key": "a", "code": "KeyA", "text": "a", "windowsVirtualKeyCode": 65}), Some(&session)).await.unwrap();
+        }
+        assert_eq!(value(&cdp, &session, "t.value").await, "a");
+        value(&cdp, &session, before).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        shutdown_with(&q.state).await;
+        let took = started.elapsed();
+        println!("{before}: exit took {took:?}");
+        assert!(!q.left(), "a browser process is left");
+        q.state = BrowserState::default();
+        let (cdp, session) = q.open(&site).await;
+        assert_eq!(value(&cdp, &session, "document.title").await, "in", "{before}: the login is lost");
+        took
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_an_open_dialog_or_a_leave_question_does_not_block_the_exit() {
+        for before in [
+            "setTimeout(() => alert('hello'), 0); 0",
+            "setTimeout(() => { while (confirm('again?') || true) {} }, 0); 0",
+            "addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = 'x' }); 0",
+        ] {
+            let took = exit_with(before).await;
+            assert!(took < Duration::from_secs(2), "{before}: took {took:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_browser_that_does_not_quit_is_killed_after_the_wait() {
+        let mut q = Quitting::new().await;
+        q.open("data:text/html,x").await;
+        unsafe { libc::kill(*q.pids.last().unwrap(), libc::SIGSTOP) };
+        let started = std::time::Instant::now();
+        shutdown_with(&q.state).await;
+        let took = started.elapsed();
+        assert!(took >= QUIT_WAIT && took < QUIT_WAIT + Duration::from_secs(1), "took {took:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!q.left(), "a browser process is left");
+    }
+
+    const CRASH_PROFILE: &str = "OPENTERM_TEST_CRASH_PROFILE";
+
+    /// Not a test of its own: the process `real_no_browser_stays_after_openterm_is_killed` kills.
+    #[tokio::test]
+    #[ignore]
+    async fn real_crash_helper() {
+        let Ok(profile) = std::env::var(CRASH_PROFILE) else { return };
+        let (state, installed, _unused) = restart_fixture().await;
+        let _ = std::fs::remove_dir_all(_unused);
+        let cdp = restart(&state, &installed, Path::new(&profile)).await.unwrap();
+        let pid = state.inner.lock().unwrap().child.as_ref().unwrap().id().unwrap();
+        let (cdp, session) = tab_on(&state, cdp, "chat").await.unwrap();
+        value(&cdp, &session, "setTimeout(() => alert('hello'), 0); 0").await;
+        std::fs::write(Path::new(&profile).join("pid"), pid.to_string()).unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_no_browser_stays_after_openterm_is_killed() {
+        let mut q = Quitting::new().await;
+        let mut openterm = Command::new(std::env::current_exe().unwrap())
+            .args(["browser::tests::real_crash_helper", "--exact", "--ignored"])
+            .env(CRASH_PROFILE, &q.profile)
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let file = q.profile.join("pid");
+        for _ in 0..200 {
+            if file.exists() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        q.pids.push(std::fs::read_to_string(&file).unwrap().parse().unwrap());
+        assert!(q.left());
+        openterm.kill().await.unwrap();
+        let started = std::time::Instant::now();
+        while q.left() && started.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("gone after {:?}", started.elapsed());
+        assert!(!q.left(), "a browser process is left");
     }
 }

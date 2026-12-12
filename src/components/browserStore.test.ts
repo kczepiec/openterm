@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const calls: { cmd: string; args: Record<string, unknown> }[] = [];
 let failDone: string | null = null;
 let tabsReply: unknown[] = [];
+let dialogsReply: unknown[] = [];
 const handlers = new Map<string, (p: unknown) => void>();
 vi.mock("@tauri-apps/api/core", () => ({
   Channel: class { onmessage = () => {}; },
@@ -11,6 +12,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     calls.push({ cmd, args });
     if (cmd === "browser_handoff_done" && failDone) return Promise.reject(failDone);
     if (cmd === "skills_list") return Promise.resolve([]);
+    if (cmd === "browser_dialogs") return Promise.resolve(dialogsReply);
     if (cmd === "browser_tabs") return Promise.resolve(tabsReply);
     return Promise.resolve(cmd === "agent_workspace" ? "" : null);
   },
@@ -33,7 +35,7 @@ const done = () => calls.filter((c) => c.cmd === "browser_handoff_done");
 let chatId = "";
 
 beforeEach(async () => {
-  calls.length = 0; failDone = null; tabsReply = [];
+  calls.length = 0; failDone = null; tabsReply = []; dialogsReply = [];
   const a = store.blankAgent("Ada", "/tmp", "#fff");
   store.saveAgent(a);
   chatId = store.mainThread(a.id);
@@ -87,6 +89,51 @@ describe("handoffs in the store", () => {
     fire("browser-handoff-closed", { request: "r5" });
     expect(seen).toHaveBeenCalled();
     off();
+  });
+});
+
+describe("page dialogs in the store", () => {
+  const open = (dialog: number, more = {}) => fire("browser-dialog", { chatId, dialog, kind: "confirm", host: "a.test", text: "Sure?", cut: false, preset: "", row: 1, ...more });
+  const waiting = () => store.getBrowserUi().dialogs.filter((d) => d.chatId === chatId).map((d) => d.dialog);
+  it("one that waits gives the same signs as a handoff, until it closes", () => {
+    store.setScreenChat(null);
+    const agent = store.getChat(chatId)!.agentId!;
+    const seen = vi.fn();
+    const off = store.subscribeAgents(seen);
+    open(101);
+    expect(waiting()).toEqual([101]);
+    expect(store.threadStatus(store.getChat(chatId)!)).toBe("waiting");
+    expect(store.agentMood(agent)).toBe("waiting");
+    expect(store.getBrowserUi().attention.has(chatId)).toBe(true);
+    expect(seen).toHaveBeenCalled();
+    fire("browser-dialog-closed", { chatId, dialog: 101 });
+    expect(waiting()).toEqual([]);
+    expect(store.threadStatus(store.getChat(chatId)!)).not.toBe("waiting");
+    off();
+  });
+  it("goes with its tab", () => {
+    open(102);
+    fire("browser-gone", { chatId });
+    expect(waiting()).toEqual([]);
+  });
+  it("the user's own page marks no agent", () => {
+    fire("browser-dialog", { chatId: "user", dialog: 103, kind: "alert", host: "a.test", text: "hi", cut: false, preset: "", row: 1 });
+    expect(store.getBrowserUi().dialogs.some((d) => d.chatId === "user")).toBe(true);
+    expect(store.getBrowserUi().attention.has("user")).toBe(false);
+    fire("browser-dialog-closed", { chatId: "user", dialog: 103 });
+  });
+  it("is found again after a reload, but not when it closed meanwhile", async () => {
+    const waits = (dialog: number) => ({ chatId, dialog, kind: "alert", host: "a.test", text: "hi", cut: false, preset: "", row: 1 });
+    dialogsReply = [waits(104)];
+    store.loadBrowserDialogs();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(waiting()).toEqual([104]);
+    fire("browser-dialog-closed", { chatId, dialog: 104 });
+    dialogsReply = [waits(105)];
+    store.loadBrowserDialogs();
+    fire("browser-dialog-closed", { chatId, dialog: 105 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(waiting()).toEqual([]);
   });
 });
 

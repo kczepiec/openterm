@@ -1,5 +1,8 @@
 mod cdp;
 mod browser;
+mod browser_copy;
+mod browser_dialog;
+mod browser_focus;
 mod browser_tools;
 mod browser_pane;
 mod agent_tasks;
@@ -24,6 +27,7 @@ mod pty;
 mod remote;
 mod secrets;
 mod ssh;
+mod transcripts;
 mod util;
 
 use tauri::{Emitter, Manager};
@@ -166,6 +170,9 @@ pub fn run() {
             board_mcp::approval_reply,
             board_mcp::approval_reset,
             board_mcp::browser_handoff_done,
+            browser_copy::browser_copy,
+            browser_dialog::browser_dialog_answer,
+            browser_dialog::browser_dialogs,
             browser_pane::browser_open,
             browser_pane::browser_watch,
             browser_pane::browser_frame_done,
@@ -173,6 +180,7 @@ pub fn run() {
             browser_pane::browser_control,
             browser_pane::browser_go,
             browser_pane::browser_clear_data,
+            transcripts::browser_screenshots_remove,
             browser_pane::browser_close,
             browser_pane::browser_info,
             browser_pane::browser_tabs,

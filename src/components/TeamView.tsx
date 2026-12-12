@@ -12,6 +12,7 @@ import { ApprovalBox } from "./ApprovalBox";
 import { AgentProposalBox, CardBox } from "./BoardChat";
 import { MentionChip, MentionText } from "./MentionText";
 import "./TeamView.css";
+import { toolLine } from "./toolLine";
 
 let defaultKind: string | undefined;
 let loadingKind: Promise<void> | null = null;
@@ -72,15 +73,6 @@ function blocks(items: ChatItem[]): Block[] {
     } else out.push({ kind: "item", item: it, at });
   }
   return out;
-}
-
-function toolLine(names: string[]) {
-  const runs: { name: string; n: number }[] = [];
-  for (const n of names) {
-    const last = runs[runs.length - 1];
-    if (last?.name === n) last.n++; else runs.push({ name: n, n: 1 });
-  }
-  return runs.map((r) => (r.n > 1 ? `${r.name} ×${r.n}` : r.name)).join(" · ");
 }
 
 type Props = { group: Group; agents: Agent[]; chats: Chat[]; isRunning: (id: string) => boolean; projects: string[]; editing: boolean;
@@ -227,11 +219,11 @@ function TeamThread({ chat, group, agents, busy, blocked }: { chat: Chat; group:
                   {b.texts.map((text, j) => <div key={j} className="ac-msg agent"><MentionText text={text} names={names} colorOf={colorOf} /></div>)}
                 </div>)
               : b.kind === "handoff" ? <Handoff key={i} from={b.from} to={b.to} task={b.task} nameOf={nameOf} colorOf={colorOf} />
-              : b.kind === "tools" ? <div key={i} className="ac-tools tm-line"><Wrench size={11} /> {toolLine(b.names)}</div>
+              : b.kind === "tools" ? <div key={i} className="ac-tools tm-line"><Wrench size={12} /><span>{toolLine(b.names)}</span></div>
               : <Other key={b.item.role === "approval" ? b.item.request : i} item={b.item} at={b.at} chatId={chat.id} asker={asker} nameOf={nameOf} colorOf={colorOf} />)}
         {busy && turns.running.map((id) => (
           <div key={id} className="tm-working" style={{ ["--tm-c" as string]: colorOf(id) }}>
-            {byId.get(id) && <AgentAvatar agent={byId.get(id)!} size={18} mood="working" />}
+            {byId.get(id) && <AgentAvatar agent={byId.get(id)!} size={22} mood="working" />}
             <span>{t("agents.teamWorking", { name: nameOf(id) })}</span>
             <span className="ac-thinking"><span /><span /><span /></span>
           </div>

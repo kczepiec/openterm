@@ -886,9 +886,9 @@ fn audit_input(tool: &str, input: &Value) -> Value {
     v
 }
 
-/// A refusal before any box: logged as denied (with the same redaction), and the agent is told why.
-fn refuse_unasked(app: &AppHandle, run: &BoardRun, tool: &str, input: &Value, why: String) -> String {
-    crate::approval::audit_append(app, crate::approval::AuditEntry {
+/// The audit entry of a question that was not put to the user: nothing the agent typed is in it.
+fn unasked_entry(run: &BoardRun, tool: &str, input: &Value, decision: &str, why: String) -> crate::approval::AuditEntry {
+    crate::approval::AuditEntry {
         at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         agent_id: run.agent_id.clone(),
         agent: run.agent_name.clone(),
@@ -896,11 +896,28 @@ fn refuse_unasked(app: &AppHandle, run: &BoardRun, tool: &str, input: &Value, wh
         tool: tool.to_string(),
         input: audit_input(tool, input),
         risk: crate::approval::classify(tool, input).level,
-        decision: "denied".into(),
-        reason: Some(why.clone()),
+        decision: decision.into(),
+        reason: Some(why),
         page: None,
-    });
+    }
+}
+
+/// A refusal before any box: logged as denied (with the same redaction), and the agent is told why.
+fn refuse_unasked(app: &AppHandle, run: &BoardRun, tool: &str, input: &Value, why: String) -> String {
+    crate::approval::audit_append(app, unasked_entry(run, tool, input, "denied", why.clone()));
     json!({ "behavior": "deny", "message": format!("Not asked: {why}") }).to_string()
+}
+
+/// Shows a question's box. The turn may have ended before it was emitted: that closing went out
+/// before the box existed, so it goes out again after it. False when the box could not be shown.
+fn announce_question(emit: &dyn Fn(&str, Value) -> bool, approvals: &Mutex<HashMap<String, Pending>>, request: &str, chat_id: &str, payload: Value) -> bool {
+    if !emit("approval-request", payload) {
+        return false;
+    }
+    if !approvals.lock().unwrap().contains_key(request) {
+        emit("approval-closed", json!({ "request": request, "chatId": chat_id }));
+    }
+    true
 }
 
 /// Records an open question, but only while its turn is still there. `runs` is held across the
@@ -945,12 +962,14 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     let st = app.state::<BoardMcpState>();
     // the turn may have ended meanwhile: then nobody is there to answer
     if !insert_question(&st.runs, &st.approvals, token, &request, Pending { token: token.into(), chat_id: run.chat_id.clone(), tool: tool.clone(), input: input.clone(), tx }) {
+        crate::approval::audit_append(app, unasked_entry(run, &tool, &input, "stopped", "The turn ended before the user was asked.".into()));
         return approve_answer("stopped", &input, None, &[]);
     }
-    let sent = app.emit("approval-request", json!({
+    let payload = json!({
         "request": request, "agentId": run.agent_id, "chatId": run.chat_id, "tool": tool, "input": input,
         "risk": risk, "suggest": suggest, "cwd": run.cwd, "browser": context.as_ref().map(crate::browser_tools::Context::event),
-    }));
+    });
+    let sent = announce_question(&|name: &str, v: Value| app.emit(name, v).is_ok(), &st.approvals, &request, &run.chat_id, payload);
     let browser_action = crate::approval::BROWSER_ACTIONS.contains(&tool.as_str()).then(|| tool.clone());
     let logged_reason = std::sync::Arc::new(Mutex::new(None::<String>));
     let mut log = {
@@ -973,10 +992,7 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
             });
         })
     };
-    let a = match sent {
-        Ok(()) => rx.await.unwrap_or_else(|_| Answer::stopped()),
-        Err(_) => Answer::stopped(),
-    };
+    let a = if sent { rx.await.unwrap_or_else(|_| Answer::stopped()) } else { Answer::stopped() };
     if ask {
         // a question is answered with the user's choices, never with a plain allow
         let stopped = a.decision == "stopped";
@@ -1557,6 +1573,38 @@ mod tests {
         assert_eq!(events.take(), ["browser-handoff-closed", "browser-handoff", "browser-handoff-closed"]);
         // a card that cannot be shown says so
         assert!(!announce_handoff(&|_: &str, _: Value| false, &map, "r3", "chat", "x"));
+    }
+
+    #[test]
+    fn a_question_closed_before_it_opened_is_closed_again_after_it() {
+        let approvals = Mutex::new(HashMap::new());
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let emit = |name: &str, _: Value| {
+            events.borrow_mut().push(name.to_string());
+            true
+        };
+        let pending = |token: &str| {
+            let (tx, _rx) = oneshot::channel();
+            Pending { token: token.into(), chat_id: "c".into(), tool: "x".into(), input: json!({}), tx }
+        };
+        // an ordinary question: it opens and nothing closes it
+        approvals.lock().unwrap().insert("r1".into(), pending("t"));
+        assert!(announce_question(&emit, &approvals, "r1", "c", json!({})));
+        assert_eq!(events.take(), ["approval-request"]);
+        // the turn ended before the box was emitted: its close went out first
+        assert!(announce_question(&emit, &approvals, "r2", "c", json!({})));
+        assert_eq!(events.take(), ["approval-request", "approval-closed"]);
+        assert!(!announce_question(&|_: &str, _: Value| false, &approvals, "r1", "c", json!({})));
+    }
+
+    #[test]
+    fn a_question_that_found_no_turn_is_logged_as_stopped_without_typed_text() {
+        let typed = json!({ "text": "hunter2" });
+        let entry = unasked_entry(&run(false), "mcp__openterm_board__browser_type", &typed, "stopped", "The turn ended before the user was asked.".into());
+        assert_eq!(entry.decision, "stopped");
+        assert_eq!(entry.reason.as_deref(), Some("The turn ended before the user was asked."));
+        assert!(!serde_json::to_string(&entry.input).unwrap().contains("hunter2"));
+        assert_eq!(unasked_entry(&run(false), "mcp__openterm_board__browser_click", &json!({}), "denied", "x".into()).decision, "denied");
     }
 
     #[test]

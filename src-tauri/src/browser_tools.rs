@@ -76,7 +76,10 @@ pub fn check_url(raw: &str) -> Result<String, String> {
         }
         _ => true,
     };
-    let full = if bare { format!("https://{s}") } else { s.to_string() };
+    // A bare local address is plain http, decided before the port is read: `localhost:443` is
+    // port 443 of http, not the default port of https.
+    let local = |scheme: &str| tauri::Url::parse(&format!("{scheme}://{s}")).ok().is_some_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+    let full = if !bare { s.to_string() } else if local("http") { format!("http://{s}") } else { format!("https://{s}") };
     let (scheme, after) = full.split_once("://").unwrap_or(("", ""));
     if !bare && !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err(format!("Only http and https addresses can be opened, not {}.", scheme.to_ascii_lowercase()));
@@ -85,16 +88,12 @@ pub fn check_url(raw: &str) -> Result<String, String> {
     if authority.is_empty() || authority.starts_with('@') {
         return Err("The address has no host.".into());
     }
-    let mut url = tauri::Url::parse(&full).map_err(|_| "The address is not a valid web address.".to_string())?;
+    let url = tauri::Url::parse(&full).map_err(|_| "The address is not a valid web address.".to_string())?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(format!("Only http and https addresses can be opened, not {}.", url.scheme()));
     }
     if url.host_str().is_none_or(str::is_empty) {
         return Err("The address has no host.".into());
-    }
-    // A bare local address is plain http.
-    if bare && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
-        let _ = url.set_scheme("http");
     }
     Ok(url.to_string())
 }
@@ -559,10 +558,10 @@ pub async fn approval_context(state: &BrowserState, cdp: Option<&Cdp>, chat: &st
 }
 
 /// Finds the deepest focused element: through open shadow roots and same-origin frames.
-/// Returns that element, or null when it cannot look further (a frame of another origin, a
+/// `walk()` returns that element, or null when it cannot look further (a frame of another origin, a
 /// custom element without a readable shadow root). Runs in an isolated world, so a page
 /// script cannot change what these DOM getters return.
-const FOCUS_WALK: &str = r#"(() => {
+const WALK: &str = r#"const walk = () => {
   let el = document.activeElement;
   for (let i = 0; i < 64 && el; i++) {
     const tag = el.localName;
@@ -582,53 +581,57 @@ const FOCUS_WALK: &str = r#"(() => {
     }
   }
   return null;
-})()"#;
+};"#;
 
-/// True when `this` is `n` or inside it, through shadow roots (`n` is the argument). Run in an
-/// isolated world and read through the prototypes' getters, which a page cannot shadow.
-const WITHIN: &str = r#"function(n) {
-  /*within*/
+fn focus_walk() -> String {
+    format!("(() => {{ {WALK} return walk(); }})()")
+}
+
+/// The element a node stands for: a text node is its parent element, a pseudo-element the element
+/// it belongs to (`this`). Run in an isolated world.
+const NORMALIZE: &str = r#"function() {
+  /*normalize*/
   const get = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
   const parent = get(Node.prototype, 'parentNode');
   const host = get(ShadowRoot.prototype, 'host');
-  for (let c = this, i = 0; c && i < 10000; i++) {
-    if (c === n) return true;
-    c = parent.call(c) || (c instanceof ShadowRoot ? host.call(c) : null);
-  }
-  return false;
+  let n = this;
+  if (typeof CSSPseudoElement !== 'undefined' && n instanceof CSSPseudoElement) n = n.element;
+  for (let i = 0; n && n.nodeType !== 1 && i < 10000; i++) n = parent.call(n) || (n instanceof ShadowRoot ? host.call(n) : null);
+  return n;
 }"#;
 
-/// True when the element at the point (x, y of the viewport) is `this`, inside it, the control of
-/// `this` when it is a label, or a label of `this`: whatever a click there reaches is the element.
-const HIT: &str = r#"function(x, y) {
+/// Whether a click on the element found at the point (`h`) reaches the approved element (`this`):
+/// it is the element or inside it, walking the flat tree (slots, shadow roots); or it is inside a
+/// label of the element, and not itself interactive nor inside another interactive element; or
+/// the approved element is a label and `h` is inside its control. An overlay is none of these.
+const HIT: &str = r#"function(h) {
   /*hit*/
   const get = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
   const parent = get(Node.prototype, 'parentNode');
   const host = get(ShadowRoot.prototype, 'host');
-  const owner = get(Node.prototype, 'ownerDocument');
-  const shadow = get(Element.prototype, 'shadowRoot');
+  const assigned = get(Element.prototype, 'assignedSlot');
   const control = get(HTMLLabelElement.prototype, 'control');
+  const next = (c) => (c.nodeType === 1 && assigned.call(c)) || parent.call(c) || (c instanceof ShadowRoot ? host.call(c) : null);
   const up = (a, b) => {
-    for (let c = a, i = 0; c && i < 10000; i++) {
-      if (c === b) return true;
-      c = parent.call(c) || (c instanceof ShadowRoot ? host.call(c) : null);
-    }
+    for (let c = a, i = 0; c && i < 10000; i++, c = next(c)) if (c === b) return true;
     return false;
   };
-  let el = Document.prototype.elementFromPoint.call(owner.call(this), x, y);
-  for (let i = 0; el && i < 64; i++) {
-    const root = shadow.call(el);
-    const inner = root && ShadowRoot.prototype.elementFromPoint.call(root, x, y);
-    if (!inner || inner === el) break;
-    el = inner;
+  const interactive = 'a[href],button,input,select,textarea,summary,iframe,[tabindex],[contenteditable]:not([contenteditable=false]),[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=menuitem],[role=tab],[role=option],[role=combobox],[role=textbox],[onclick]';
+  let e = this;
+  if (typeof CSSPseudoElement !== 'undefined' && h instanceof CSSPseudoElement) h = h.element;
+  for (let i = 0; h && h.nodeType !== 1 && i < 10000; i++) h = parent.call(h) || (h instanceof ShadowRoot ? host.call(h) : null);
+  if (!h) return false;
+  if (up(h, e)) return true;
+  if (e instanceof HTMLLabelElement) {
+    const c = control.call(e);
+    if (c && up(h, c)) return true;
   }
-  if (!el) return false;
-  if (up(el, this)) return true;
-  if (this instanceof HTMLLabelElement) {
-    const c = control.call(this);
-    if (c && up(el, c)) return true;
+  let clean = true;
+  for (let c = h, i = 0; c && i < 10000; i++, c = next(c)) {
+    if (c instanceof HTMLLabelElement && control.call(c) === e) return clean;
+    if (c.nodeType === 1 && Element.prototype.matches.call(c, interactive)) clean = false;
   }
-  return el instanceof HTMLLabelElement && control.call(el) === this;
+  return false;
 }"#;
 
 /// True when `this` is an editing host that holds the text selection. `isContentEditable` is
@@ -674,6 +677,64 @@ const CARET_NODE: &str = r#"function(end) {
   if (!node) return null;
   return getter(Node.prototype, 'childNodes').call(node)[getter(Selection.prototype, end + 'Offset').call(sel)] || null;
 }"#;
+
+/// The one check of the focus, the last round trip before text or a key goes (`this` is the
+/// element the earlier look found). It walks the focus again and says "moved" when it is not that
+/// element now, "elsewhere" when it is not the expected element (`expected`: that exact element
+/// when `exact`, else it or inside it, through the flat tree), "moved" also when the caret of an
+/// editor is not in the node it was in (`caretCheck`), and "password" when that element is a
+/// password field now (read from its attributes as `is_password` does).
+fn final_check() -> String {
+    format!(
+        r#"function(expected, exact, caretCheck, caretA, caretF) {{
+  /*final*/
+  const get = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+  const parent = get(Node.prototype, 'parentNode');
+  const host = get(ShadowRoot.prototype, 'host');
+  const assigned = get(Element.prototype, 'assignedSlot');
+  const attr = (el, n) => Element.prototype.getAttribute.call(el, n);
+  {WALK}
+  const caretNode = {CARET_NODE};
+  const now = walk();
+  if (now !== this) return 'moved';
+  let e = expected;
+  for (let i = 0; e && e.nodeType !== 1 && i < 10000; i++) e = parent.call(e) || (e instanceof ShadowRoot ? host.call(e) : null);
+  if (e) {{
+    if (exact) {{
+      if (now !== e) return 'elsewhere';
+    }} else {{
+      let inside = false;
+      for (let c = now, i = 0; c && i < 10000; i++) {{
+        if (c === e) {{ inside = true; break; }}
+        c = (c.nodeType === 1 && assigned.call(c)) || parent.call(c) || (c instanceof ShadowRoot ? host.call(c) : null);
+      }}
+      if (!inside) return 'elsewhere';
+    }}
+  }}
+  if (caretCheck && now.localName !== 'input' && now.localName !== 'textarea') {{
+    if (caretNode.call(now, 'anchor') !== caretA || caretNode.call(now, 'focus') !== caretF) return 'moved';
+  }}
+  const type = attr(now, 'type');
+  if (type !== null && type.trim().toLowerCase() === 'password') return 'password';
+  for (const n of ['name', 'id']) {{
+    const v = attr(now, n);
+    if (v !== null && ['passw', 'pwd', 'passcode'].some((w) => v.toLowerCase().includes(w))) return 'password';
+  }}
+  const ac = attr(now, 'autocomplete');
+  if (ac !== null && ac.split(/\s+/).some((t) => /^(current|new)-password$/i.test(t))) return 'password';
+  return 'ok';
+}}"#
+    )
+}
+
+/// What a click is held to.
+#[derive(Clone, Copy)]
+enum Expect {
+    /// The element found at the point when the user was asked.
+    Same(i64),
+    /// The element behind a ref.
+    Ref(i64),
+}
 
 /// What has the focus, as far as typing is concerned.
 #[derive(PartialEq)]
@@ -784,25 +845,54 @@ impl Ctx<'_> {
         Some((element_label(&label, &name), format!("{role} {name}").trim().to_string()))
     }
 
-    /// The element at a point of the viewport, and its node. `DOM.getNodeForLocation` takes
-    /// coordinates of the document, so the scroll of the view is added.
-    async fn element_at(&self, x: f64, y: f64) -> Option<(String, i64)> {
-        let m = self.call("Page.getLayoutMetrics", json!({})).await.ok()?;
+    /// The node `DOM.getNodeForLocation` finds at a point of the viewport. It takes coordinates of
+    /// the document, so the scroll of the view is added. Asking and clicking both come here, so
+    /// they cannot disagree about a point, in a frame or not.
+    async fn raw_node_at(&self, x: f64, y: f64) -> Result<i64, String> {
+        let m = self.call("Page.getLayoutMetrics", json!({})).await?;
         let (px, py) = (m["cssVisualViewport"]["pageX"].as_f64().unwrap_or(0.0), m["cssVisualViewport"]["pageY"].as_f64().unwrap_or(0.0));
-        let at = self.call("DOM.getNodeForLocation", json!({"x": (x + px).floor() as i64, "y": (y + py).floor() as i64})).await.ok()?;
-        let node = at["backendNodeId"].as_i64()?;
-        Some((self.describe_element(json!({"backendNodeId": node})).await?.0, node))
+        let at = self.call("DOM.getNodeForLocation", json!({"x": (x + px).floor() as i64, "y": (y + py).floor() as i64})).await?;
+        at["backendNodeId"].as_i64().ok_or_else(|| "no node".to_string())
+    }
+
+    /// The element a node stands for: a text node is its parent element, a pseudo-element the
+    /// element it belongs to (an icon font's glyph is one); an element is itself.
+    async fn element_of(&self, node: i64) -> Result<i64, String> {
+        let d = self.call("DOM.describeNode", json!({"backendNodeId": node})).await?;
+        if d["node"]["nodeType"] == 1 && d["node"].get("pseudoType").is_none() {
+            return Ok(node);
+        }
+        let (_, id) = self.node_in_world(node).await?;
+        let r = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": NORMALIZE, "returnByValue": false})).await?;
+        let el = r["result"]["objectId"].as_str().ok_or("no element")?;
+        let d = self.call("DOM.describeNode", json!({"objectId": el})).await?;
+        d["node"]["backendNodeId"].as_i64().ok_or_else(|| "no element".to_string())
+    }
+
+    /// The element at a point, as an element.
+    async fn node_at(&self, x: f64, y: f64) -> Result<i64, String> {
+        let node = self.raw_node_at(x, y).await?;
+        self.element_of(node).await
+    }
+
+    /// The element at a point of the viewport: the line the box shows, its node, and its name to
+    /// compare with later.
+    async fn element_at(&self, x: f64, y: f64) -> Option<(String, i64, String)> {
+        let node = self.node_at(x, y).await.ok()?;
+        let (shown, key) = self.describe_element(json!({"backendNodeId": node})).await?;
+        Some((shown, node, key))
     }
 
     /// The element that has the focus, and its node: where text and keys would go.
-    async fn focused_element(&self) -> Option<(String, i64)> {
+    async fn focused_element(&self) -> Option<(String, i64, String)> {
         let tree = self.call("Page.getFrameTree", json!({})).await.ok()?;
         let frame = tree["frameTree"]["frame"]["id"].as_str()?.to_string();
         let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "openterm-guard"})).await.ok()?;
-        let found = self.call("Runtime.evaluate", json!({"expression": FOCUS_WALK, "contextId": world["executionContextId"], "returnByValue": false})).await.ok()?;
+        let found = self.call("Runtime.evaluate", json!({"expression": focus_walk(), "contextId": world["executionContextId"], "returnByValue": false})).await.ok()?;
         let id = found["result"]["objectId"].as_str()?;
         let node = self.call("DOM.describeNode", json!({"objectId": id, "depth": 0})).await.ok()?["node"]["backendNodeId"].as_i64()?;
-        Some((self.describe_element(json!({"objectId": id})).await?.0, node))
+        let (shown, key) = self.describe_element(json!({"objectId": id})).await?;
+        Some((shown, node, key))
     }
 
     /// The page, and the element an action is for, as the box shows them, and what the grant will
@@ -819,13 +909,13 @@ impl Ctx<'_> {
             }
             ("click", None) => match (num_arg(args, "x"), num_arg(args, "y")) {
                 (Ok(Some(x)), Ok(Some(y))) => match self.element_at(x, y).await {
-                    Some((shown, node)) => (Some(shown), Some(node), None),
+                    Some((shown, node, key)) => (Some(shown), Some(node), Some(key)),
                     None => (None, None, None),
                 },
                 _ => (None, None, None),
             },
             ("type" | "key", None) => match self.focused_element().await {
-                Some((shown, node)) => (Some(shown), Some(node), None),
+                Some((shown, node, key)) => (Some(shown), Some(node), Some(key)),
                 None => (None, None, None),
             },
             _ => (None, None, None),
@@ -869,15 +959,29 @@ impl Ctx<'_> {
         Ok((context, id))
     }
 
-    /// Stops unless a click at (x, y) of the viewport reaches `node`.
-    async fn reaches(&self, node: i64, x: f64, y: f64) -> Result<(), String> {
+    /// The one hit test: stops unless a click at (x, y) of the viewport lands on the element the
+    /// user approved. For a point that is the element found there when the user was asked (the
+    /// same node, not one inside it: a body found then holds nothing put on it later); for a ref
+    /// it is the element, anything inside it, or what `HIT` allows.
+    async fn hit(&self, expect: Expect, x: f64, y: f64) -> Result<(), String> {
         let check = async {
-            let (_, id) = self.node_in_world(node).await?;
-            let r = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": HIT, "arguments": [{"value": x}, {"value": y}], "returnByValue": true})).await?;
-            Ok::<_, String>(r)
+            match expect {
+                Expect::Same(node) => Ok::<bool, String>(self.node_at(x, y).await? == node),
+                Expect::Ref(element) => {
+                    let found = self.raw_node_at(x, y).await?;
+                    let (context, h) = self.node_in_world(found).await?;
+                    let e = self.call("DOM.resolveNode", json!({"backendNodeId": element, "executionContextId": context})).await?;
+                    let e = e["object"]["objectId"].as_str().ok_or("no node")?;
+                    let r = self.call("Runtime.callFunctionOn", json!({"objectId": e, "functionDeclaration": HIT, "arguments": [{"objectId": h}], "returnByValue": true})).await?;
+                    Ok(r["result"]["value"] == true)
+                }
+            }
         };
-        let r = check.await.map_err(|_| HIT_FAILED.to_string())?;
-        if r["result"]["value"] == true { Ok(()) } else { Err(COVERED.into()) }
+        match check.await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(COVERED.into()),
+            Err(_) => Err(HIT_FAILED.into()),
+        }
     }
 
     fn backend(&self, r: &str) -> Result<i64, String> {
@@ -906,57 +1010,90 @@ impl Ctx<'_> {
     /// What the focused element is: a password field (or something that may be one) blocks
     /// text; `editable` says whether text can go into it.
     ///
-    /// The document is compared here, with the frame tree this reads, so this stays the last round
-    /// trip before the text or key goes. `within` is the node the focus must be on, or inside.
-    async fn focus_state(&self, within: Option<i64>) -> Result<Focus, String> {
+    /// The document and the name of `expected` (the node the focus must be on: or inside it, unless
+    /// `exact`) are compared before, and one check of the focus, which also reads the password
+    /// attributes, is the last round trip before the text or key goes.
+    async fn focus_guard(&self, expected: Option<(i64, bool)>) -> Result<Focus, String> {
         let check = async {
             let tree = self.call("Page.getFrameTree", json!({})).await?;
-            if let Some(b) = self.bound {
-                if !b.holds(tree["frameTree"]["frame"]["loaderId"].as_str().unwrap_or(""), None) {
-                    return Err(CHANGED.to_string());
-                }
-            }
             let frame = tree["frameTree"]["frame"]["id"].as_str().ok_or("no frame")?.to_string();
             let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "openterm-guard"})).await?;
-            let found = self.call("Runtime.evaluate", json!({"expression": FOCUS_WALK, "contextId": world["executionContextId"], "returnByValue": false})).await?;
+            let context = world["executionContextId"].clone();
+            // the approved node comes before the look at the focus
+            let expected_arg = match expected {
+                Some((n, _)) => {
+                    let resolved = self.call("DOM.resolveNode", json!({"backendNodeId": n, "executionContextId": context})).await?;
+                    json!({"objectId": resolved["object"]["objectId"].as_str().ok_or("no node")?})
+                }
+                None => json!({"value": null}),
+            };
+            let found = self.call("Runtime.evaluate", json!({"expression": focus_walk(), "contextId": context, "returnByValue": false})).await?;
             if found.get("exceptionDetails").is_some() {
                 return Err("walk failed".to_string());
             }
             // The walk reached something it cannot look into.
-            let Some(id) = found["result"]["objectId"].as_str() else { return Ok(if within.is_some() { Focus::Elsewhere } else { Focus::Blocked }) };
+            let Some(id) = found["result"]["objectId"].as_str() else { return Ok(if expected.is_some() { Focus::Elsewhere } else { Focus::Blocked }) };
             let (tag, attrs, root) = self.describe(json!({"objectId": id})).await?;
-            if root == "closed" || is_password(&attrs) {
-                return Ok(Focus::Blocked);
-            }
-            if let Some(n) = within {
-                let resolved = self.call("DOM.resolveNode", json!({"backendNodeId": n, "executionContextId": world["executionContextId"]})).await?;
-                let node = resolved["object"]["objectId"].as_str().ok_or("no node")?;
-                let inside = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": WITHIN, "arguments": [{"objectId": node}], "returnByValue": true})).await?;
-                if inside["result"]["value"] != true {
-                    return Ok(Focus::Elsewhere);
+            let mut carets = [json!({"value": null}), json!({"value": null})];
+            let mut caret_check = false;
+            let focus = if root == "closed" || is_password(&attrs) {
+                Focus::Blocked
+            } else {
+                let kind = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("type")).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default();
+                let text_input = tag == "input" && ["", "text", "search", "url", "tel", "email", "number"].contains(&kind.as_str());
+                if tag == "textarea" || text_input {
+                    let locked = attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("readonly") || k.eq_ignore_ascii_case("disabled"));
+                    if locked { Focus::Other } else { Focus::Editable }
+                } else {
+                    // Asked of the DOM domain, because a page script's view has no closed shadow roots.
+                    caret_check = true;
+                    let mut in_field = false;
+                    for (i, end) in ["anchor", "focus"].into_iter().enumerate() {
+                        let at = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": CARET_NODE, "arguments": [{"value": end}]})).await?;
+                        if at.get("exceptionDetails").is_some() {
+                            return Err("caret check failed".to_string());
+                        }
+                        if let Some(node) = at["result"]["objectId"].as_str() {
+                            carets[i] = json!({"objectId": node});
+                            let (tag, _, root) = self.describe(json!({"objectId": node})).await?;
+                            in_field |= tag == "input" || tag == "textarea" || root == "open" || root == "closed";
+                        }
+                    }
+                    if in_field {
+                        Focus::CaretInField
+                    } else {
+                        let editable = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": EDITING_HOST, "returnByValue": true})).await?;
+                        if editable["result"]["value"] == true { Focus::Editable } else { Focus::Other }
+                    }
                 }
-            }
-            let kind = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("type")).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default();
-            let text_input = tag == "input" && ["", "text", "search", "url", "tel", "email", "number"].contains(&kind.as_str());
-            if tag == "textarea" || text_input {
-                let locked = attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("readonly") || k.eq_ignore_ascii_case("disabled"));
-                return Ok(if locked { Focus::Other } else { Focus::Editable });
-            }
-            // Asked of the DOM domain, because a page script's view has no closed shadow roots.
-            for end in ["anchor", "focus"] {
-                let at = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": CARET_NODE, "arguments": [{"value": end}]})).await?;
-                if at.get("exceptionDetails").is_some() {
-                    return Err("caret check failed".to_string());
+            };
+            // The document, and the element's name, are compared before the one check of the focus,
+            // which is the last round trip before the text or key goes.
+            if let Some(b) = self.bound {
+                let tree = self.call("Page.getFrameTree", json!({})).await?;
+                if !b.holds(tree["frameTree"]["frame"]["loaderId"].as_str().unwrap_or(""), None) {
+                    return Err(CHANGED.to_string());
                 }
-                if let Some(node) = at["result"]["objectId"].as_str() {
-                    let (tag, _, root) = self.describe(json!({"objectId": node})).await?;
-                    if tag == "input" || tag == "textarea" || root == "open" || root == "closed" {
-                        return Ok(Focus::CaretInField);
+                if let (Some((n, _)), Some(label)) = (expected, &b.label) {
+                    match self.describe_element(json!({"backendNodeId": n})).await {
+                        Some((_, key)) if &key == label => {}
+                        _ => return Err(CHANGED.to_string()),
                     }
                 }
             }
-            let editable = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": EDITING_HOST, "returnByValue": true})).await?;
-            Ok(if editable["result"]["value"] == true { Focus::Editable } else { Focus::Other })
+            let exact = expected.is_some_and(|(_, exact)| exact);
+            let verdict = self
+                .call(
+                    "Runtime.callFunctionOn",
+                    json!({"objectId": id, "functionDeclaration": final_check(), "arguments": [expected_arg, {"value": exact}, {"value": caret_check}, carets[0], carets[1]], "returnByValue": true}),
+                )
+                .await?;
+            match verdict["result"]["value"].as_str() {
+                Some("ok") => Ok(focus),
+                Some("password") => Ok(Focus::Blocked),
+                Some(_) => Ok(Focus::Elsewhere),
+                None => Err("focus check failed".to_string()),
+            }
         };
         check.await.map_err(|e| if e == CHANGED { e } else { CHECK_FAILED.to_string() })
     }
@@ -1025,13 +1162,18 @@ impl Ctx<'_> {
     async fn click(&self, args: &Value) -> Result<Output, String> {
         let (width, height) = self.viewport().await?;
         let mut acting_on = None;
+        let mut expect = self.bound.and_then(|b| b.node).map(Expect::Same);
         let (x, y) = match ref_arg(args)? {
             Some(r) => {
                 let backend = self.backend(r)?;
                 acting_on = Some(backend);
-                let by = json!({"backendNodeId": backend});
-                self.call("DOM.describeNode", by.clone()).await.map_err(|_| unknown_ref(r))?;
+                // a text node is clicked where its element is
+                let element = self.element_of(backend).await.map_err(|_| unknown_ref(r))?;
+                expect = Some(Expect::Ref(element));
+                let by = json!({"backendNodeId": element});
                 let not_visible = |_| format!("{r} is not visible, so it cannot be clicked.");
+                // scrolling is an effect on the page too
+                self.agent_may_act()?;
                 self.call("DOM.scrollIntoViewIfNeeded", by.clone()).await.map_err(not_visible)?;
                 let model = self.call("DOM.getBoxModel", by).await.map_err(not_visible)?;
                 let quad: Vec<f64> = model["model"]["content"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
@@ -1048,17 +1190,17 @@ impl Ctx<'_> {
             },
         };
         // The click goes to the element the user approved: the node behind a ref, or the one found
-        // at the point when the user was asked.
-        let expect = acting_on.or(self.bound.and_then(|b| b.node));
-        self.still_approved(acting_on).await?;
-        if let Some(n) = expect {
-            self.reaches(n, x, y).await?;
+        // at the point when the user was asked (and then also its role and name).
+        let named = acting_on.or(self.bound.and_then(|b| b.node));
+        self.still_approved(named).await?;
+        if let Some(e) = expect {
+            self.hit(e, x, y).await?;
         }
         self.input("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y})).await?;
         // The page's mouse handlers ran: they can have moved it on or put something over the element.
-        self.still_approved(acting_on).await?;
-        if let Some(n) = expect {
-            self.reaches(n, x, y).await?;
+        self.still_approved(named).await?;
+        if let Some(e) = expect {
+            self.hit(e, x, y).await?;
         }
         let button = |kind: &str| json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1});
         self.input("Input.dispatchMouseEvent", button("mousePressed")).await?;
@@ -1086,8 +1228,8 @@ impl Ctx<'_> {
         // `insertText` goes where the text selection is, which can be a field that lost the
         // focus. So text is only sent while the focus itself is on a field that takes text, and
         // on the element the user approved: the ref's, or the one that had the focus when asked.
-        let expect = acting_on.or(self.bound.and_then(|b| b.node));
-        match self.focus_state(expect).await? {
+        let expect = acting_on.map(|n| (n, false)).or(self.bound.and_then(|b| b.node).map(|n| (n, true)));
+        match self.focus_guard(expect).await? {
             Focus::Blocked => return Err(PASSWORD.into()),
             Focus::CaretInField | Focus::Other => return Err(NO_FIELD.into()),
             Focus::Elsewhere => {
@@ -1098,7 +1240,7 @@ impl Ctx<'_> {
             }
             Focus::Editable => {}
         }
-        // `focus_state` compared the document with the same read, and nothing comes between it and the text.
+        // `focus_guard` compared the document, and its one check of the focus is the last round trip before the text.
         self.input("Input.insertText", json!({"text": text})).await?;
         Ok(Output::Text(format!("Typed {} characters.", text.chars().count())))
     }
@@ -1107,10 +1249,10 @@ impl Ctx<'_> {
         let keys = str_arg(args, "keys")?;
         let k = parse_keys(keys)?;
         // Keys go to the focus: the element that had it when the user was asked, if one did.
-        let expect = self.bound.and_then(|b| b.node);
+        let expect = self.bound.and_then(|b| b.node).map(|n| (n, true));
         let focused = printable(keys) || expect.is_some();
         if focused {
-            match self.focus_state(expect).await? {
+            match self.focus_guard(expect).await? {
                 Focus::Blocked if printable(keys) => return Err(PASSWORD.into()),
                 Focus::CaretInField if printable(keys) => return Err(NO_FIELD.into()),
                 Focus::Elsewhere => return Err(FOCUS_MOVED.into()),
@@ -1126,7 +1268,7 @@ impl Ctx<'_> {
         if !commands.is_empty() {
             down["commands"] = json!(commands);
         }
-        // `focus_state` compared the document with its own read; a key with no focus check does it here.
+        // `focus_guard` compared the document before its one check; a key with no focus check does it here.
         if !focused {
             self.still_approved(None).await?;
         }
@@ -1540,6 +1682,11 @@ mod tests {
         covered: bool,
         /// The focused element is not the node or inside it.
         outside: bool,
+        /// What the last check of the focus finds: "ok", "moved", "password".
+        last_focus: String,
+        /// The node `DOM.getNodeForLocation` finds, and whether it is a pseudo-element.
+        hit_node: i64,
+        hit_pseudo: bool,
         calls: HashMap<String, usize>,
     }
 
@@ -1559,6 +1706,9 @@ mod tests {
             focused_role: "textbox".into(),
             covered: false,
             outside: false,
+            last_focus: "ok".into(),
+            hit_node: 5,
+            hit_pseudo: false,
             calls: HashMap::new(),
         }))
     }
@@ -1594,14 +1744,17 @@ mod tests {
                         "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "main", "loaderId": p.loader}}}),
                         "Page.getLayoutMetrics" => json!({"cssLayoutViewport": {"clientWidth": 1280, "clientHeight": 800}, "cssVisualViewport": {"pageX": 0, "pageY": p.page_y}, "cssContentSize": {"height": 800}}),
                         "DOM.getBoxModel" => json!({"model": {"content": [10, 10, 110, 10, 110, 40, 10, 40]}}),
-                        "DOM.getNodeForLocation" => json!({"backendNodeId": 5}),
+                        "DOM.getNodeForLocation" => json!({"backendNodeId": p.hit_node}),
                         "DOM.resolveNode" => json!({"object": {"objectId": "node"}}),
                         "Page.createIsolatedWorld" => json!({"executionContextId": 1}),
                         "Runtime.evaluate" => json!({"result": {"objectId": "focused"}}),
                         "Runtime.callFunctionOn" if decl.contains("/*hit*/") => json!({"result": {"value": !p.covered}}),
-                        "Runtime.callFunctionOn" if decl.contains("/*within*/") => json!({"result": {"value": !p.outside}}),
+                        "Runtime.callFunctionOn" if decl.contains("/*final*/") => json!({"result": {"value": if p.outside { "elsewhere" } else { p.last_focus.as_str() }}}),
+                        "Runtime.callFunctionOn" if decl.contains("/*normalize*/") => json!({"result": {"objectId": "parent"}}),
+                        "DOM.describeNode" if params["objectId"] == "parent" => json!({"node": {"localName": "div", "nodeName": "DIV", "nodeType": 1, "backendNodeId": 12}}),
+                        "DOM.describeNode" if p.hit_pseudo && params["backendNodeId"] == p.hit_node => json!({"node": {"localName": "::before", "nodeName": "::before", "nodeType": 1, "pseudoType": "before", "backendNodeId": p.hit_node}}),
                         "DOM.describeNode" if params["objectId"] == "focused" => json!({"node": {"localName": p.focused_tag, "nodeName": p.focused_tag.to_uppercase(), "backendNodeId": 5, "attributes": ["type", "text"]}}),
-                        "DOM.describeNode" => json!({"node": {"localName": "input", "nodeName": "INPUT", "backendNodeId": params["backendNodeId"], "attributes": ["type", "text"]}}),
+                        "DOM.describeNode" => json!({"node": {"localName": "input", "nodeName": "INPUT", "nodeType": 1, "backendNodeId": params["backendNodeId"], "attributes": ["type", "text"]}}),
                         "Accessibility.getPartialAXTree" if params["objectId"] == "focused" => json!({"nodes": [{"role": {"value": p.focused_role}, "name": {"value": if p.focused_role == "textbox" { "Search" } else { "" }}}]}),
                         "Accessibility.getPartialAXTree" => {
                             let (role, name) = params["backendNodeId"].as_i64().and_then(|id| p.ax.get(&id).cloned()).unwrap_or(("link".into(), "Docs".into()));
@@ -1777,7 +1930,7 @@ mod tests {
         let at = seen.lock().unwrap().iter().find(|m| m["method"] == "DOM.getNodeForLocation").cloned().unwrap();
         assert_eq!((at["params"]["x"].as_f64(), at["params"]["y"].as_f64()), (Some(20.0), Some(530.0)));
         // the element found is kept for the grant
-        assert_eq!(c.binding, Some(binding("L1", Some(5), None)));
+        assert_eq!(c.binding, Some(binding("L1", Some(5), Some("link Docs"))));
     }
 
     #[tokio::test]
@@ -1787,7 +1940,7 @@ mod tests {
         for (tool, args) in [("type", json!({"text": "hello"})), ("key", json!({"keys": "a"})), ("key", json!({"keys": "Enter"}))] {
             let c = ask(&state, &cdp, tool, args).await.unwrap();
             assert_eq!(c.target.as_deref(), Some("textbox \"Search\""), "{tool}");
-            assert_eq!(c.binding, Some(binding("L1", Some(5), None)));
+            assert_eq!(c.binding, Some(binding("L1", Some(5), Some("textbox Search"))));
         }
         // what was typed is never sent to the browser to find the element
         assert!(!seen.lock().unwrap().iter().any(|m| m.to_string().contains("hello")));
@@ -2026,19 +2179,58 @@ mod tests {
         }
     }
 
+    /// The last request before the input is the one check of the focus.
+    fn ends_with_the_focus_check(seen: &Seen, input: &str) -> bool {
+        let log = seen.lock().unwrap();
+        let Some(at) = log.iter().position(|m| m["method"] == input) else { return false };
+        at >= 1 && log[at - 1]["method"] == "Runtime.callFunctionOn" && log[at - 1]["params"]["functionDeclaration"].as_str().is_some_and(|d| d.contains("/*final*/"))
+    }
+
     #[tokio::test]
-    async fn the_focus_check_is_the_last_round_trip_before_text_and_keys() {
-        let state = tab_state(&[]);
+    async fn one_check_of_the_focus_is_the_last_round_trip_before_text_and_keys_also_for_an_approved_field() {
+        let state = tab_state(&[("e1", 7, "textbox", "Name")]);
         let (cdp, seen) = fake_page(&page("L1"), "");
-        for (tool, args, last) in [("type", json!({"text": "x"}), "Input.insertText"), ("key", json!({"keys": "a"}), "Input.dispatchKeyEvent")] {
+        let named = Approval::Bound(binding("L1", Some(7), Some("button Go")));
+        let at_ask = Approval::Bound(binding("L1", Some(5), Some("link Docs")));
+        for (tool, args, ok, last) in [
+            ("type", json!({"text": "x"}), bound("L1", None), "Input.insertText"),
+            ("key", json!({"keys": "a"}), bound("L1", None), "Input.dispatchKeyEvent"),
+            ("type", json!({"ref": "e1", "text": "x"}), named.clone(), "Input.insertText"),
+            ("type", json!({"text": "x"}), at_ask.clone(), "Input.insertText"),
+            ("key", json!({"keys": "a"}), at_ask.clone(), "Input.dispatchKeyEvent"),
+            ("key", json!({"keys": "Enter"}), at_ask.clone(), "Input.dispatchKeyEvent"),
+        ] {
             seen.lock().unwrap().clear();
-            run_tool_on(&state, &cdp, "chat", tool, &args, &bound("L1", None)).await.unwrap();
+            let r = run_tool_on(&state, &cdp, "chat", tool, &args, &ok).await;
+            assert!(r.is_ok(), "{tool} {args}: {:?}", r.as_ref().err());
+            assert!(ends_with_the_focus_check(&seen, last), "{tool} {args}: {:?}", methods(&seen));
+            // the document, the name and the password read all come before it
             let sent = methods(&seen);
-            let at = sent.iter().position(|m| m == last).unwrap();
-            // the document is compared where the focus is read, so nothing but the focus check sits before the input
-            let focus_start = sent.iter().rposition(|m| m == "Page.getFrameTree").unwrap();
-            assert!(focus_start < at && sent[focus_start + 1..at].iter().all(|m| m != "Page.getFrameTree"), "{sent:?}");
-            assert!(sent[focus_start + 1..at].iter().all(|m| matches!(m.as_str(), "Page.createIsolatedWorld" | "Runtime.evaluate" | "DOM.describeNode" | "Runtime.callFunctionOn" | "DOM.resolveNode")), "{tool}: {sent:?}");
+            let check = sent.iter().rposition(|m| m == "Runtime.callFunctionOn").unwrap();
+            assert!(sent[check + 1..].iter().all(|m| m.starts_with("Input.")), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_focus_that_changed_in_the_last_moment_gets_neither_text_nor_keys() {
+        let state = tab_state(&[("e1", 7, "textbox", "Name")]);
+        let p = page("L1");
+        let (cdp, seen) = fake_page(&p, "");
+        for (verdict, expected) in [("password", PASSWORD), ("moved", FOCUS_MOVED)] {
+            p.lock().unwrap().last_focus = verdict.into();
+            let named = Approval::Bound(binding("L1", Some(7), Some("button Go")));
+            for (tool, args, ok) in [
+                ("type", json!({"text": "x"}), bound("L1", None)),
+                ("key", json!({"keys": "a"}), bound("L1", None)),
+                ("type", json!({"ref": "e1", "text": "x"}), named),
+                ("type", json!({"ref": "e1", "text": "x"}), Approval::NotNeeded),
+            ] {
+                seen.lock().unwrap().clear();
+                let err = run_tool_on(&state, &cdp, "chat", tool, &args, &ok).await.err();
+                let want = if verdict == "moved" && args["ref"].is_string() { "e1 cannot take the focus." } else { expected };
+                assert_eq!(err.as_deref(), Some(want), "{verdict} {tool} {args}");
+                assert!(!methods(&seen).iter().any(|m| m == "Input.insertText" || m == "Input.dispatchKeyEvent"), "{verdict} {tool}");
+            }
         }
     }
 
@@ -2053,39 +2245,111 @@ mod tests {
         assert_eq!(err.as_deref(), Some("e1 cannot take the focus."));
         assert!(!methods(&seen).contains(&"Input.insertText".to_string()));
         // (c) text and keys without a ref go to the element found when the user was asked
-        for (tool, args) in [("type", json!({"text": "x"})), ("key", json!({"keys": "a"}))] {
+        for (tool, args) in [("type", json!({"text": "x"})), ("key", json!({"keys": "a"})), ("key", json!({"keys": "Enter"}))] {
             seen.lock().unwrap().clear();
-            let ok = Approval::Bound(binding("L1", Some(5), None));
+            let ok = Approval::Bound(binding("L1", Some(5), Some("link Docs")));
             let err = run_tool_on(&state, &cdp, "chat", tool, &args, &ok).await.err();
             assert_eq!(err.as_deref(), Some(FOCUS_MOVED), "{tool}");
             assert!(no_effect(&seen), "{tool}");
         }
-        // inside the element is as good as the element
         p.lock().unwrap().outside = false;
         run_tool_on(&state, &cdp, "chat", "type", &json!({"ref": "e1", "text": "x"}), &Approval::NotNeeded).await.unwrap();
-        run_tool_on(&state, &cdp, "chat", "type", &json!({"text": "x"}), &Approval::Bound(binding("L1", Some(5), None))).await.unwrap();
+        run_tool_on(&state, &cdp, "chat", "type", &json!({"text": "x"}), &Approval::Bound(binding("L1", Some(5), Some("link Docs")))).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_name_of_the_element_is_compared_for_a_point_and_for_the_focus_too() {
+        let state = tab_state(&[]);
+        let p = page("L1");
+        let (cdp, seen) = fake_page(&p, "");
+        // the asking keeps the name of the element it found
+        let c = ask(&state, &cdp, "click", json!({"x": 20, "y": 30})).await.unwrap();
+        assert_eq!(c.binding, Some(binding("L1", Some(5), Some("link Docs"))));
+        p.lock().unwrap().ax.insert(5, ("button".into(), "Delete".into()));
+        for (tool, args) in [("click", json!({"x": 20, "y": 30})), ("type", json!({"text": "x"})), ("key", json!({"keys": "a"})), ("key", json!({"keys": "Enter"}))] {
+            seen.lock().unwrap().clear();
+            let ok = Approval::Bound(c.binding.clone().unwrap());
+            let err = run_tool_on(&state, &cdp, "chat", tool, &args, &ok).await.err();
+            assert_eq!(err.as_deref(), Some(CHANGED), "{tool}");
+            assert!(no_effect(&seen), "{tool}: {:?}", methods(&seen));
+        }
+        // the same for the focus found when asked
+        p.lock().unwrap().ax.insert(5, ("textbox".into(), "Search".into()));
+        let c = ask(&state, &cdp, "type", json!({"text": "x"})).await.unwrap();
+        assert_eq!(c.binding, Some(binding("L1", Some(5), Some("textbox Search"))));
     }
 
     #[tokio::test]
     async fn a_click_goes_only_to_the_element_the_user_approved() {
-        // (b) something covers the element at the point, for a ref and for a point alike
         let state = tab_state(&[("e1", 7, "button", "Go")]);
         let p = page("L1");
-        p.lock().unwrap().covered = true;
         let (cdp, seen) = fake_page(&p, "");
         let by_ref = Approval::Bound(binding("L1", Some(7), Some("button Go")));
-        let by_point = Approval::Bound(binding("L1", Some(5), None));
-        for (args, ok) in [(json!({"ref": "e1"}), by_ref.clone()), (json!({"x": 20, "y": 20}), by_point.clone()), (json!({"ref": "e1"}), Approval::NotNeeded)] {
-            let err = run_tool_on(&state, &cdp, "chat", "click", &args, &ok).await.err();
-            assert_eq!(err.as_deref(), Some(COVERED), "{args}");
+        let by_point = Approval::Bound(binding("L1", Some(5), Some("link Docs")));
+        // a ref: something covers it
+        p.lock().unwrap().covered = true;
+        for ok in [by_ref.clone(), Approval::NotNeeded] {
+            let err = run_tool_on(&state, &cdp, "chat", "click", &json!({"ref": "e1"}), &ok).await.err();
+            assert_eq!(err.as_deref(), Some(COVERED));
         }
+        // a point: the node found there is not the one found when asked
+        p.lock().unwrap().covered = false;
+        p.lock().unwrap().hit_node = 6;
+        let err = run_tool_on(&state, &cdp, "chat", "click", &json!({"x": 20, "y": 20}), &by_point).await.err();
+        assert_eq!(err.as_deref(), Some(COVERED));
         assert!(no_effect(&seen), "{:?}", methods(&seen));
         // a point without an element found at ask time has nothing to hold the element to
         run_tool_on(&state, &cdp, "chat", "click", &json!({"x": 20, "y": 20}), &bound("L1", None)).await.unwrap();
-        // not covered: the click goes through, by the viewport point
-        p.lock().unwrap().covered = false;
+        p.lock().unwrap().hit_node = 5;
         run_tool_on(&state, &cdp, "chat", "click", &json!({"ref": "e1"}), &by_ref).await.unwrap();
         run_tool_on(&state, &cdp, "chat", "click", &json!({"x": 20, "y": 20}), &by_point).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn asking_and_clicking_find_the_element_at_a_point_by_the_same_request() {
+        let state = tab_state(&[]);
+        let p = page("L1");
+        p.lock().unwrap().page_y = 300.0;
+        let (cdp, seen) = fake_page(&p, "");
+        let c = ask(&state, &cdp, "click", json!({"x": 20, "y": 30})).await.unwrap();
+        run_tool_on(&state, &cdp, "chat", "click", &json!({"x": 20, "y": 30}), &Approval::Bound(c.binding.unwrap())).await.unwrap();
+        let asked: Vec<Value> = seen.lock().unwrap().iter().filter(|m| m["method"] == "DOM.getNodeForLocation").map(|m| m["params"].clone()).collect();
+        assert!(asked.len() >= 3, "{asked:?}");
+        assert!(asked.iter().all(|a| a == &asked[0]), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pseudo_element_or_a_text_node_is_read_as_the_element_around_it() {
+        let state = tab_state(&[]);
+        let p = page("L1");
+        p.lock().unwrap().hit_pseudo = true;
+        let (cdp, _) = fake_page(&p, "");
+        let c = ask(&state, &cdp, "click", json!({"x": 20, "y": 30})).await.unwrap();
+        assert_eq!(c.binding.map(|b| b.node), Some(Some(12)));
+        // and again when clicking: the same node, so a click on an icon is not refused
+        let c = ask(&state, &cdp, "click", json!({"x": 20, "y": 30})).await.unwrap();
+        run_tool_on(&state, &cdp, "chat", "click", &json!({"x": 20, "y": 30}), &Approval::Bound(c.binding.unwrap())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_click_on_a_ref_checks_control_before_it_scrolls() {
+        let state = Arc::new(tab_state(&[("e1", 7, "button", "Go")]));
+        let p = page("L1");
+        p.lock().unwrap().take_over = Some(("DOM.describeNode", 0, state.clone()));
+        let (cdp, seen) = fake_page(&p, "");
+        let err = run_tool_on(&state, &cdp, "chat", "click", &json!({"ref": "e1"}), &Approval::NotNeeded).await.err();
+        assert_eq!(err.as_deref(), Some(TAKEN_OVER));
+        assert!(!methods(&seen).contains(&"DOM.scrollIntoViewIfNeeded".to_string()), "{:?}", methods(&seen));
+    }
+
+    #[test]
+    fn a_bare_local_address_keeps_its_port() {
+        assert_eq!(check_url("localhost:443").unwrap(), "http://localhost:443/");
+        assert_eq!(check_url("localhost:80").unwrap(), "http://localhost/");
+        assert_eq!(check_url("127.0.0.1:443/x").unwrap(), "http://127.0.0.1:443/x");
+        assert_eq!(check_url("[::1]:443").unwrap(), "http://[::1]:443/");
+        assert_eq!(check_url("example.com:80").unwrap(), "https://example.com:80/");
+        assert_eq!(check_url("example.com:443").unwrap(), "https://example.com/");
     }
 
     // ----- Real browser -----
@@ -2145,6 +2409,8 @@ mod tests {
                         "/c" => ("<title>C</title>cookie".to_string(), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n"),
                         "/r" => ("<title>R</title><script>location.replace('/b')</script>".to_string(), ""),
                         "/m" => ("<title>M</title><body onmousemove=\"location.href='/b'\"><button id=b>Go</button>".to_string(), ""),
+                        "/outer" => (format!("<title>O</title><iframe src=\"http://127.0.0.1:{port}/frame\" style=\"position:absolute;left:100px;top:100px;width:300px;height:200px\"></iframe>"), ""),
+                        "/frame" => ("<button id=t style=\"position:absolute;left:5px;top:5px;width:80px;height:30px\" onclick=\"fetch('/hit')\">in</button>".to_string(), ""),
                         "/x" => (format!("<title>X</title><a href=\"http://localhost:{port}/b\" target=\"_blank\">cross</a>"), ""),
                         _ => ("<title>A</title><a href=\"/b\" target=\"_blank\">go</a>".to_string(), ""),
                     };
@@ -2214,6 +2480,28 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
             let snap = self.tool("snapshot", json!({})).await.unwrap();
             let line = snap.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle} not in:\n{snap}"));
             line[1..line.find(']').unwrap()].to_string()
+        }
+
+        /// Makes `e1` a ref to the node an expression of the page gives (a text node, a node in a
+        /// shadow root), as a snapshot would for an element it listed.
+        async fn forge_ref(&self, expression: &str) -> String {
+            let found = self.cdp.call("Runtime.evaluate", json!({"expression": expression, "returnByValue": false}), Some(&self.session)).await.unwrap();
+            let id = found["result"]["objectId"].as_str().unwrap_or_else(|| panic!("no node for {expression}: {found}"));
+            let node = self.cdp.call("DOM.describeNode", json!({"objectId": id}), Some(&self.session)).await.unwrap()["node"]["backendNodeId"].as_i64().unwrap();
+            self.state.set_refs("chat", HashMap::from([("e1".to_string(), browser::RefInfo { node, role: "button".into(), name: String::new() })]));
+            "e1".into()
+        }
+
+        /// A click as a person makes it, by raw mouse events.
+        async fn raw_click(&self, x: f64, y: f64) {
+            for (kind, n) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)] {
+                self.cdp.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": n}), Some(&self.session)).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        async fn hits(&self) -> i64 {
+            self.eval("window.hit || 0").await.as_i64().unwrap_or(-1)
         }
 
         async fn refused(&self, name: &str, args: Value) {
@@ -2615,5 +2903,168 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         let approval = bound_for(&page, "click", json!({"ref": go})).await;
         let err = approved(&page, "click", json!({"ref": go}), &approval).await.err();
         assert_eq!(err.as_deref(), Some(CHANGED));
+    }
+
+
+    /// Counts the clicks that reach `#t` (or the element the case names) in `window.hit`.
+    fn counted(html: &str, listen: &str) -> String {
+        format!("{html}<script>window.hit = 0; ({listen}).addEventListener('click', () => {{ window.hit++; }});</script>")
+    }
+
+    const CENTER: &str = "(el) => { const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }";
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_the_guard_on_a_ref_agrees_with_a_real_click() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let abs = "position:absolute;left:10px;top:10px;";
+        // (name, html, the approved node, the element that counts clicks, the guard lets it through)
+        let cases: Vec<(&str, String, &str, &str, bool)> = vec![
+            ("text node in a clickable div", format!("<div id=t style=\"{abs}width:200px;height:40px\">Open settings</div>"), "document.getElementById('t').firstChild", "document.getElementById('t')", true),
+            (
+                "web component with a slot",
+                format!("<x-b id=host style=\"{abs}\"><span id=t>Open</span></x-b><script>customElements.define('x-b', class extends HTMLElement {{ constructor() {{ super(); this.attachShadow({{mode: 'open'}}).innerHTML = '<button style=\"width:150px;height:40px\"><slot></slot></button>'; }} }});</script>"),
+                "document.getElementById('host').shadowRoot.querySelector('button')",
+                "document.getElementById('host').shadowRoot.querySelector('button')",
+                true,
+            ),
+            (
+                "transparent checkbox under a span in its label",
+                format!("<label style=\"{abs}display:block;width:200px;height:40px\"><input id=t type=checkbox style=\"opacity:0;position:absolute;left:0;top:0;width:200px;height:40px\"><span style=\"position:absolute;left:0;top:0;width:200px;height:40px\">Agree</span></label>"),
+                "document.getElementById('t')",
+                "document.getElementById('t')",
+                true,
+            ),
+            ("link with nested elements", format!("<a id=t href=\"#x\" style=\"{abs}\"><span><b style=\"display:inline-block;width:100px;height:30px\">Docs</b></span></a>"), "document.getElementById('t')", "document.getElementById('t')", true),
+            (
+                "button with an svg use icon",
+                format!("<svg style=\"display:none\"><symbol id=i viewBox=\"0 0 10 10\"><rect width=10 height=10></rect></symbol></svg><button id=t style=\"{abs}width:60px;height:40px\"><svg width=40 height=30><use href=\"#i\"/></svg></button>"),
+                "document.getElementById('t')",
+                "document.getElementById('t')",
+                true,
+            ),
+            ("button with a before icon", format!("<style>.ic::before{{content:'\\2605';font-size:28px}}</style><button id=t class=ic style=\"{abs}width:60px;height:40px\"></button>"), "document.getElementById('t')", "document.getElementById('t')", true),
+            (
+                "input in an open shadow root",
+                format!("<div id=host style=\"{abs}\"></div><script>document.getElementById('host').attachShadow({{mode: 'open'}}).innerHTML = '<input type=checkbox style=\"width:40px;height:40px\">';</script>"),
+                "document.getElementById('host').shadowRoot.querySelector('input')",
+                "document.getElementById('host').shadowRoot.querySelector('input')",
+                true,
+            ),
+            ("an overlay over the button", format!("<button id=t style=\"{abs}width:100px;height:40px\">Go</button><div style=\"position:absolute;left:0;top:0;width:100%;height:100%\"></div>"), "document.getElementById('t')", "document.getElementById('t')", false),
+            (
+                "another button inside the same label",
+                format!("<label style=\"{abs}display:block;width:200px;height:40px\"><input id=t type=checkbox style=\"opacity:0;position:absolute;left:0;top:0;width:200px;height:40px\"><button style=\"position:absolute;left:0;top:0;width:200px;height:40px\">Other</button></label>"),
+                "document.getElementById('t')",
+                "document.getElementById('t')",
+                false,
+            ),
+        ];
+        for (name, html, node, listen, ok) in cases {
+            let html = counted(&html, listen);
+            let center = format!("({CENTER})({node}.nodeType === 3 ? {node}.parentElement : {node})");
+            // the guard
+            page.open_page(&html).await;
+            page.forge_ref(node).await;
+            let approval = bound_for(&page, "click", json!({"ref": "e1"})).await;
+            let guarded = approved(&page, "click", json!({"ref": "e1"}), &approval).await;
+            let guard_hits = page.hits().await;
+            // a real click at the same place, on the same page afresh
+            page.open_page(&html).await;
+            let at = page.eval(&center).await;
+            page.raw_click(at[0].as_f64().unwrap(), at[1].as_f64().unwrap()).await;
+            let real_hits = page.hits().await;
+            assert_eq!(real_hits, i64::from(ok), "{name}: the case itself is wrong, a real click gave {real_hits}");
+            assert_eq!(guarded.is_ok(), ok, "{name}: {:?}", guarded.err());
+            assert_eq!(guard_hits, real_hits, "{name}: the guard and a real click disagree");
+            if !ok {
+                assert_eq!(guarded.err().as_deref(), Some(COVERED), "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_the_guard_on_a_point_agrees_with_a_real_click_also_in_frames() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let (port, log) = serve().await;
+        let frame = "position:absolute;left:100px;top:100px;width:300px;height:200px";
+        let inner = "<button id=t style='position:absolute;left:5px;top:5px;width:80px;height:30px'>in</button><script>t.onclick=()=>parent.hit++</script>";
+        let tall = "<div style='height:2000px'></div><button id=t style='position:absolute;left:5px;top:600px;width:80px;height:30px'>in</button><script>t.onclick=()=>parent.hit++</script>";
+        // (name, html, the point of the page, a script that runs after load, the click goes through)
+        let cases: Vec<(&str, String, String, &str, bool)> = vec![
+            (
+                "a glyph of an icon font",
+                "<style>.g::before{content:'\\2605';font-size:30px}</style><i id=t class=g style=\"position:absolute;left:10px;top:10px;display:inline-block;width:40px;height:40px\"></i><script>window.hit=0;t.onclick=()=>hit++</script>".into(),
+                "[30, 30]".into(),
+                "0",
+                true,
+            ),
+            ("a same-site iframe", format!("<script>window.hit=0</script><iframe id=f srcdoc=\"{inner}\" style=\"{frame}\"></iframe>"), "[145, 120]".into(), "0", true),
+            ("a scrolled iframe", format!("<script>window.hit=0</script><iframe id=f srcdoc=\"{tall}\" style=\"{frame}\"></iframe>"), "[145, 165]".into(), "document.getElementById('f').contentWindow.scrollTo(0, 550)", true),
+        ];
+        for (name, html, point, after, ok) in cases {
+            let run = |raw: bool| {
+                let (html, point) = (html.clone(), point.clone());
+                let page = &page;
+                async move {
+                    page.open_page(&html).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    page.eval(&format!("{after}; 0")).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let at = page.eval(&point).await;
+                    let (x, y) = (at[0].as_f64().unwrap(), at[1].as_f64().unwrap());
+                    if raw {
+                        page.raw_click(x, y).await;
+                        return (true, page.hits().await);
+                    }
+                    let approval = bound_for(page, "click", json!({"x": x, "y": y})).await;
+                    let r = approved(page, "click", json!({"x": x, "y": y}), &approval).await;
+                    (r.is_ok(), page.hits().await)
+                }
+            };
+            let (_, real) = run(true).await;
+            let (guard_ok, guard) = run(false).await;
+            assert_eq!(real, i64::from(ok), "{name}: the case itself is wrong");
+            assert!(guard_ok, "{name}");
+            assert_eq!(guard, real, "{name}: the guard and a real click disagree");
+        }
+        // a frame of another site: the page here is only the outer one
+        page.tool("navigate", json!({"url": format!("localhost:{port}/outer")})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let approval = bound_for(&page, "click", json!({"x": 145.0, "y": 120.0})).await;
+        approved(&page, "click", json!({"x": 145.0, "y": 120.0}), &approval).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let seen: Vec<String> = log.lock().unwrap().iter().map(|(path, _, _)| path.clone()).collect();
+        assert_eq!(seen.iter().filter(|p| *p == "/hit").count(), 1, "the click did not reach the frame of another site: {seen:?}");
+        // the parent page covers a frame after the user was asked: nothing is clicked
+        page.open_page(&format!("<script>window.hit=0</script><iframe id=f srcdoc=\"{inner}\" style=\"{frame}\"></iframe>")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let approval = bound_for(&page, "click", json!({"x": 145.0, "y": 120.0})).await;
+        page.eval("const d = document.createElement('div'); d.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%'; document.body.append(d); 0").await;
+        assert_eq!(approved(&page, "click", json!({"x": 145.0, "y": 120.0}), &approval).await.err().as_deref(), Some(COVERED));
+        assert_eq!(page.hits().await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_body_found_when_asked_does_not_hold_what_is_put_there_later() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page("<title>E</title><body style=\"height:600px\"><script>window.hit = 0;</script>").await;
+        // a click on empty page, and typing with nothing focused
+        let click = bound_for(&page, "click", json!({"x": 400.0, "y": 300.0})).await;
+        let typing = bound_for(&page, "type", json!({"text": "x"})).await;
+        page.eval("const b = document.createElement('button'); b.style.cssText = 'position:absolute;left:300px;top:200px;width:300px;height:200px'; b.onclick = () => { window.hit++ }; document.body.append(b); const i = document.createElement('input'); document.body.append(i); i.focus(); 0").await;
+        // refused: by the node, or already by the role of the body, which the new content changes
+        let refusals = [COVERED, CHANGED, FOCUS_MOVED];
+        let err = approved(&page, "click", json!({"x": 400.0, "y": 300.0}), &click).await.err();
+        assert!(err.as_deref().is_some_and(|e| refusals.contains(&e)), "{err:?}");
+        let err = approved(&page, "type", json!({"text": "x"}), &typing).await.err();
+        assert!(err.as_deref().is_some_and(|e| refusals.contains(&e)), "{err:?}");
+        assert_eq!(page.eval("document.querySelector('input').value").await, json!(""));
+        assert_eq!(page.hits().await, 0);
     }
 }

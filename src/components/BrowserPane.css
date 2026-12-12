@@ -1,0 +1,32 @@
+/* the built-in browser: tones and shadows only, the existing theme variables carry glass and flat, light and dark */
+.bp { display: flex; flex-direction: column; gap: 8px; min-width: 0; width: 100%; }
+.bp-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 5px; border-radius: 12px; background: var(--s-raised); box-shadow: var(--sh-1); }
+.bp-ib { display: grid; place-items: center; flex: none; width: 28px; height: 28px; padding: 0; border-radius: 8px; color: var(--text-dim); background: transparent; transition: background .15s, color .15s; }
+.bp-ib:hover:not(:disabled) { background: var(--track); color: var(--text); }
+.bp-ib:disabled { opacity: .4; cursor: default; }
+.bp-url { flex: 1 1 140px; min-width: 0; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; font-size: 12.5px; color: var(--text); background: var(--s-sunken); outline: none; text-overflow: ellipsis; }
+.bp-url[readonly] { color: var(--text-soft); }
+.bp-pill { display: inline-flex; align-items: center; gap: 5px; flex: none; height: 24px; padding: 0 9px; border-radius: 99px; font-size: 11.5px; font-weight: 550; white-space: nowrap; color: var(--text-dim); background: var(--s-sunken); }
+.bp-pill.you { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.bp-act { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 28px; padding: 0 11px; border-radius: 8px; font-size: 12px; font-weight: 500; white-space: nowrap; color: var(--text-soft); background: var(--s-sunken); transition: background .15s, color .15s, filter .15s; }
+.bp-act:hover { color: var(--text); background: var(--track); }
+.bp-act.primary { color: var(--on-accent, #fff); background: var(--accent); }
+.bp-act.primary:hover { color: var(--on-accent, #fff); background: var(--accent); filter: brightness(1.1); }
+.bp-ib:focus-visible, .bp-act:focus-visible, .bp-url:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); outline: none; }
+
+/* the page's own title: plain text, one line */
+.bp-title { padding: 0 4px; font-size: 11.5px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bp-note { margin: 0; padding: 0 4px; font-size: 12px; color: var(--text-dim); }
+.bp-note.err { color: var(--red, #f87171); }
+
+/* the picture keeps the page's 1280x800 ratio and never stretches */
+.bp-stage { position: relative; width: 100%; aspect-ratio: 1280 / 800; border-radius: 12px; overflow: hidden; background: var(--s-sunken); box-shadow: var(--sh-1); user-select: none; -webkit-user-select: none; }
+.bp-stage:focus-within { box-shadow: var(--sh-1), 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+.bp-stage.user.live { cursor: default; }
+.bp-img { display: block; width: 100%; height: 100%; object-fit: contain; -webkit-user-drag: none; pointer-events: none; }
+.bp-stage:not(.live) .bp-img { visibility: hidden; }
+.bp-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; text-align: center; font-size: 12.5px; line-height: 1.5; color: var(--text-dim); }
+.bp-empty p { margin: 0; max-width: 46ch; }
+/* holds the focus and receives keys, paste and IME; never seen */
+.bp-keys { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; overflow: hidden; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .bp-ib, .bp-act { transition: none; } }

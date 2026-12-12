@@ -673,10 +673,15 @@ type ApprovalEvent = {
   browser?: BrowserContext | null;
 };
 
+/** Settles when `approval_reset` has returned. It clears the browser pane's watchers too, so a pane
+ *  sends its first "watch on" only after this. */
+let resetDone!: () => void;
+export const approvalReset: Promise<void> = new Promise((r) => { resetDone = r; });
+
 /** Shows agents' questions in their threads. App starts it once. */
 export function startApprovals() {
   // questions open before a reload show as stopped; tell the CLI so too
-  void invoke("approval_reset").catch(() => {});
+  void invoke("approval_reset").catch(() => {}).finally(resetDone);
   const offs = [
     listen<ApprovalEvent>("approval-request", ({ payload: e }) => {
       if (!chats.some((c) => c.id === e.chatId)) { void invoke("approval_reply", { request: e.request, decision: "denied", reason: "The thread is gone." }); return; }

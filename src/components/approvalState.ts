@@ -160,7 +160,7 @@ const PAGE_TEXT_MAX = 300;
 /** Text the page wrote (address, element name) for the box: one line, what cannot be seen shown as
  *  escapes, and cut at 300 characters with a mark. It is data: the box never styles it as its own
  *  words. A text that ends in a closing quote keeps it when it is cut. */
-function pageText(text: string): string {
+export function pageText(text: string): string {
   // eslint-disable-next-line no-control-regex
   const one = escapeHidden(text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")).replace(/\s+/g, " ").trim();
   if (one.length <= PAGE_TEXT_MAX) return one;

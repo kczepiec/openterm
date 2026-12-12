@@ -230,6 +230,7 @@ describe("watch chain", () => {
 describe("isNoBrowser", () => {
   it("recognises the missing-browser error", () => {
     expect(isNoBrowser("No Chromium browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium to use the OpenTerm browser.")).toBe(true);
+    expect(isNoBrowser("The built-in browser is not available on this system.")).toBe(true);
     expect(isNoBrowser("something else")).toBe(false);
   });
 });

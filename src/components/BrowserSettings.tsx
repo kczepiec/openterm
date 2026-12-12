@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Trash2 } from "lucide-react";
-import { api } from "../api";
+import { api, isMac } from "../api";
 import { useT } from "../i18n";
 import { pageText } from "./approvalState";
 
@@ -36,7 +36,7 @@ export function BrowserSettings() {
     <section className="set-group">
       <div className="set-card">
         <Row title={t("browser.inUseBy")} hint={t("browser.settingsHint")}>
-          {vendor === undefined ? null : <span className="set-value">{name ?? t("browser.noBrowser")}</span>}
+          {vendor === undefined ? null : <span className="set-value">{name ?? t(isMac ? "browser.noBrowser" : "browser.notHere")}</span>}
         </Row>
         <Row title={t("browser.clearData")} hint={t("browser.clearDataHint")}>
           {confirm ? null : <button className="btn sm ghost-danger" disabled={busy} onClick={() => { setMsg(null); setConfirm(true); }}><Trash2 size={13} />{t("browser.clearData")}</button>}

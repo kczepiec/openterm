@@ -79,7 +79,7 @@ Claude Code agents can open pages, read them, take screenshots, click, type and 
 - **What stays elsewhere.** Claude Code keeps its own transcripts of each conversation, with the text agents typed and the screenshots they took. Clearing browser data does not remove them.
 - **You answer the page's dialogs.** When a page shows an alert, a confirm or a prompt, it waits for you: the pane shows what it says, and only you can answer. The agent reads what the page said and whether you chose OK or Cancel, never what you typed, and cannot act in the browser before that. A page that keeps asking can be closed. Leaving a page with unsaved changes is always allowed.
 
-It needs Google Chrome, Microsoft Edge, Brave or Chromium installed. Codex agents, group chats and read-only mode do not get the browser.
+It needs Google Chrome, Microsoft Edge, Brave or Chromium installed, and macOS. Codex agents, group chats and read-only mode do not get the browser.
 
 ### Agents folder
 

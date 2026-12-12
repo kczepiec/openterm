@@ -1176,7 +1176,7 @@ mod tests {
             }
         }
         // a plain agent turn does get them
-        assert!(crate::board_mcp::browser_offered(&board_run(b(), None, false, browser_turn(Kind::Claude, false, "default"))));
+        assert_eq!(crate::board_mcp::browser_offered(&board_run(b(), None, false, browser_turn(Kind::Claude, false, "default"))), crate::browser::AVAILABLE);
         // a judgement turn, a Codex turn and a plan turn do not
         assert!(!browser_turn(Kind::Claude, true, "default") && !browser_turn(Kind::Codex, false, "default") && !browser_turn(Kind::Claude, false, "plan"));
     }

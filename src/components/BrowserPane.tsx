@@ -300,7 +300,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
         {empty && (
           <div className="bp-empty">
             {tab.phase === "starting" || (tab.phase === "live" && !tab.hasFrame) ? <p>{t("browser.starting")}</p> : null}
-            {tab.phase === "nobrowser" && <p>{t("browser.noBrowser")}</p>}
+            {tab.phase === "nobrowser" && <p>{t(isMac ? "browser.noBrowser" : "browser.notHere")}</p>}
             {tab.phase === "failed" && <p>{t("browser.openFailed")}</p>}
             {tab.phase === "gone" && <p>{t("browser.gone")}</p>}
             {(tab.phase === "failed" || tab.phase === "gone") && (

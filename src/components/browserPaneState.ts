@@ -338,5 +338,5 @@ export function tabReduce(s: Tab, e: TabEvent): Tab {
   }
 }
 
-/** True for the backend's "no browser installed" error. */
-export const isNoBrowser = (err: unknown): boolean => String(err).startsWith("No Chromium browser found");
+/** True for the backend's errors "no browser installed" and "not available on this system": trying again is no use. */
+export const isNoBrowser = (err: unknown): boolean => /^(No Chromium browser found|The built-in browser is not available)/.test(String(err));

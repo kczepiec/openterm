@@ -6,17 +6,26 @@ use crate::cdp::{Cdp, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
+#[cfg(unix)]
 use tokio::net::unix::pipe;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+#[cfg(unix)]
+use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, Mutex};
 
+/// Whether the built-in browser works on this system. Elsewhere the crate compiles without it: agents are
+/// offered no browser tools, and the Browser view says that it is not available.
+pub const AVAILABLE: bool = cfg!(target_os = "macos");
+const NOT_HERE: &str = "The built-in browser is not available on this system.";
 const NO_BROWSER: &str = "No Chromium browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium to use the OpenTerm browser.";
 const IN_USE: &str = "The browser profile is in use by another OpenTerm or the browser failed to start.";
 const FIRST_REPLY: Duration = Duration::from_secs(10);
@@ -250,6 +259,7 @@ impl BrowserState {
 
 /// Kills the browser and everything it started. The browser leads its own process group.
 pub(crate) fn kill(child: &mut Child) {
+    #[cfg(unix)]
     if let Some(pid) = child.id() {
         unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
     }
@@ -280,6 +290,7 @@ pub fn shutdown(app: &AppHandle) {
     }
 }
 
+#[cfg(unix)]
 fn cloexec(fd: RawFd) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
@@ -287,6 +298,7 @@ fn cloexec(fd: RawFd) {
     }
 }
 
+#[cfg(unix)]
 fn nonblocking(fd: RawFd) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -295,6 +307,7 @@ fn nonblocking(fd: RawFd) {
 }
 
 /// A pipe with close-on-exec set on both ends: (read, write).
+#[cfg(unix)]
 fn make_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as RawFd; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -308,6 +321,7 @@ fn make_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 /// Runs `program` with one pipe it reads on fd 3 and one it writes on fd 4. Only the
 /// child holds those ends; ours are close-on-exec, so no other process we start can
 /// inherit control of the program, and we see EOF when it dies.
+#[cfg(unix)]
 fn launch(program: &Path, args: &[String]) -> std::io::Result<(Child, pipe::Sender, pipe::Receiver)> {
     let (child_reads, we_write) = make_pipe()?;
     let (we_read, child_writes) = make_pipe()?;
@@ -335,6 +349,12 @@ fn launch(program: &Path, args: &[String]) -> std::io::Result<(Child, pipe::Send
     let tx = pipe::Sender::from_owned_fd(we_write)?;
     let rx = pipe::Receiver::from_owned_fd(we_read)?;
     Ok((child, tx, rx))
+}
+
+/// Never reached: without `AVAILABLE` nothing is started.
+#[cfg(not(unix))]
+fn launch(_program: &Path, _args: &[String]) -> std::io::Result<(Child, tokio::io::Empty, tokio::io::Empty)> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 pub struct Running {
@@ -584,6 +604,9 @@ pub fn old_cache_root(app: &AppHandle) -> Result<PathBuf, String> {
 async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, String> {
     if let Some(cdp) = state.alive() {
         return Ok(cdp);
+    }
+    if !AVAILABLE {
+        return Err(NOT_HERE.into());
     }
     let home = dirs::home_dir().unwrap_or_default();
     let installed = find_browser(&home, |p| p.exists()).ok_or(NO_BROWSER)?;

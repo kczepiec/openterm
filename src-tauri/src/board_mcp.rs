@@ -144,9 +144,10 @@ pub struct BoardRun {
 }
 
 /// Whether the browser tools are offered to this turn: Claude, an agent's own chat turn (a group
-/// thread shares one tab among members, so it gets none). The user's own tab is no chat's.
+/// thread shares one tab among members, so it gets none), where the browser works at all. The user's own
+/// tab is no chat's.
 pub fn browser_offered(run: &BoardRun) -> bool {
-    run.claude && !run.group && !run.agent_id.is_empty() && run.chat_id != crate::browser_pane::USER_CHAT
+    crate::browser::AVAILABLE && run.claude && !run.group && !run.agent_id.is_empty() && run.chat_id != crate::browser_pane::USER_CHAT
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -1437,7 +1438,7 @@ mod tests {
         assert!(!without.iter().any(|n| n.starts_with("browser_")));
         // the turn decides: a Claude agent's own turn, nothing else
         let on = BoardRun { claude: true, ..run(false) };
-        assert!(browser_offered(&on));
+        assert_eq!(browser_offered(&on), crate::browser::AVAILABLE);
         assert!(!browser_offered(&run(false)));
         assert!(!browser_offered(&BoardRun { group: true, ..on.clone() }));
         assert!(!browser_offered(&BoardRun { agent_id: String::new(), ..on }));
@@ -1823,7 +1824,7 @@ mod tests {
     #[test]
     fn the_users_own_tab_gets_no_browser_tools() {
         let on = BoardRun { claude: true, chat_id: "chat".into(), ..run(false) };
-        assert!(browser_offered(&on));
+        assert_eq!(browser_offered(&on), crate::browser::AVAILABLE);
         assert!(!browser_offered(&BoardRun { chat_id: crate::browser_pane::USER_CHAT.into(), ..on }));
     }
 

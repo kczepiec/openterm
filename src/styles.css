@@ -448,6 +448,8 @@ input[type="number"].field::-webkit-inner-spin-button { -webkit-appearance: none
 
 /* ---------- settings dialog ---------- */
 .set-overlay { padding: 0; align-items: center; }
+/* focused by script when a modal opens, so the keyboard is in it: no ring */
+.modals, .modals [role="dialog"] { outline: none; }
 .set-dialog { display: flex; width: min(920px, calc(100vw - 48px)); height: min(640px, calc(100vh - 80px)); border-radius: 16px; overflow: hidden;
   background: var(--bg-popup); border: 1px solid var(--border-strong);
   box-shadow: inset 0 1px 0 rgba(255,255,255,.05), 0 2px 6px rgba(0,0,0,.25), 0 30px 80px rgba(0,0,0,.45); animation: pop-in var(--dur) var(--ease-out); }

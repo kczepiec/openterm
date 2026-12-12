@@ -1,3 +1,7 @@
+mod cdp;
+mod browser;
+mod browser_tools;
+mod browser_pane;
 mod agent_tasks;
 mod skills;
 mod agent_mcp;
@@ -22,6 +26,8 @@ mod secrets;
 mod ssh;
 mod util;
 
+use tauri::{Emitter, Manager};
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -35,6 +41,7 @@ pub fn run() {
         .manage(mcp::McpState::default())
         .manage(board_mcp::BoardMcpState::default())
         .manage(brew::BrewState::default())
+        .manage(browser::BrowserState::default())
         .setup(|app| {
             // Data from the pre-rename identifier must be in place before the WebView opens.
             migrate::run(app.handle());
@@ -49,6 +56,10 @@ pub fn run() {
                     let _ = win.set_focus();
                 }
             });
+            let events = app.handle().clone();
+            app.state::<browser::BrowserState>().set_sink(std::sync::Arc::new(move |name, payload| {
+                let _ = events.emit(name, payload);
+            }));
             mcp::init(app.handle());
             board_mcp::init(app.handle());
             automations::init(app.handle());
@@ -154,6 +165,17 @@ pub fn run() {
             board_mcp::board_tool_reply,
             board_mcp::approval_reply,
             board_mcp::approval_reset,
+            board_mcp::browser_handoff_done,
+            browser_pane::browser_open,
+            browser_pane::browser_watch,
+            browser_pane::browser_frame_done,
+            browser_pane::browser_input,
+            browser_pane::browser_control,
+            browser_pane::browser_go,
+            browser_pane::browser_clear_data,
+            browser_pane::browser_close,
+            browser_pane::browser_info,
+            browser_pane::browser_tabs,
             board_mcp::team_reply,
             board_mcp::team_reset,
             approval::agent_audit_read,
@@ -177,6 +199,11 @@ pub fn run() {
             proxmox::proxmox_tasks,
             proxmox::proxmox_task_status,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                browser::shutdown(app);
+            }
+        });
 }

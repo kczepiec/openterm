@@ -193,6 +193,18 @@ fn bash_risk(cmd: &str) -> Risk {
     Risk { level, reasons, host }
 }
 
+/// The browser tools that change what the page shows or does. Every one asks the user each
+/// time: they are never allowed (not by the base list, a saved pattern or a mode) and never
+/// offered as "Always allow".
+pub const BROWSER_ACTIONS: &[&str] = &[
+    "mcp__openterm_board__browser_navigate",
+    "mcp__openterm_board__browser_click",
+    "mcp__openterm_board__browser_type",
+    "mcp__openterm_board__browser_key",
+    "mcp__openterm_board__browser_scroll",
+    "mcp__openterm_board__browser_back",
+];
+
 pub fn classify(tool: &str, input: &Value) -> Risk {
     let arg = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("");
     let plain = |level: Level, why: &str| Risk { level, reasons: if why.is_empty() { vec![] } else { vec![why.to_string()] }, host: None };
@@ -202,9 +214,13 @@ pub fn classify(tool: &str, input: &Value) -> Risk {
     if matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
         return plain(Level::Medium, "changes files");
     }
+    if BROWSER_ACTIONS.contains(&tool) {
+        return plain(Level::Medium, "acts in the browser");
+    }
     if let Some(rest) = tool.strip_prefix("mcp__") {
         let name = rest.rsplit("__").next().unwrap_or(rest);
         return match name {
+            "browser_snapshot" | "browser_screenshot" if tool.starts_with("mcp__openterm_board__") => plain(Level::Low, "reads the browser page"),
             "exec" | "terminal_run" => bash_risk(arg("command")),
             "terminal_send" => bash_risk(arg("text")),
             "files_write" => plain(Level::Medium, "changes files"),
@@ -280,6 +296,7 @@ pub fn suggest_patterns(tool: &str, input: &Value, risk: &Risk) -> Vec<String> {
         return vec![];
     }
     if tool != "Bash" {
+        // `valid_pattern` refuses the browser actions, so this is empty for them
         return if valid_pattern(tool) { vec![tool.to_string()] } else { vec![] };
     }
     let Some(cmd) = input.get("command").and_then(|v| v.as_str()) else { return vec![] };
@@ -303,6 +320,9 @@ pub fn valid_pattern(p: &str) -> bool {
     }
     if matches!(p, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
         return true;
+    }
+    if BROWSER_ACTIONS.contains(&p) {
+        return false;
     }
     let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if let Some(rest) = p.strip_prefix("mcp__") {
@@ -406,6 +426,14 @@ pub fn base_allow(servers: &[(String, String)]) -> Vec<String> {
     v
 }
 
+/// The page a browser action was approved for: its address without query and fragment (they can
+/// carry tokens), and the element as the box showed it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AuditPage {
+    pub url: String,
+    pub target: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AuditEntry {
     pub at: u64,
@@ -417,6 +445,9 @@ pub struct AuditEntry {
     pub risk: Level,
     pub decision: String,
     pub reason: Option<String>,
+    /// Browser actions only, and only when there was a page to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<AuditPage>,
 }
 
 const LOG: &str = "agent-audit.jsonl";
@@ -703,6 +734,39 @@ mod tests {
     }
 
     #[test]
+    fn no_always_allow_for_browser_actions() {
+        for a in BROWSER_ACTIONS {
+            let risk = classify(a, &json!({}));
+            assert_eq!(risk.level, Level::Medium, "{a}");
+            assert_eq!(risk.reasons, vec!["acts in the browser".to_string()], "{a}");
+            assert!(suggest_patterns(a, &json!({}), &risk).is_empty(), "{a}");
+            assert!(!valid_pattern(a), "{a}");
+        }
+        let snap = "mcp__openterm_board__browser_snapshot";
+        let risk = classify(snap, &json!({}));
+        assert_eq!((risk.level, risk.reasons.clone()), (Level::Low, vec!["reads the browser page".to_string()]));
+        assert_eq!(suggest_patterns(snap, &json!({}), &risk), vec![snap.to_string()]);
+        let shot = "mcp__openterm_board__browser_screenshot";
+        assert_eq!(classify(shot, &json!({})).reasons, vec!["reads the browser page".to_string()]);
+    }
+
+    #[test]
+    fn browser_actions_are_valid_ask_patterns() {
+        assert_eq!(BROWSER_ACTIONS.len(), 6);
+        for a in BROWSER_ACTIONS {
+            assert!(valid_ask_pattern(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_for_the_whole_server_is_not_a_pattern() {
+        // an allow rule for the server would reach the actions too
+        for p in ["mcp__openterm_board", "mcp__openterm_board__*", "mcp__openterm_board__browser_*"] {
+            assert!(!valid_pattern(p), "{p}");
+        }
+    }
+
+    #[test]
     fn ask_patterns_allow_refused_words_but_nothing_odd() {
         for p in ASK_DEFAULTS {
             assert!(valid_ask_pattern(p), "{p}");
@@ -728,7 +792,7 @@ mod tests {
     fn audit_rotates() {
         let dir = std::env::temp_dir().join(format!("ot-audit-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = AuditEntry { at: 1, agent_id: "a".into(), agent: "A".into(), chat_id: "c".into(), tool: "Bash".into(), input: json!({ "command": "ls" }), risk: Level::Low, decision: "allowed".into(), reason: None };
+        let e = AuditEntry { at: 1, agent_id: "a".into(), agent: "A".into(), chat_id: "c".into(), tool: "Bash".into(), input: json!({ "command": "ls" }), risk: Level::Low, decision: "allowed".into(), reason: None, page: None };
         for _ in 0..20 {
             append_to(&dir, &e, 400).unwrap();
         }
@@ -737,6 +801,17 @@ mod tests {
         let all = read_from(&dir, None, 1000);
         assert!(!all.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_entries_with_and_without_a_page_read_back() {
+        let old = r#"{"at":1,"agent_id":"a","agent":"A","chat_id":"c","tool":"Bash","input":{},"risk":"low","decision":"allowed","reason":null}"#;
+        let e: AuditEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(e.page, None);
+        assert!(!serde_json::to_string(&e).unwrap().contains("page"));
+        let e = AuditEntry { page: Some(AuditPage { url: "https://a.example/p".into(), target: Some("button \"Go\"".into()) }), ..e };
+        let back: AuditEntry = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back.page, e.page);
     }
 
     #[test]

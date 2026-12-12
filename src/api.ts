@@ -30,6 +30,15 @@ export interface GitStatus {
   changed: number;
 }
 
+export type BrowserControl = "agent" | "user";
+export interface BrowserTab {
+  url: string;
+  title: string;
+  control: BrowserControl;
+  width: number;
+  height: number;
+}
+
 export const api = {
   systemStats: () => invoke<SystemStats>("system_stats"),
   containers: () => invoke<Container[] | null>("docker_containers"),
@@ -43,6 +52,15 @@ export const api = {
   shellName: () => invoke<string>("shell_name"),
   ptyCwd: (id: number) => invoke<string | null>("pty_cwd", { id }),
   ptyWrite: (id: number, data: string) => invoke<void>("pty_write", { id, data }),
+  // built-in browser (src-tauri/src/browser_pane.rs)
+  browserOpen: (chatId: string) => invoke<BrowserTab>("browser_open", { chatId }),
+  browserWatch: (chatId: string, watcher: string, on: boolean) => invoke<void>("browser_watch", { chatId, watcher, on }),
+  browserFrameDone: (chatId: string, seq: number) => invoke<void>("browser_frame_done", { chatId, seq }),
+  browserInput: (chatId: string, input: object) => invoke<void>("browser_input", { chatId, input }),
+  browserControl: (chatId: string, control: BrowserControl) => invoke<void>("browser_control", { chatId, control }),
+  browserGo: (chatId: string, action: "back" | "forward" | "reload" | "url", url?: string) => invoke<void>("browser_go", { chatId, action, url }),
+  browserClearData: () => invoke<void>("browser_clear_data"),
+  browserInfo: () => invoke<string | null>("browser_info"),
 };
 
 export const isMac = navigator.userAgent.includes("Mac");

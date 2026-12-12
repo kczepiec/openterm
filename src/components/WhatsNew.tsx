@@ -49,7 +49,7 @@ export default function WhatsNew({ entries, onClose }: { entries: Entry[]; onClo
   }, []);
   return (
     <div className="overlay wn-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="wn-sheet" role="dialog" aria-labelledby="wn-title">
+      <div className="wn-sheet" role="dialog" tabIndex={-1} aria-labelledby="wn-title">
         <header className="wn-head">
           <div className="wn-logo" ref={logo}><OpenTermLogo size={40} /></div>
           <span className="wn-pill">{t("whatsNew.updated", { version: latest.version })}</span>

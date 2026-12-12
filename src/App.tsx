@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Boxes, ChevronDown, ChevronRight, ChevronUp, Cog, Folder, ListTree, Network, Plus, ScrollText,
-  Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, PanelLeft, Pin, PinOff, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot, SquareKanban,
+  Globe, Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, PanelLeft, Pin, PinOff, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot, SquareKanban,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -25,6 +25,7 @@ import { tr, useLang, useT } from "./i18n";
 import ProxmoxView from "./components/ProxmoxView";
 import AutomationsView from "./components/AutomationsView";
 import AgentsView from "./components/AgentsView";
+import BrowserView from "./components/BrowserView";
 import BoardView from "./components/BoardView";
 import { getCards, migrateAutoMode, setBoardWs, startApprovals, startBoardTools, startFlows, startTeams } from "./components/agentChat";
 import { startJiraSync, syncJira } from "./components/jiraSync";
@@ -48,7 +49,7 @@ interface Tab {
   panes: Pane[]; focused: number; dir: "row" | "column"; ratio: number;
 }
 
-type View = "terminal" | "sessions" | "history" | "ssh" | "files" | "monitor" | "proxmox" | "containers" | "ports" | "packages" | "snippets" | "automations" | "agents" | "board" | "logs" | "vault" | "settings";
+type View = "terminal" | "sessions" | "history" | "ssh" | "files" | "monitor" | "proxmox" | "containers" | "ports" | "packages" | "snippets" | "automations" | "agents" | "board" | "logs" | "browser" | "vault" | "settings";
 
 const NAV_DEF: { id: View; icon: typeof TerminalSquare }[] = [
   { id: "terminal", icon: TerminalSquare },
@@ -66,6 +67,7 @@ const NAV_DEF: { id: View; icon: typeof TerminalSquare }[] = [
   { id: "agents", icon: Bot },
   { id: "board", icon: SquareKanban },
   { id: "logs", icon: ScrollText },
+  { id: "browser", icon: Globe },
   { id: "vault", icon: KeyRound },
   { id: "settings", icon: SettingsIcon },
 ];
@@ -104,6 +106,10 @@ export default function App() {
   const [tabs, setTabs] = useState<Tab[]>(() => restoreLayout(currentWsId));
   const [activeId, setActiveId] = useState(() => tabs[0].id);
   const [view, setViewRaw] = useState<View>("terminal");
+  // the agent chat the Browser view shows first (from a handoff card of a thread that has no pane)
+  const [browserFocus, setBrowserFocus] = useState<string | null>(null);
+  // an agent's tab is asked for once: opening the Browser any other way shows the user's own
+  useEffect(() => { if (view !== "browser") setBrowserFocus(null); }, [view]);
   const [slim, setSlim] = useState(() => localStorage.getItem("openterm.sidebar.slim") === "1");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"look" | "mcp" | "providers">("look");
@@ -180,6 +186,28 @@ export default function App() {
   const [projects, setProjectsState] = useState<string[] | null>(() => load<string[] | null>("projects", null));
   const [favSnippets, setFavSnippetsState] = useState<string[]>(() => load("snippetFavorites", []));
   const [pendingRun, setPendingRun] = useState<{ snippet: RunnableSnippet; enter: boolean } | null>(null);
+
+  // A modal covers the whole app: what is behind it is inert, the focus moves into it, and goes back
+  // when it closes (unless closing it put the focus somewhere else).
+  const newsOpen = !onboarding && news.length > 0;
+  const covered = settingsOpen || palette || !!pendingRun || onboarding || tourOn || newsOpen;
+  const modals = useRef<HTMLDivElement>(null);
+  const wasCovered = useRef(false);
+  const behind = useRef<Element | null>(null);
+  // read before the commit makes the app inert, which takes the focus away
+  if (covered && !wasCovered.current) behind.current = document.activeElement;
+  useLayoutEffect(() => {
+    const free = () => { const at = document.activeElement; return !at || at === document.body || at === modals.current || !!at.closest("[inert]"); };
+    if (covered && free()) (modals.current?.querySelector<HTMLElement>("[role=dialog]") ?? modals.current)?.focus();
+    // after the key that closed it: an Enter would go on to press the button that gets the focus
+    if (!covered && wasCovered.current) setTimeout(() => {
+      if (wasCovered.current || !free()) return;
+      if (behind.current instanceof HTMLElement && behind.current !== document.body) behind.current.focus({ preventScroll: true });
+      // open since the start (release notes, onboarding): the terminal could not take the focus then
+      else if (view === "terminal") focusedPane()?.term.focus();
+    });
+    wasCovered.current = covered;
+  }, [covered, settingsOpen, palette, pendingRun, onboarding, tourOn, newsOpen]);
   const [conns, setConnsState] = useState<SshConn[]>([]);
   const [sshStatus, setSshStatus] = useState<Record<string, boolean | undefined>>({});
 
@@ -418,7 +446,8 @@ export default function App() {
     if (!pane) return;
     setView("terminal");
     api.ptyWrite(pane.ptyId, enter ? text + "\r" : text);
-    pane.term.focus();
+    // after the commit: while a dialog that runs this is still open, the terminal is inert
+    setTimeout(() => pane.term.focus());
   }, []);
 
   /** Snippets with {{placeholders}} or destructive commands go through the dialog first. */
@@ -541,7 +570,7 @@ export default function App() {
   return (
     <div className={`app ${isMac ? "mac" : "win"} ${fullscreen ? "fullscreen" : ""} ${theme.light ? "light" : ""}`}>
       {/* ---------- top bar ---------- */}
-      <div className="topbar" data-tauri-drag-region>
+      <div className="topbar" data-tauri-drag-region inert={covered}>
         <div className="brand" data-tauri-drag-region>
           <OpenTermLogo size={22} />
           <span data-tauri-drag-region>OpenTerm</span>
@@ -579,7 +608,7 @@ export default function App() {
         </div>
       </div>
 
-      <div className="body">
+      <div className="body" inert={covered}>
         {/* ---------- sidebar ---------- */}
         <nav className={`sidebar${slim ? " slim" : ""}`}>
           <div className="side-label">{t("app.workspace")}</div>
@@ -725,7 +754,9 @@ export default function App() {
             {view === "vault" && <VaultView />}
             {view === "automations" && <AutomationsView onCommand={(command, title) => openTab({ command, title })} />}
             {view === "agents" && <AgentsView projects={projects ?? []} onOpenTerminal={(cwd) => openTab({ cwd })}
-              onOpenProviders={() => { setSettingsTab("providers"); setSettingsOpen(true); }} />}
+              onOpenProviders={() => { setSettingsTab("providers"); setSettingsOpen(true); }}
+              onOpenBrowser={(chatId) => { setBrowserFocus(chatId); setView("browser"); }} />}
+            {view === "browser" && <BrowserView focus={browserFocus} />}
             {view === "board" && <BoardView projects={projects ?? []} ws={currentWs} wsName={workspaces.find((w) => w.id === currentWs)?.name ?? ""} />}
             {view === "logs" && <LogsView containers={containers} onOpen={openLogs} />}
 
@@ -750,15 +781,17 @@ export default function App() {
         </div>
       </div>
 
-      {pendingRun && <SnippetRunDialog snippet={pendingRun.snippet} enter={pendingRun.enter} onRun={sendToTerminal} onClose={() => setPendingRun(null)} />}
-      {palette && <CommandPalette commands={commands} dynamic={dynamicCommands} onClose={() => setPalette(false)} />}
-      {onboarding && (
-        <Onboarding nav={NAV} hidden={settings.hiddenNav} setHidden={(hiddenNav) => patchSettings({ hiddenNav })}
-          onDone={(tour) => { setOnboarding(false); save("onboarded", true); if (tour) startTour(); }} />
-      )}
-      {tourOn && <Tour onClose={() => setTourOn(false)} />}
-      {!onboarding && news.length > 0 && <WhatsNew entries={news} onClose={() => setNews([])} />}
-      {settingsOpen && <SettingsView settings={settings} setSettings={setSettings} shell={shell} initialTab={settingsTab} nav={NAV} onGuide={startTour} onCommand={(command, title) => openTab({ command, title })} onClose={() => { setSettingsOpen(false); setSettingsTab("look"); }} />}
+      <div ref={modals} className="modals" tabIndex={-1}>
+        {pendingRun && <SnippetRunDialog snippet={pendingRun.snippet} enter={pendingRun.enter} onRun={sendToTerminal} onClose={() => setPendingRun(null)} />}
+        {palette && <CommandPalette commands={commands} dynamic={dynamicCommands} onClose={() => setPalette(false)} />}
+        {onboarding && (
+          <Onboarding nav={NAV} hidden={settings.hiddenNav} setHidden={(hiddenNav) => patchSettings({ hiddenNav })}
+            onDone={(tour) => { setOnboarding(false); save("onboarded", true); if (tour) startTour(); }} />
+        )}
+        {tourOn && <Tour onClose={() => setTourOn(false)} />}
+        {newsOpen && <WhatsNew entries={news} onClose={() => setNews([])} />}
+        {settingsOpen && <SettingsView settings={settings} setSettings={setSettings} shell={shell} initialTab={settingsTab} nav={NAV} onGuide={startTour} onCommand={(command, title) => openTab({ command, title })} onClose={() => { setSettingsOpen(false); setSettingsTab("look"); }} />}
+      </div>
     </div>
   );
 }

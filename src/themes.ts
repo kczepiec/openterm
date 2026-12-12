@@ -114,6 +114,9 @@ export function applyTheme(t: Theme, opacity: number) {
   // Borderless design: surfaces separate by tone and shadow, not outlines.
   s.setProperty("--border", "transparent");
   s.setProperty("--border-strong", "transparent");
+  // text on a tinted badge: 4.5:1 or better on the tint over the surface, light and dark
+  s.setProperty("--warn-text", t.light ? "#7a4a00" : "#e0b357");
+  s.setProperty("--danger-text", t.light ? "#a61b1b" : "#f87171");
   s.setProperty("--track", t.light ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.08)");
   document.documentElement.style.colorScheme = t.light ? "light" : "dark";
 }

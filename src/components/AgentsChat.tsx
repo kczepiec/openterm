@@ -6,10 +6,11 @@ import { ArrowUp, Brain, Check, SquareKanban, ChevronDown, ChevronRight, FileTex
 import { useT } from "../i18n";
 import type { PermissionMode } from "./Providers";
 import { splitFences, TextBlock } from "./AiPanel";
-import { sendChat, stopChat, type Agent, type Chat, type ChatItem, type FlowItem, type Mood } from "./agentChat";
+import { sendChat, stopChat, useBrowserUi, type Agent, type Chat, type ChatItem, type FlowItem, type Mood } from "./agentChat";
 import { stageLine } from "./flowState";
 import { AgentProposalBox, CardBox, PinnedCards } from "./BoardChat";
 import { ApprovalBox } from "./ApprovalBox";
+import { HandoffBox } from "./HandoffBox";
 
 export const MODES: { id: PermissionMode; label: string }[] = [
   { id: "auto", label: "agents.auto" },
@@ -196,8 +197,14 @@ function FileChip({ path, onRemove }: { path: string; onRemove?: () => void }) {
 const pastedName = (f: File, i: number) => f.name || `pasted-${i + 1}.${(f.type.split("/")[1] || "bin").replace("jpeg", "jpg")}`;
 
 /** One conversation of an agent: messages and a composer. */
-export function ThreadView({ chat, agent, busy, empty, pins = true }: { chat: Chat; agent: Agent; busy: boolean; empty?: React.ReactNode; pins?: boolean }) {
+export function ThreadView({ chat, agent, busy, empty, pins = true, onOpenBrowser }: {
+  chat: Chat; agent: Agent; busy: boolean; empty?: React.ReactNode; pins?: boolean;
+  /** Shows the chat's browser; the handoff card offers it while the browser is not on screen. */
+  onOpenBrowser?: () => void;
+}) {
   const t = useT();
+  const ui = useBrowserUi();
+  const handoffs = ui.handoffs.filter((h) => h.chatId === chat.id);
   const [text, setText] = useState("");
   const [files, setFiles] = useState<string[]>([]);
   const [fileError, setFileError] = useState("");
@@ -237,7 +244,7 @@ export function ThreadView({ chat, agent, busy, empty, pins = true }: { chat: Ch
     return () => { dead = true; off?.(); };
   }, []);
 
-  const count = chat.items.length;
+  const count = chat.items.length + handoffs.length;
   useEffect(() => { scroller.current?.scrollTo({ top: scroller.current.scrollHeight }); }, [count, chat.id]);
   useEffect(() => { area.current?.focus(); }, [chat.id]);
 
@@ -279,6 +286,7 @@ export function ThreadView({ chat, agent, busy, empty, pins = true }: { chat: Ch
                 )}
               </div>
             ))}
+        {handoffs.map((h) => <HandoffBox key={h.request} item={h} paneOpen={ui.open.has(chat.id)} onOpenBrowser={onOpenBrowser} />)}
       </div>
 
       <div className={`ac-compose${dropping ? " drop" : ""}`} ref={box}>

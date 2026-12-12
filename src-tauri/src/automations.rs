@@ -1140,6 +1140,7 @@ async fn run_host(
                             cwd: Some(c.cwd.clone()),
                             team: None,
                             group: false,
+                            claude: false,
                         });
                         r.allow = c.allow.clone();
                         r.no_cards = true;

@@ -3,13 +3,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ConnectorsTab, useConnectors } from "./AgentConnectors";
 import { AgentPermissions } from "./AgentPermissions";
-import { Archive, ArchiveRestore, Dices, Plug, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Lock, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
+import { Archive, ArchiveRestore, Dices, Globe, Plug, Download, FolderInput, Pencil, Puzzle, ArrowLeft, Brain, CalendarClock, Inbox, Lock, Repeat, CircleCheck, CircleDashed, CircleX, Folder, ListTodo, Loader2, MessageSquare, Play, Plus,
   Settings2, ShieldCheck, SquareTerminal, Trash2, User, Cpu, X, ShieldQuestion } from "lucide-react";
 import { locale, useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders } from "./Providers";
 import { AgentAvatar, ago, MODELS, MODES, Pill, ThreadView } from "./AgentsChat";
-import { autoNoticeShown, dismissAutoNotice, subscribeAutoNotice } from "./agentChat";
+import { autoNoticeShown, dismissAutoNotice, setPane, setScreenChat, setViewingChat, subscribeAutoNotice, useBrowserUi } from "./agentChat";
+import { BrowserSplit } from "./BrowserSplit";
+import { waitingChats } from "./approvalState";
 import {
   addMemory, agentMood, archiveChat, loadSkills, type Skill, blankAgent, COLORS, importQueueTasks, mainThread, MEMORY_TEXT, nextRun, patchAgent, removeAgent, removeChat,
   removeMemory, runRoutine, saveAgent, saveGroup, startTask, stopChat, TASK_LIMIT,
@@ -21,7 +23,7 @@ import "./AgentsView.css";
 const TAB_LABEL = { tasks: "agents.tabTasks", routines: "agents.tabRoutines", memory: "agents.tabMemory", skills: "agents.tabSkills", connectors: "agents.tabConnectors", permissions: "agents.tabPermissions", profile: "agents.tabProfile" } as const;
 
 type Tab = "tasks" | "routines" | "memory" | "skills" | "connectors" | "permissions" | "profile";
-type Props = { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void };
+type Props = { projects: string[]; onOpenTerminal: (cwd: string) => void; onOpenProviders: () => void; onOpenBrowser: (chatId: string) => void };
 
 const STATUS_ICON = { waiting: ShieldQuestion, running: Loader2, queued: CircleDashed, done: CircleCheck, failed: CircleX, idle: CircleDashed };
 
@@ -39,10 +41,11 @@ function clock(ms: number) {
     : d.toLocaleDateString(locale(), { day: "numeric", month: "short" });
 }
 
-export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }: Props) {
+export default function AgentsView({ projects, onOpenTerminal, onOpenProviders, onOpenBrowser }: Props) {
   const t = useT();
   const { agents, chats, groups, library, isRunning } = useAgents();
   const kindOf = useKindOf();
+  const ui = useBrowserUi();
   // a group is selected as "g:<id>"; its editor opens at once for a new group
   const [editGroup, setEditGroup] = useState(false);
   const servers = useConnectors();
@@ -60,6 +63,13 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
   }, [tab]);
   const group = sel.startsWith("g:") ? groups.find((g) => `g:${g.id}` === sel) : undefined;
   const agent = agents.find((a) => a.id === sel) ?? agents[0];
+  // the browser sits beside the agent's own thread, for Claude agents only (board_mcp.rs `browser_offered`)
+  const mainChat = !group && agent && kindOf(agent) === "claude" ? chats.find((c) => c.agentId === agent.id && !c.task && !c.groupId) : undefined;
+  const mainId = mainChat?.id ?? null;
+  useEffect(() => { setScreenChat(mainId); return () => setScreenChat(null); }, [mainId]);
+  // only one panel beside the thread: the side panel hides the browser while it is open
+  const paneShown = !!mainId && ui.open.has(mainId) && !tab;
+  const toggleBrowser = () => { if (!mainId) return; if (paneShown) setPane(mainId, false); else { setTab(null); setPane(mainId, true); } };
 
   // the old background queue becomes task threads of the first agent, once
   useEffect(() => { invoke<Parameters<typeof importQueueTasks>[0]>("agent_tasks_list").then(importQueueTasks, () => {}); }, []);
@@ -118,6 +128,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
                       <span className="agv-item-top">
                         <span className="agv-item-name">{a.name}</span>
                         {a.mode === "plan" && <Lock className="agv-item-lock" size={12} aria-label={t("agents.readOnly")} />}
+                        {mine.some((c) => ui.attention.has(c.id)) && <Globe className="agv-item-lock attn" size={12} aria-label={t("browser.inUse")} />}
                         {role && <span className="agv-item-role">{role}</span>}
                         {latest && <span className="agv-item-when">{clock(latest.updated)}</span>}
                       </span>
@@ -181,6 +192,8 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
                 </span>
               </div>
               <div className="agv-tools" role="toolbar" aria-label={t("app.nav_agents")}>
+                {mainId && <><button className={`icon-btn ghost agv-tool${paneShown ? " on" : ""}`} title={t("browser.title")} aria-label={ui.blocked.has(mainId) && !paneShown ? t("browser.usedAside") : t("browser.title")} aria-pressed={paneShown}
+                    onClick={toggleBrowser}><Globe size={16} />{!paneShown && ui.blocked.has(mainId) && <span className="agv-tool-dot" aria-hidden="true" />}</button><span className="agv-tools-sep" /></>}
                 {([
                   ["tasks", ListTodo, t("agents.tabTasks"), chats.filter((c) => c.agentId === agent.id && c.task && (isRunning(c.id) || c.pending !== undefined)).length],
                   ["routines", CalendarClock, t("agents.tabRoutines"), agent.routines.filter((r) => r.enabled).length],
@@ -199,7 +212,9 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
                   <button className="icon-btn ghost agv-tool" title={t("agents.openTerminal")} aria-label={t("agents.openTerminal")} onClick={() => onOpenTerminal(agent.cwd)}><SquareTerminal size={16} /></button></>}
               </div>
             </header>
-            <ChatTab agent={agent} chats={chats} isRunning={isRunning} />
+            <BrowserSplit chatId={mainId ?? ""} shown={paneShown} waiting={!!mainChat && (waitingChats([mainChat]).has(mainChat.id) || ui.handoffs.some((h) => h.chatId === mainChat.id))} onClose={() => mainId && setPane(mainId, false)}>
+              <ChatTab agent={agent} chats={chats} isRunning={isRunning} onOpenBrowser={mainId ? toggleBrowser : undefined} />
+            </BrowserSplit>
             <div className={`agv-scrim${tab ? " on" : ""}`} onClick={() => setTab(null)} />
             <aside className={`agv-drawer${tab ? " on" : ""}`} inert={!tab} aria-hidden={!tab} aria-label={t(TAB_LABEL[shown])}>
               <header className="agv-drawer-head">
@@ -207,7 +222,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
                 <button className="icon-btn sm ghost" title={t("agents.close")} aria-label={t("agents.close")} onClick={() => setTab(null)}><X size={15} /></button>
               </header>
               <div className="agv-drawer-body">
-                {shown === "tasks" && <TasksTab agent={agent} chats={chats} isRunning={isRunning} />}
+                {shown === "tasks" && <TasksTab agent={agent} chats={chats} isRunning={isRunning} onOpenBrowser={onOpenBrowser} drawerOpen={!!tab} />}
                 {shown === "routines" && <RoutinesTab agent={agent} />}
                 {shown === "memory" && <MemoryTab key={agent.id} agent={agent} />}
                 {shown === "connectors" && <ConnectorsTab agent={agent} agents={agents} />}
@@ -233,12 +248,12 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders }
 
 type ThreadProps = { agent: Agent; chats: Chat[]; isRunning: (id: string) => boolean };
 
-function ChatTab({ agent, chats, isRunning }: ThreadProps) {
+function ChatTab({ agent, chats, isRunning, onOpenBrowser }: ThreadProps & { onOpenBrowser?: () => void }) {
   const t = useT();
   const chat = chats.find((c) => c.agentId === agent.id && !c.task);
   useEffect(() => { if (!chat) mainThread(agent.id); }, [chat, agent.id]);
   if (!chat) return null;
-  return <ThreadView chat={chat} agent={agent} busy={isRunning(chat.id)} empty={
+  return <ThreadView chat={chat} agent={agent} busy={isRunning(chat.id)} onOpenBrowser={onOpenBrowser} empty={
     <div className="ac-empty">
       <AgentAvatar agent={agent} size={44} mood="idle" />
       <h3>{t("agents.chatEmptyTitle", { name: agent.name })}</h3>
@@ -247,7 +262,7 @@ function ChatTab({ agent, chats, isRunning }: ThreadProps) {
   } />;
 }
 
-function TasksTab({ agent, chats, isRunning }: ThreadProps) {
+function TasksTab({ agent, chats, isRunning, onOpenBrowser, drawerOpen }: ThreadProps & { onOpenBrowser: (chatId: string) => void; drawerOpen: boolean }) {
   const t = useT();
   const [text, setText] = useState("");
   const [open, setOpen] = useState<string | null>(null);
@@ -260,6 +275,9 @@ function TasksTab({ agent, chats, isRunning }: ThreadProps) {
   const thread = all.find((c) => c.id === open);
   const active = all.filter((c) => isRunning(c.id)).length;
 
+  // a task thread shown here gets no browser mark: shown means the drawer is open (a closed one keeps its content mounted)
+  useEffect(() => { setViewingChat(drawerOpen ? thread?.id ?? null : null); return () => setViewingChat(null); }, [thread?.id, drawerOpen]);
+
   if (thread) return (
     <>
       <div className="agv-sub">
@@ -270,7 +288,7 @@ function TasksTab({ agent, chats, isRunning }: ThreadProps) {
           onClick={() => { archiveChat(thread.id, !thread.archived); setOpen(null); }}>{thread.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}</button>
         <button className="icon-btn sm ghost" title={t("agents.remove")} aria-label={t("agents.remove")} onClick={() => { removeChat(thread.id); setOpen(null); }}><Trash2 size={13} /></button>
       </div>
-      <ThreadView chat={thread} agent={agent} busy={isRunning(thread.id)} />
+      <ThreadView chat={thread} agent={agent} busy={isRunning(thread.id)} onOpenBrowser={() => onOpenBrowser(thread.id)} />
     </>
   );
 

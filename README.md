@@ -27,6 +27,7 @@ Shell, SSH, Proxmox and Docker in one window, with Claude Code and Codex agents 
 | --- | --- |
 | **Terminal** | Tabs, vertical and horizontal splits, broadcast input to several panes. Shell integration for zsh and bash records every command with its exit code, duration and working directory, so History and Sessions can find it again. |
 | **Agents** | Persistent Claude Code and Codex agents with their own instructions, memory, background tasks, schedules, skills and MCP connectors. See [Agents](#agents). |
+| **Browser** | A built-in browser your Claude Code agents can read and use, live beside the conversation. Every action waits for your approval. See [Browser](#browser). |
 | **Providers** | Sign in to several Claude Code and ChatGPT (Codex) accounts. Usage rings in the sidebar show the 5-hour and weekly limits, and work can be spread across accounts by remaining usage. |
 | **AI assistant** | Bring your own Anthropic or OpenAI key. It answers with terminal context and proposes commands in runnable blocks. Agent mode works through multi-step tasks (“install Docker”), and you approve every command. |
 | **Automations** | A drag-and-drop canvas of triggers, commands and agent steps, with an ask-an-agent condition, a diagram mode and drawing tools. |
@@ -67,6 +68,18 @@ OpenTerm drives the CLIs you already have, `claude` and `codex`, in non-interact
 | Skills and attachments | `--add-dir` for the folders they are in | Paths listed in the prompt |
 
 Routines run only while OpenTerm is open.
+
+### Browser
+
+Claude Code agents can open pages, read them, take screenshots, click, type and scroll in a browser built into OpenTerm. The page shows live beside the conversation, and the *Browser* view has a tab of your own.
+
+- **Every action asks.** Opening a page, clicking, typing, pressing a key, scrolling and going back each wait for your approval, in every access mode, with no *Always allow*. The box names the page and the element. Reading a page follows the agent's normal rules.
+- **You log in, not the agent.** When a site needs a login, the agent hands the browser to you. Sign in on the live page and press *Done*. You can also take over at any time: the agent cannot act until you give the browser back, and its turn may end meanwhile.
+- **One shared profile.** All agents and your own tab use the same browser profile, kept apart from your everyday browser. A site you sign in to stays signed in after a restart, and every agent with the browser can use that login. *Settings → Browser → Clear browser data* signs you out of everything.
+- **What stays elsewhere.** Claude Code keeps its own transcripts of each conversation, with the text agents typed and the screenshots they took. Clearing browser data does not remove them.
+- **Dialogs are not answered.** A page's alert, confirm or prompt is closed without an answer, for you as well as for the agent. The pane shows what it said, and the agent reads it when the dialog came while the agent had the browser. A button that asks *Are you sure?* this way does nothing here. Leaving a page with unsaved changes is always allowed.
+
+It needs Google Chrome, Microsoft Edge, Brave or Chromium installed. Codex agents, group chats and read-only mode do not get the browser.
 
 ### Agents folder
 

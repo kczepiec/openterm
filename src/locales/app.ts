@@ -2,7 +2,7 @@ export default {
   en: {
     nav_terminal: "Terminal", nav_sessions: "Sessions", nav_history: "History", nav_ssh: "SSH", nav_files: "Files",
     nav_monitor: "Monitoring", nav_proxmox: "Proxmox", nav_containers: "Containers", nav_ports: "Ports", nav_packages: "Packages",
-    nav_snippets: "Snippets", nav_automations: "Automations", nav_agents: "Agents", nav_board: "Board", nav_logs: "Logs", nav_vault: "Vault", nav_settings: "Settings",
+    nav_snippets: "Snippets", nav_automations: "Automations", nav_agents: "Agents", nav_board: "Board", nav_logs: "Logs", nav_browser: "Browser", nav_vault: "Vault", nav_settings: "Settings",
     localWs: "Local",
     notifAutomation: "Automation: {name}", notifAutomationOk: "Completed successfully", notifStatus: "Status: {status}",
     group_terminal: "Terminal", group_view: "View", group_go: "Go to", group_project: "Project", group_snippet: "Snippet",
@@ -27,7 +27,7 @@ export default {
   pl: {
     nav_terminal: "Terminal", nav_sessions: "Sesje", nav_history: "Historia", nav_ssh: "SSH", nav_files: "Pliki",
     nav_monitor: "Monitoring", nav_proxmox: "Proxmox", nav_containers: "Kontenery", nav_ports: "Porty", nav_packages: "Pakiety",
-    nav_snippets: "Snippety", nav_automations: "Automatyzacje", nav_agents: "Agenci", nav_board: "Tablica", nav_logs: "Logi", nav_vault: "Vault", nav_settings: "Ustawienia",
+    nav_snippets: "Snippety", nav_automations: "Automatyzacje", nav_agents: "Agenci", nav_board: "Tablica", nav_logs: "Logi", nav_browser: "Przeglądarka", nav_vault: "Vault", nav_settings: "Ustawienia",
     localWs: "Lokalny",
     notifAutomation: "Automatyzacja: {name}", notifAutomationOk: "Zakończona pomyślnie", notifStatus: "Status: {status}",
     group_terminal: "Terminal", group_view: "Widok", group_go: "Przejdź", group_project: "Projekt", group_snippet: "Snippet",

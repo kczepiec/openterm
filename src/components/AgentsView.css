@@ -38,7 +38,7 @@
 .ag-state.running { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .ag-state.running svg { animation: ag-spin 1.1s linear infinite; }
 .ag-state.done { color: var(--green); background: color-mix(in srgb, var(--green) 13%, transparent); }
-.ag-state.waiting { color: #e0b357; background: color-mix(in srgb, #eab308 14%, transparent); }
+.ag-state.waiting { color: var(--warn-text); background: color-mix(in srgb, #eab308 14%, transparent); }
 .ag-state.failed { color: var(--red, #f87171); background: color-mix(in srgb, var(--red, #f87171) 13%, transparent); }
 @keyframes ag-spin { to { transform: rotate(360deg); } }
 
@@ -121,7 +121,7 @@
 .ac-head-title { font-size: 14px; font-weight: 600; letter-spacing: -.005em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ac-head-sub { font-size: 12px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.ac-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 28px 12px; display: flex; flex-direction: column; gap: 22px; }
+.ac-scroll { container-type: size; flex: 1; min-height: 0; overflow-y: auto; padding: 24px 28px 12px; display: flex; flex-direction: column; gap: 22px; }
 .ac-turn { display: flex; flex-direction: column; gap: 14px; }
 .ac-reply { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; max-width: 760px; }
 .ac-who { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--text-soft); }
@@ -415,3 +415,20 @@
 .ac-compose { transition: background-color .15s ease, box-shadow .15s ease; }
 .ac-compose.drop { background: color-mix(in srgb, var(--accent) 12%, var(--bg-elev)); }
 .ac-file-error { margin: 0; padding: 0 14px; }
+
+/* the browser beside the agent's thread: the thread keeps 420 px, the pane 360 px or more; too narrow for both and the pane covers the thread */
+.agv-split { position: relative; flex: 1; min-height: 0; display: flex; }
+.agv-thread { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.agv-sep { flex: none; position: relative; width: 12px; margin: 0 -1px; cursor: col-resize; touch-action: none; outline: none; }
+.agv-sep::after { content: ""; position: absolute; top: 14px; bottom: 14px; left: 4px; width: 4px; border-radius: 2px; background: transparent; transition: background-color .15s ease; }
+.agv-sep:hover::after, .agv-sep:focus-visible::after { background: var(--track); }
+.agv-sep:focus-visible::after { background: color-mix(in srgb, var(--accent) 55%, transparent); }
+.agv-browser { flex: none; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px 14px 14px 2px; box-sizing: border-box; }
+/* covering the thread: the picture shrinks (keeping its ratio) so the bar, the picture and its caption fit; 130px is the room for those, 170px with the waiting line */
+.agv-browser.covers { container-type: size; }
+.agv-browser.covers .bp-stage { width: min(100%, calc((100cqh - 130px) * 1.6)); min-width: 240px; max-width: 100%; margin: 0 auto; }
+.agv-browser.covers.waits .bp-stage { width: min(100%, calc((100cqh - 170px) * 1.6)); }
+.agv-browser.covers { position: absolute; inset: 0; z-index: 3; width: auto; padding: 12px 14px; background: var(--bg-popup); }
+.agv-item-lock + .agv-item-lock { margin-left: -2px; }
+.agv-tool-dot { position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.agv-item-lock.attn { color: var(--accent); }

@@ -792,7 +792,13 @@ pub(crate) fn claude_permission_args(mode: &str, board: bool, servers: &[(String
         out.extend(["--permission-prompt-tool".to_string(), format!("mcp__{}__approve", crate::board_mcp::NAME)]);
     }
     // writing forms of allowed commands, and the user's "Always ask" list, go to the user
-    if let Some(s) = crate::approval::ask_settings(if asks { crate::approval::ASK_ALWAYS } else { &[] }, ask) {
+    // The browser actions ask in every running mode, also in bypassPermissions, and no user list
+    // can remove them: `ask_settings` puts the fixed rules first.
+    let mut fixed: Vec<&str> = if asks { crate::approval::ASK_ALWAYS.to_vec() } else { vec![] };
+    if prompts {
+        fixed.extend(crate::approval::BROWSER_ACTIONS);
+    }
+    if let Some(s) = crate::approval::ask_settings(&fixed, ask) {
         out.extend(["--settings".to_string(), s]);
     }
     if !allowed.is_empty() {
@@ -844,8 +850,16 @@ pub async fn agent_run(
 }
 
 /// The board identity a turn registers: group turns and `no_cards` turns cannot take cards.
-fn board_run(b: crate::board_mcp::BoardRun, team_role: Option<&str>, no_cards: bool) -> crate::board_mcp::BoardRun {
-    crate::board_mcp::BoardRun { group: team_role.is_some() || no_cards, ..b }
+/// `claude` says the turn may be given the browser tools (see `browser_turn`).
+fn board_run(b: crate::board_mcp::BoardRun, team_role: Option<&str>, no_cards: bool, claude: bool) -> crate::board_mcp::BoardRun {
+    crate::board_mcp::BoardRun { group: team_role.is_some() || no_cards, claude, ..b }
+}
+
+/// Whether a turn may be given the browser tools: Claude only (the approval rules that make each
+/// action ask are Claude's), and not a read-only judgement, which takes no settings, nor a turn
+/// in `plan`, which has no prompt to ask with.
+fn browser_turn(kind: Kind, restricted: bool, mode: &str) -> bool {
+    kind == Kind::Claude && !restricted && mode != "plan"
 }
 
 /// Runs one agent turn; `emit` gets every event. Setting `cancel` to true stops it.
@@ -857,9 +871,6 @@ pub(crate) async fn run_turn(
 ) -> Result<(), String> {
     let AgentReq { provider_id, kind, prompt, model, cwd, permission_mode, session_id, resume, system, skills, mcp, files, board, allow, team_role, no_cards, schema, restricted, fallback_model } = req;
     let servers = crate::agent_mcp::resolve(app, &mcp)?;
-    // the board tools, for this turn only; the token is dropped with `_board`
-    let _board = board.and_then(|b| crate::board_mcp::register(app, board_run(b, team_role.as_deref(), no_cards)));
-    let board_ep = _board.as_ref().map(|a| (a.url.clone(), a.token.clone()));
     // removed when the turn ends
     let mut _mcp_file = None;
     let system = system.filter(|s| !s.trim().is_empty());
@@ -877,6 +888,10 @@ pub(crate) async fn run_turn(
         }
     }
     let acc = choose(app, provider_id, kind).await?;
+    // the board tools, for this turn only; the token is dropped with `_board`
+    let claude = browser_turn(acc.kind, restricted, &mode);
+    let _board = board.and_then(|b| crate::board_mcp::register(app, board_run(b, team_role.as_deref(), no_cards, claude)));
+    let board_ep = _board.as_ref().map(|a| (a.url.clone(), a.token.clone()));
     let dir = config_dir(app, &acc.id)?;
     let mut cmd = tokio::process::Command::new(cli(acc.kind)?);
     cmd.env(acc.kind.env(), &dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -1045,10 +1060,11 @@ mod tests {
 
     #[test]
     fn no_cards_turns_refuse_cards() {
-        let b = || crate::board_mcp::BoardRun { agent_id: "a".into(), chat_id: "c".into(), agent_name: "A".into(), cwd: None, team: None, group: false };
-        assert!(board_run(b(), None, true).group);
-        assert!(board_run(b(), Some("editor"), false).group);
-        assert!(!board_run(b(), None, false).group);
+        let b = || crate::board_mcp::BoardRun { agent_id: "a".into(), chat_id: "c".into(), agent_name: "A".into(), cwd: None, team: None, group: false, claude: false };
+        assert!(board_run(b(), None, true, false).group);
+        assert!(board_run(b(), Some("editor"), false, false).group);
+        assert!(!board_run(b(), None, false, false).group);
+        assert!(board_run(b(), None, false, true).claude);
     }
 
     #[test]
@@ -1117,14 +1133,73 @@ mod tests {
     }
 
     #[test]
+    fn browser_actions_ask_in_every_running_mode() {
+        for mode in ["default", "acceptEdits", "auto", "bypassPermissions"] {
+            let a = args(mode, true, &[]);
+            let rules = ask_rules(&a);
+            for b in crate::approval::BROWSER_ACTIONS {
+                assert!(rules.contains(&b.to_string()), "{mode} {b}");
+                assert!(!allowed(&a).contains(&b.to_string()), "{mode} {b}");
+            }
+            assert!(a.contains(&"--permission-prompt-tool".to_string()), "{mode}");
+            // the user's own list cannot take them out, whatever it holds
+            let user: Vec<String> = vec!["Bash(rm:*)".into()];
+            let a = claude_permission_args(mode, true, &[], &[], None, &user);
+            assert!(crate::approval::BROWSER_ACTIONS.iter().all(|b| ask_rules(&a).contains(&b.to_string())), "{mode}");
+        }
+        // plan never runs anything to ask about, and offers no browser tools
+        let p = args("plan", true, &[]);
+        assert!(!p.contains(&"--permission-prompt-tool".to_string()));
+        assert!(!browser_turn(Kind::Claude, false, "plan"));
+        // only the handoff is allowed in advance; the reads ask like any tool
+        for mode in ["default", "acceptEdits", "auto", "bypassPermissions"] {
+            assert!(!allowed(&args(mode, true, &[])).iter().any(|t| t.contains("browser_") && !t.ends_with("browser_handoff")), "{mode}");
+        }
+    }
+
+    #[test]
+    fn the_rules_are_there_whenever_the_tools_are_offered() {
+        let b = || crate::board_mcp::BoardRun { agent_id: "a".into(), chat_id: "c".into(), agent_name: "A".into(), cwd: None, team: None, group: false, claude: false };
+        for kind in [Kind::Claude, Kind::Codex] {
+            for restricted in [false, true] {
+                for mode in PERMISSION_MODES {
+                    for role in [None, Some("reader"), Some("editor"), Some("orchestrator")] {
+                        let mode = group_mode(mode, role);
+                        let run = board_run(b(), role, false, browser_turn(kind, restricted, &mode));
+                        if crate::board_mcp::browser_offered(&run) {
+                            assert_eq!(kind, Kind::Claude);
+                            let rules = ask_rules(&claude_permission_args(&mode, true, &[], &[], role, &[]));
+                            assert!(crate::approval::BROWSER_ACTIONS.iter().all(|a| rules.contains(&a.to_string())), "{mode}");
+                        }
+                    }
+                }
+            }
+        }
+        // a plain agent turn does get them
+        assert!(crate::board_mcp::browser_offered(&board_run(b(), None, false, browser_turn(Kind::Claude, false, "default"))));
+        // a judgement turn, a Codex turn and a plan turn do not
+        assert!(!browser_turn(Kind::Claude, true, "default") && !browser_turn(Kind::Codex, false, "default") && !browser_turn(Kind::Claude, false, "plan"));
+    }
+
+    #[test]
+    fn user_pattern_cannot_allow_browser_action() {
+        let click = "mcp__openterm_board__browser_click";
+        let a = args("auto", true, &[click, "mcp__openterm_board", "mcp__openterm_board__*"]);
+        assert!(ask_rules(&a).contains(&click.to_string()));
+        // refused as a pattern too, so nothing allows it, and a saved answer cannot either
+        let al = allowed(&a);
+        assert!(!al.iter().any(|t| t == click || t == "mcp__openterm_board" || t.ends_with("__*")), "{al:?}");
+    }
+
+    #[test]
     fn plan_and_bypass_keep_their_rules() {
         let p = args("plan", true, &["Bash(git push:*)"]);
         assert!(!p.contains(&"--permission-prompt-tool".to_string()));
         assert_eq!(allowed(&p), crate::board_mcp::allowed_tools());
         let b = args("bypassPermissions", true, &[]);
-        // the prompt tool is there for the "Always ask" list only; nothing else is asked
+        // the prompt tool is there for the "Always ask" list and the browser actions only; nothing else is asked
         assert!(b.contains(&"--permission-prompt-tool".to_string()));
-        assert!(!b.contains(&"--settings".to_string()));
+        assert_eq!(ask_rules(&b), crate::approval::BROWSER_ACTIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let mut al = allowed(&b);
         al.sort();
         let mut want = crate::board_mcp::allowed_tools();
@@ -1208,6 +1283,9 @@ mod tests {
     fn parses_text_and_tools() {
         let l = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use","name":"Bash","input":{}}]}}"#;
         assert_eq!(parse_claude(l), vec![AgentEvent::Text { text: "hi".into() }, AgentEvent::Tool { name: "Bash".into() }]);
+        // a tool item keeps the name only: typed text never reaches the thread through it
+        let l = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__openterm_board__browser_type","input":{"text":"hunter2"}}]}}"#;
+        assert_eq!(parse_claude(l), vec![AgentEvent::Tool { name: "mcp__openterm_board__browser_type".into() }]);
     }
 
     #[test]

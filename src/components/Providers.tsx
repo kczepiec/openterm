@@ -3,9 +3,10 @@ import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ChevronsUpDown, ChevronLeft, ChevronRight, LogIn, MoreHorizontal, Pencil, Trash2, UserPlus } from "lucide-react";
+import { ChevronsUpDown, ChevronLeft, ChevronRight, LogIn, MoreHorizontal, Pencil, RefreshCw, Trash2, UserPlus } from "lucide-react";
 import { useT } from "../i18n";
 import { Switch } from "./Views";
+import { codexRow, useCodexInstall, type CodexInstall } from "./codexInstall";
 import "./Providers.css";
 
 export type Kind = "claude" | "codex";
@@ -20,7 +21,7 @@ export interface Provider {
   auth: { logged_in: boolean; email: string | null; subscription: string | null; method: string | null; org: string | null };
 }
 export interface ProviderSettings { default_kind: Kind; pooled: Kind[] }
-interface Runtime { kind: Kind; path: string | null; version: string | null }
+interface Runtime { kind: Kind; path: string | null; version: string | null; managed: boolean }
 
 export type AgentEvent =
   | { type: "account"; id: string; name: string }
@@ -197,7 +198,10 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
   const [runtimes, setRuntimes] = useState<Runtime[]>([]);
   const [open, setOpen] = useState<Kind | null>(null);
 
-  useEffect(() => { invoke<Runtime[]>("provider_runtimes").then(setRuntimes); }, []);
+  const loadRuntimes = () => invoke<Runtime[]>("provider_runtimes").then(setRuntimes);
+  useEffect(() => { loadRuntimes(); }, []);
+  // a new Codex: its path, and the accounts' sign-in state that only it can tell
+  const codex = useCodexInstall(() => { loadRuntimes(); reload(); });
   if (!settings) return null;
 
   if (open) {
@@ -206,6 +210,7 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
       update({ ...settings, pooled: on ? [...rest, open] : rest });
     };
     return <ProviderDetail kind={open} list={(list ?? []).filter((p) => p.kind === open)} runtime={runtimes.find((r) => r.kind === open)}
+      install={open === "codex" && codex.status?.supported ? codex.status : undefined} onInstallRemoved={() => { loadRuntimes(); codex.reload(); }}
       pooled={settings.pooled.includes(open)} setPooled={setPooled}
       onBack={() => setOpen(null)} onCommand={onCommand} reload={reload} error={error} />;
   }
@@ -250,8 +255,15 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
   );
 }
 
-function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onCommand, reload, error }: {
-  kind: Kind; list: Provider[]; runtime?: Runtime; pooled: boolean; setPooled: (on: boolean) => void;
+/** Accounts whose sign-in waits for the Codex download; outside the component, so that leaving the page
+ *  and coming back doesn't start a second one. */
+const waiting = new Set<string>();
+
+function ProviderDetail({ kind, list, runtime, install, onInstallRemoved, pooled, setPooled, onBack, onCommand, reload, error }: {
+  kind: Kind; list: Provider[]; runtime?: Runtime;
+  /** OpenTerm's own copy of this CLI, where it can install one. */
+  install?: CodexInstall; onInstallRemoved: () => void;
+  pooled: boolean; setPooled: (on: boolean) => void;
   onBack: () => void; onCommand: (command: string, title: string) => void; reload: () => void; error: string;
 }) {
   const t = useT();
@@ -262,6 +274,9 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
   const [confirmDel, setConfirmDel] = useState("");
   const [msg, setMsg] = useState("");
   const cli = runtime?.path ?? null;
+  const row = install && codexRow(install, list.length);
+  /** Accounts can be added and signed in: the CLI is here, or OpenTerm fetches it first. */
+  const usable = !!cli || (!!install && !install.own);
 
   useEffect(() => {
     if (!menu) return;
@@ -274,11 +289,26 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
     try { await f(); setMsg(""); } catch (e) { setMsg(String(e)); }
     reload();
   };
-  const login = (p: Provider) => act(async () => onCommand(await invoke<string>("provider_login_command", { id: p.id }), t("providers.loginTab", { name: p.name })));
-  const add = () => act(async () => {
-    const id = await invoke<string>("provider_add", { kind, name: "" });
-    onCommand(await invoke<string>("provider_login_command", { id }), t("providers.loginTab", { name: info.label }));
-  });
+  /** Opens the sign-in tab, after the CLI is here. A failed download shows in the Runtime row. */
+  const signIn = async (id: string, name: string) => {
+    if (!cli) {
+      if (waiting.has(id)) return;
+      waiting.add(id);
+      reload();
+      try { await invoke("codex_install_run"); } catch { return; } finally { waiting.delete(id); }
+      // removed while it waited
+      if (!shared?.some((p) => p.id === id)) return;
+    }
+    onCommand(await invoke<string>("provider_login_command", { id }), t("providers.loginTab", { name }));
+  };
+  const login = (p: Provider) => act(() => signIn(p.id, p.name));
+  const add = () => act(async () => signIn(await invoke<string>("provider_add", { kind, name: "" }), info.label));
+  const installAction = () => {
+    if (row?.action !== "remove") return void invoke("codex_install_run").catch(() => {});
+    if (confirmDel !== "codex") return setConfirmDel("codex");
+    setConfirmDel("");
+    act(() => invoke("codex_install_remove").then(onInstallRemoved));
+  };
   const del = (id: string) => {
     if (confirmDel !== id) return setConfirmDel(id);
     setConfirmDel(""); setMenu("");
@@ -306,7 +336,7 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
           <h3>{t("providers.accountsTitle")}</h3>
           <p>{t("providers.accountsHint", { count: list.length })}</p>
         </div>
-        <button className="btn sm" disabled={!cli} onClick={add}><UserPlus size={14} /> {t("providers.add")}</button>
+        <button className="btn sm" disabled={!usable} onClick={add}><UserPlus size={14} /> {t("providers.add")}</button>
       </header>
       <div className="set-card prov-accounts">
         <div className="set-row">
@@ -337,12 +367,14 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
                       </>
                     : <div className="prov-reset">{t("providers.noUsage")}</div>}
                 </div>
-              : <button className="btn sm" disabled={!cli} onClick={() => login(p)}><LogIn size={13} /> {t("providers.signIn")}</button>}
+              : waiting.has(p.id)
+                ? <span className="prov-reset">{t("providers.codexWaiting")}</span>
+                : <button className="btn sm" disabled={!usable} onClick={() => login(p)}><LogIn size={13} /> {t("providers.signIn")}</button>}
             <span className="prov-menu-wrap">
               <button className="icon-btn sm ghost prov-more" title={t("providers.more")} onClick={() => { setMenu(menu === p.id ? "" : p.id); setConfirmDel(""); }}><MoreHorizontal size={15} /></button>
               {menu === p.id && (
                 <div className="prov-menu">
-                  <button disabled={!cli} onClick={() => { setMenu(""); login(p); }}><LogIn size={13} /> {p.auth.logged_in ? t("providers.signInAgain") : t("providers.signIn")}</button>
+                  <button disabled={!usable} onClick={() => { setMenu(""); login(p); }}><LogIn size={13} /> {p.auth.logged_in ? t("providers.signInAgain") : t("providers.signIn")}</button>
                   <button onClick={() => { setMenu(""); setName(p.name); setRenaming(p.id); }}><Pencil size={13} /> {t("providers.rename")}</button>
                   <button className="danger" onClick={() => del(p.id)}><Trash2 size={13} /> {confirmDel === p.id ? t("providers.confirmRemove") : t("providers.remove")}</button>
                 </div>
@@ -350,7 +382,7 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
             </span>
           </div>
         ))}
-        {list.length === 0 && <div className="set-row"><div className="setting-hint">{cli ? t("providers.empty") : t("providers.needCli", { name: info.label })}</div></div>}
+        {list.length === 0 && <div className="set-row"><div className="setting-hint">{cli ? t("providers.empty") : usable ? t("providers.codexIntro") : t("providers.needCli", { name: info.label })}</div></div>}
         {(msg || error) && <div className="set-row"><div className="mcp-error">{msg || error}</div></div>}
       </div>
       </section>
@@ -363,10 +395,22 @@ function ProviderDetail({ kind, list, runtime, pooled, setPooled, onBack, onComm
             <div>{t("providers.version")}</div>
             <div className="setting-hint">
               {cli
-                ? <>{runtime?.version ?? "—"} · <span className="mono">{cli}</span></>
+                ? runtime?.managed
+                  ? <>{runtime.version} · {t("providers.codexManaged")}</>
+                  : <>{runtime?.version ?? "—"} · <span className="mono">{cli}</span></>
+                : usable ? t("providers.codexMissing")
                 : <>{t("providers.notInstalledLong", { name: info.label })} <a href={info.install} onClick={openInstall}>{info.install.replace("https://", "")}</a></>}
             </div>
+            {row?.note && <div className="setting-hint prov-install" role="status">{t(`providers.${row.note.key}`, row.note.vars)}</div>}
+            {row?.error && <div className="setting-hint prov-install mcp-error" role="status">{row.error}</div>}
           </div>
+          {row?.action && (
+            <button className="btn sm" onClick={installAction}>
+              {row.action === "remove"
+                ? <><Trash2 size={13} /> {t(confirmDel === "codex" ? "providers.confirmRemove" : "providers.codexRemove")}</>
+                : <><RefreshCw size={13} /> {t(row.action === "retry" ? "providers.codexRetry" : "providers.codexCheck")}</>}
+            </button>
+          )}
         </div>
       </div>
       </section>

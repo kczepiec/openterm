@@ -120,6 +120,8 @@ pub struct Runtime {
     kind: Kind,
     path: Option<String>,
     version: Option<String>,
+    /// OpenTerm's own copy of Codex.
+    managed: bool,
 }
 
 fn lock() -> &'static Mutex<()> {
@@ -164,8 +166,8 @@ fn save(app: &AppHandle, st: &Store) -> Result<(), String> {
     std::fs::write(p, s).map_err(|e| e.to_string())
 }
 
-/// GUI apps get a minimal PATH, so look in the usual install places too.
-fn find_bin(kind: Kind) -> Option<PathBuf> {
+/// A CLI the user installed. GUI apps get a minimal PATH, so look in the usual install places too.
+fn own_bin(kind: Kind) -> Option<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     let mut dirs: Vec<PathBuf> =
         std::env::var("PATH").unwrap_or_default().split(':').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
@@ -178,6 +180,20 @@ fn find_bin(kind: Kind) -> Option<PathBuf> {
         PathBuf::from("/usr/local/bin"),
     ]);
     dirs.into_iter().map(|d| d.join(kind.bin())).find(|p| p.is_file())
+}
+
+/// The user's own CLI, else the Codex that OpenTerm installed.
+fn find_bin(kind: Kind) -> Option<PathBuf> {
+    own_bin(kind).or_else(|| crate::codex_install::binary().filter(|_| kind == Kind::Codex))
+}
+
+pub(crate) fn own_codex() -> Option<PathBuf> {
+    own_bin(Kind::Codex)
+}
+
+/// Whether a ChatGPT (Codex) account is saved.
+pub(crate) fn has_codex(app: &AppHandle) -> bool {
+    load(app).accounts.iter().any(|e| e.kind == Kind::Codex)
 }
 
 fn cli(kind: Kind) -> Result<PathBuf, String> {
@@ -243,8 +259,9 @@ fn sh_quote(s: &str) -> String {
 }
 
 fn command(kind: Kind, dir: &Path) -> Result<tokio::process::Command, String> {
-    let mut c = tokio::process::Command::new(cli(kind)?);
-    c.env(kind.env(), dir).stdin(Stdio::null());
+    let bin = cli(kind)?;
+    let mut c = tokio::process::Command::new(&bin);
+    c.args(crate::codex_install::args(&bin)).env(kind.env(), dir).stdin(Stdio::null());
     Ok(c)
 }
 
@@ -298,8 +315,11 @@ fn running_on(id: &str) -> u32 {
 pub async fn provider_runtimes() -> Vec<Runtime> {
     let mut out = vec![];
     for kind in [Kind::Claude, Kind::Codex] {
-        let path = find_bin(kind);
+        let own = own_bin(kind);
+        let path = own.clone().or_else(|| find_bin(kind));
+        let managed = own.is_none() && path.is_some();
         let version = match &path {
+            Some(_) if managed => crate::codex_install::version(),
             Some(p) => tokio::process::Command::new(p)
                 .arg("--version")
                 .stdin(Stdio::null())
@@ -310,7 +330,7 @@ pub async fn provider_runtimes() -> Vec<Runtime> {
                 .filter(|v| !v.is_empty()),
             None => None,
         };
-        out.push(Runtime { kind, path: path.map(|p| p.to_string_lossy().into_owned()), version });
+        out.push(Runtime { kind, path: path.map(|p| p.to_string_lossy().into_owned()), version, managed });
     }
     out
 }
@@ -419,7 +439,7 @@ pub fn provider_login_command(app: AppHandle, id: String) -> Result<String, Stri
         kind.env(),
         sh_quote(&dir.to_string_lossy()),
         sh_quote(&bin.to_string_lossy()),
-        kind.login_args().join(" ")
+        [crate::codex_install::args(&bin), kind.login_args()].concat().join(" ")
     ))
 }
 
@@ -893,8 +913,9 @@ pub(crate) async fn run_turn(
     let _board = board.and_then(|b| crate::board_mcp::register(app, board_run(b, team_role.as_deref(), no_cards, claude)));
     let board_ep = _board.as_ref().map(|a| (a.url.clone(), a.token.clone()));
     let dir = config_dir(app, &acc.id)?;
-    let mut cmd = tokio::process::Command::new(cli(acc.kind)?);
-    cmd.env(acc.kind.env(), &dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let bin = cli(acc.kind)?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(crate::codex_install::args(&bin)).env(acc.kind.env(), &dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let model = model.filter(|m| !m.trim().is_empty());
     match acc.kind {
         Kind::Claude => {

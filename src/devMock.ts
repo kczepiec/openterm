@@ -297,6 +297,29 @@ function mockBrowserApproval(kind: "click" | "navigate" | "long" = "click") {
   return ask.request;
 }
 
+/** Preview only: OpenTerm's copy of Codex. `localStorage.openterm.mock.codex` picks the state: downloading,
+ *  checking, verifying, installed, finishing, failed, failedUpdate, own or unsupported (else: not installed);
+ *  `openterm.mock.codexAccount = "1"` saves a ChatGPT account. */
+function mockCodex() {
+  const m = localStorage.getItem("openterm.mock.codex") ?? "";
+  const failed = m.startsWith("failed");
+  return {
+    supported: m !== "unsupported", own: m === "own", version: ["installed", "finishing", "failedUpdate"].includes(m) ? "0.177.3" : null,
+    phase: m === "downloading" ? { state: "downloading", percent: 42 } : failed ? { state: "failed", error: "GitHub could not be reached. OpenTerm tries again later." }
+      : { state: ["checking", "verifying"].includes(m) ? m : "idle" },
+    finishing: m === "finishing" ? "0.177.2" : null, checked: m === "installed" ? Date.now() / 1000 : null,
+  };
+}
+
+async function mockCodexRun() {
+  const step = (phase: unknown, ms: number) => emit("codex-install", phase).then(() => new Promise((r) => setTimeout(r, ms)));
+  await step({ state: "checking" }, 300);
+  if (!mockCodex().version) for (let percent = 0; percent <= 100; percent += 2) await step({ state: "downloading", percent }, 40);
+  await step({ state: "verifying" }, 500);
+  localStorage.setItem("openterm.mock.codex", "installed");
+  await emit("codex-install", { state: "idle" });
+}
+
 export function installDevMock() {
   (window as unknown as { __agentPropose: typeof mockAgentPropose }).__agentPropose = mockAgentPropose;
   (window as unknown as { __approval: typeof mockApproval }).__approval = mockApproval;
@@ -315,7 +338,18 @@ export function installDevMock() {
         return 1;
       }
       case "app_set_lang": return null;
-case "provider_runtimes": return [{ kind: "claude", path: "/Users/demo/.local/bin/claude", version: "2.1.335 (Claude Code)" }, { kind: "codex", path: null, version: null }];
+case "provider_runtimes": {
+  const c = mockCodex();
+  const codex = c.own ? { path: "/opt/homebrew/bin/codex", version: "codex-cli 0.177.3", managed: false }
+    : { path: c.version && "/Users/demo/Library/Application Support/app.openterm.terminal/cli/codex/codex", version: c.version, managed: !!c.version };
+  return [{ kind: "claude", path: "/Users/demo/.local/bin/claude", version: "2.1.335 (Claude Code)", managed: false }, { kind: "codex", ...codex }];
+}
+case "codex_install_status": return mockCodex();
+case "codex_install_run": return mockCodexRun();
+case "codex_install_remove": localStorage.removeItem("openterm.mock.codex"); return null;
+case "provider_add": if (a.kind === "codex") localStorage.setItem("openterm.mock.codexAccount", "1"); return a.kind === "codex" ? "p4" : "p3";
+case "provider_remove": if (a.id === "p4") localStorage.removeItem("openterm.mock.codexAccount"); return null;
+case "provider_login_command": return `echo sign in ${a.id}`;
 case "agent_mcp_list":
       return [{ id: "github", name: "GitHub", transport: "http", command: "", args: [], url: "https://api.githubcopilot.com/mcp/", vars: [], bearer: true, set: [], token_set: true }];
     case "agent_attach_save":
@@ -351,6 +385,7 @@ case "providers_list": return [
   { id: "p1", kind: "claude", running: 1, name: "Claude Max", usage: { five_hour: { utilization: 0.42, resets_at: Date.now() / 1000 + 7200 }, seven_day: { utilization: 0.15, resets_at: Date.now() / 1000 + 400000 }, updated: Date.now() / 1000 }, auth: { logged_in: true, email: "demo@example.com", subscription: "max", method: "claude.ai", org: null } },
   { id: "p2", kind: "claude", running: 0, name: "Work", usage: { five_hour: { utilization: 0.93, resets_at: Date.now() / 1000 + 1500 }, seven_day: { utilization: 0.74, resets_at: Date.now() / 1000 + 90000 }, updated: Date.now() / 1000 }, auth: { logged_in: true, email: "work@example.com", subscription: "pro", method: "claude.ai", org: null } },
   { id: "p3", kind: "claude", running: 0, name: "Claude 3", usage: null, auth: { logged_in: false, email: null, subscription: null, method: null, org: null } },
+  ...(localStorage.getItem("openterm.mock.codexAccount") ? [{ id: "p4", kind: "codex", running: 0, name: "ChatGPT 1", usage: null, auth: { logged_in: false, email: null, subscription: null, method: null, org: null } }] : []),
 ];
 
       case "pty_cwd": return "/Users/demo/Projects/openterm";

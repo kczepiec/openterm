@@ -350,7 +350,11 @@ fn handle(cdp: &Cdp, inner: &StdMutex<Inner>, waiting: &mut HashMap<String, Stri
                     waiting.remove(id);
                     let (cdp, id, url) = (cdp.clone(), id.to_string(), url.to_string());
                     tokio::spawn(async move {
-                        let _ = cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await;
+                        // The opener page starts the navigation itself, as its link would have:
+                        // `Page.navigate` would count as typed in, which drops the protection
+                        // of strict cookies and of the request's origin headers.
+                        let go = format!("location.href = {}", json!(url));
+                        let _ = cdp.call("Runtime.evaluate", json!({"expression": go}), Some(&session)).await;
                         let _ = cdp.call("Target.closeTarget", json!({"targetId": id}), None).await;
                     });
                 }
@@ -368,6 +372,13 @@ fn handle(cdp: &Cdp, inner: &StdMutex<Inner>, waiting: &mut HashMap<String, Stri
                     waiting.remove(id);
                     close_target(cdp, id.to_string());
                 }
+            }
+        }
+        // Refs name nodes of one document: a new document in the main frame voids them.
+        "Page.frameNavigated" if event.params["frame"]["parentId"].is_null() => {
+            let session = event.session.as_deref();
+            if let Some(tab) = inner.lock().unwrap().tabs.values_mut().find(|t| Some(t.session.as_str()) == session) {
+                tab.refs.clear();
             }
         }
         // A tab that was closed or crashed is forgotten, so the next request makes a new one.
@@ -457,6 +468,8 @@ async fn attach(cdp: &Cdp, target: &str) -> Result<String, String> {
     let attached: Value = cdp.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await?;
     let session = attached["sessionId"].as_str().ok_or("no session id")?.to_string();
     cdp.call("Page.enable", json!({}), Some(&session)).await?;
+    // Lifecycle events name the document they belong to, so a load can be matched to its navigation.
+    cdp.call("Page.setLifecycleEventsEnabled", json!({"enabled": true}), Some(&session)).await?;
     // A fixed page area at scale factor 1, so screenshot pixels and click points agree.
     let metrics = json!({"width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false});
     cdp.call("Emulation.setDeviceMetricsOverride", metrics, Some(&session)).await?;
@@ -489,8 +502,16 @@ pub(crate) async fn tab_on(state: &BrowserState, cdp: Cdp, chat_id: &str) -> Res
         return Ok((cdp, session));
     }
     let tab = open_tab(&cdp).await?;
-    let session = tab.session.clone();
+    let (target, session) = (tab.target.clone(), tab.session.clone());
     state.inner.lock().unwrap().tabs.insert(chat_id.to_string(), tab);
+    // A tab closed before it was in the map left no event to act on: look again now that it is.
+    if cdp.call("Target.getTargetInfo", json!({"targetId": target}), None).await.is_err() {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.tabs.get(chat_id).is_some_and(|t| t.target == target) {
+            inner.tabs.remove(chat_id);
+        }
+        return Err("The browser tab closed while it was being opened. Try again.".into());
+    }
     Ok((cdp, session))
 }
 
@@ -711,5 +732,24 @@ mod tests {
             assert!(state.tab_ids("chat").is_none(), "{method}");
             assert!(state.tab_ids("other").is_some(), "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_main_frame_navigation_drops_the_refs() {
+        let state = BrowserState::default();
+        let (a, b) = tokio::io::duplex(64);
+        drop(b);
+        let (r, w) = tokio::io::split(a);
+        let (cdp, _events) = Cdp::new(w, r);
+        let mut waiting = HashMap::new();
+        let mut tab = fake_tab();
+        tab.refs.insert("e1".into(), 7);
+        state.add_tab("chat", tab);
+        let with_session = |params: Value| Event { method: "Page.frameNavigated".into(), params, session: Some("s".into()) };
+        // A frame inside the page keeps them.
+        handle(&cdp, &state.inner, &mut waiting, with_session(json!({"frame": {"id": "f", "parentId": "main"}})));
+        assert_eq!(state.ref_node("chat", "e1"), Some(7));
+        handle(&cdp, &state.inner, &mut waiting, with_session(json!({"frame": {"id": "main"}})));
+        assert_eq!(state.ref_node("chat", "e1"), None);
     }
 }

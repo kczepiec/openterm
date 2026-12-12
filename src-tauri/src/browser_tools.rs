@@ -15,6 +15,7 @@ pub const TOOL_MAX_CHARS: usize = 20_000;
 const TAKEN_OVER: &str = "The user has taken over the browser. Wait for them or call browser_handoff.";
 const PASSWORD: &str = "This is a password field. Call browser_handoff so the user types it.";
 const TAB_GONE: &str = "The browser tab was closed. Try again.";
+const NO_FIELD: &str = "No text field has the focus.";
 const CHECK_FAILED: &str = "Could not check which field has the focus, so nothing was typed.";
 const CUT: &str = "\n[cut: page too long]";
 const FRAMES_NOTE: &str = "Framed content is not listed here: use browser_screenshot and browser_click with x,y to reach it.";
@@ -82,10 +83,16 @@ pub fn check_url(raw: &str) -> Result<String, String> {
     Ok(url)
 }
 
-/// True for a field that holds a password: `type=password`, or an `autocomplete` that names one.
+/// True for a field that holds a password: `type=password`, an `autocomplete` that names one,
+/// or a name or id that says so.
 pub fn is_password(attrs: &[(String, String)]) -> bool {
     attrs.iter().any(|(name, value)| match name.to_ascii_lowercase().as_str() {
         "type" => value.trim().eq_ignore_ascii_case("password"),
+        // A "show password" button turns the field into a text field, but not its name.
+        "name" | "id" => {
+            let value = value.to_ascii_lowercase();
+            ["passw", "pwd", "passcode"].iter().any(|word| value.contains(word))
+        }
         "autocomplete" => value.split_whitespace().any(|t| t.eq_ignore_ascii_case("current-password") || t.eq_ignore_ascii_case("new-password")),
         _ => false,
     })
@@ -105,8 +112,12 @@ fn one_line(text: &str) -> String {
 /// True for the text inside an editable field: that text is the field's value, which is
 /// never listed.
 fn inside_field(node: &Value, by_id: &HashMap<&str, &Value>) -> bool {
+    // The options of a drop-down sit below its combobox and are not its value.
+    if node["role"]["value"].as_str() == Some("option") {
+        return false;
+    }
     let mut at = node;
-    for _ in 0..8 {
+    for _ in 0..by_id.len() {
         let Some(parent) = at["parentId"].as_str().and_then(|id| by_id.get(id)) else { return false };
         if matches!(parent["role"]["value"].as_str(), Some("textbox" | "searchbox" | "combobox" | "spinbutton")) {
             return true;
@@ -119,6 +130,11 @@ fn inside_field(node: &Value, by_id: &HashMap<&str, &Value>) -> bool {
 /// Turns the accessibility tree into lines like `[e12] button "Sign in"`. `refs` is replaced
 /// by the refs of these lines. Names and roles only: field values are never listed.
 pub fn snapshot_text(nodes: &[Value], refs: &mut HashMap<String, i64>) -> String {
+    snapshot_lines(nodes, refs, TOOL_MAX_CHARS)
+}
+
+/// `snapshot_text` with a limit on the length of the lines.
+fn snapshot_lines(nodes: &[Value], refs: &mut HashMap<String, i64>, limit: usize) -> String {
     refs.clear();
     let by_id: HashMap<&str, &Value> = nodes.iter().filter_map(|n| Some((n["nodeId"].as_str()?, n))).collect();
     let mut out = String::new();
@@ -132,14 +148,15 @@ pub fn snapshot_text(nodes: &[Value], refs: &mut HashMap<String, i64>) -> String
         if role.is_empty() || role == "RootWebArea" || role == "InlineTextBox" {
             continue;
         }
-        let name = one_line(node["name"]["value"].as_str().unwrap_or("")).replace('\\', "\\\\").replace('"', "\\\"");
+        let name = quoted(node["name"]["value"].as_str().unwrap_or(""));
+        let name = name[1..name.len() - 1].to_string();
         if name.is_empty() && !INTERACTIVE.contains(&role) {
             continue;
         }
         let id = format!("e{}", refs.len() + 1);
         let line = if name.is_empty() { format!("[{id}] {role}") } else { format!("[{id}] {role} \"{name}\"") };
         let sep = usize::from(!out.is_empty());
-        if out.len() + sep + line.len() > TOOL_MAX_CHARS {
+        if out.len() + sep + line.len() > limit {
             out.push_str(CUT);
             return out;
         }
@@ -264,6 +281,20 @@ fn num_arg(args: &Value, name: &str) -> Result<Option<f64>, String> {
     }
 }
 
+/// The `ref` argument. A ref that is not text is an error, not a missing ref.
+fn ref_arg(args: &Value) -> Result<Option<&str>, String> {
+    match &args["ref"] {
+        Value::Null => Ok(None),
+        Value::String(r) => Ok(Some(r)),
+        _ => Err("\"ref\" must be text such as \"e12\".".into()),
+    }
+}
+
+/// Page text as a quoted, escaped string, so it cannot pass as a line of ours.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", one_line(text).replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 fn unknown_ref(r: &str) -> String {
     format!("Unknown ref {r}: call browser_snapshot again.")
 }
@@ -276,7 +307,7 @@ const FOCUS_WALK: &str = r#"(() => {
   let el = document.activeElement;
   for (let i = 0; i < 64 && el; i++) {
     const tag = el.localName;
-    if (tag === 'iframe' || tag === 'frame' || tag === 'object' || tag === 'embed') {
+    if (tag === 'iframe' || tag === 'frame' || tag === 'object' || tag === 'embed' || tag === 'fencedframe') {
       let inner = null;
       try { inner = el.contentDocument; } catch (e) {}
       if (!inner) return null;
@@ -293,6 +324,16 @@ const FOCUS_WALK: &str = r#"(() => {
   }
   return null;
 })()"#;
+
+/// What has the focus, as far as typing is concerned.
+#[derive(PartialEq)]
+enum Focus {
+    /// A password field, or something that cannot be looked into.
+    Blocked,
+    Editable,
+    /// Anything else: the text selection may still sit in a field that lost the focus.
+    Other,
+}
 
 struct Ctx<'a> {
     state: &'a BrowserState,
@@ -323,13 +364,13 @@ impl Ctx<'_> {
         self.call(method, params).await
     }
 
-    /// Waits until the tab reports one of `methods`, for at most `cap`. Giving up is not an
-    /// error: the page may simply be slow.
-    async fn wait_for(&self, mut rx: broadcast::Receiver<crate::cdp::Event>, methods: &[&str], cap: Duration) {
+    /// Waits until an event of this tab satisfies `done`, for at most `cap`. Giving up is not
+    /// an error: the page may simply be slow.
+    async fn wait_for(&self, mut rx: broadcast::Receiver<crate::cdp::Event>, done: impl Fn(&crate::cdp::Event) -> bool, cap: Duration) {
         let wait = async {
             loop {
                 match rx.recv().await {
-                    Ok(ev) if ev.session.as_deref() == Some(&self.session) && methods.contains(&ev.method.as_str()) => break,
+                    Ok(ev) if ev.session.as_deref() == Some(&self.session) && done(&ev) => break,
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -348,6 +389,8 @@ impl Ctx<'_> {
 
     async fn page_text(&self) -> Result<Output, String> {
         let (url, title) = self.page_info().await?;
+        // The user may have taken over while the page was read.
+        self.agent_may_act()?;
         Ok(Output::Text(format!("{url}\n{title}")))
     }
 
@@ -362,21 +405,28 @@ impl Ctx<'_> {
         self.state.ref_node(self.chat, r).ok_or_else(|| unknown_ref(r))
     }
 
-    /// Whether a node holds a password, or hides a closed shadow root that could. `by` is
-    /// `{"backendNodeId": n}` or `{"objectId": id}`.
-    async fn node_is_password(&self, by: Value) -> Result<bool, String> {
+    /// The tag, attributes and closed shadow root of a node. `by` is `{"backendNodeId": n}`
+    /// or `{"objectId": id}`.
+    async fn describe(&self, by: Value) -> Result<(String, Vec<(String, String)>, bool), String> {
         let mut params = by;
         params["depth"] = json!(0);
         let described = self.call("DOM.describeNode", params).await?;
         let node = &described["node"];
         let flat: Vec<&str> = node["attributes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
-        let attrs: Vec<(String, String)> = flat.chunks_exact(2).map(|p| (p[0].to_string(), p[1].to_string())).collect();
+        let attrs = flat.chunks_exact(2).map(|p| (p[0].to_string(), p[1].to_string())).collect();
         let closed_root = node["shadowRoots"].as_array().is_some_and(|roots| roots.iter().any(|r| r["shadowRootType"] == "closed"));
+        Ok((node["nodeName"].as_str().unwrap_or("").to_ascii_lowercase(), attrs, closed_root))
+    }
+
+    /// Whether a node holds a password, or hides a closed shadow root that could.
+    async fn node_is_password(&self, by: Value) -> Result<bool, String> {
+        let (_, attrs, closed_root) = self.describe(by).await?;
         Ok(closed_root || is_password(&attrs))
     }
 
-    /// Whether the focused element is, or may be, a password field.
-    async fn focus_is_password(&self) -> Result<bool, String> {
+    /// What the focused element is: a password field (or something that may be one) blocks
+    /// text; `editable` says whether text can go into it.
+    async fn focus_state(&self) -> Result<Focus, String> {
         let check = async {
             let tree = self.call("Page.getFrameTree", json!({})).await?;
             let frame = tree["frameTree"]["frame"]["id"].as_str().ok_or("no frame")?.to_string();
@@ -385,11 +435,19 @@ impl Ctx<'_> {
             if found.get("exceptionDetails").is_some() {
                 return Err("walk failed".to_string());
             }
-            match found["result"]["objectId"].as_str() {
-                Some(id) => self.node_is_password(json!({"objectId": id})).await,
-                // The walk reached something it cannot look into.
-                None => Ok(true),
+            // The walk reached something it cannot look into.
+            let Some(id) = found["result"]["objectId"].as_str() else { return Ok(Focus::Blocked) };
+            let (tag, attrs, closed_root) = self.describe(json!({"objectId": id})).await?;
+            if closed_root || is_password(&attrs) {
+                return Ok(Focus::Blocked);
             }
+            let kind = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("type")).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default();
+            let text_input = tag == "input" && ["", "text", "search", "url", "tel", "email", "number"].contains(&kind.as_str());
+            if tag == "textarea" || text_input {
+                return Ok(Focus::Editable);
+            }
+            let editable = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": "function() { return this.isContentEditable === true; }", "returnByValue": true})).await?;
+            Ok(if editable["result"]["value"] == true { Focus::Editable } else { Focus::Other })
         };
         check.await.map_err(|_| CHECK_FAILED.to_string())
     }
@@ -402,33 +460,49 @@ impl Ctx<'_> {
         if let Some(error) = reply["errorText"].as_str() {
             return Err(format!("Could not load {url}: {error}"));
         }
-        // A move inside the same document sends no load event.
-        if reply["loaderId"].is_string() {
-            self.wait_for(rx, &["Page.loadEventFired"], LOAD_WAIT).await;
+        // A move inside the same document sends no load event. Otherwise wait for the load of
+        // this navigation's own document, not of one that was already on its way.
+        if let Some(loader) = reply["loaderId"].as_str() {
+            let own_load = |ev: &crate::cdp::Event| ev.method == "Page.lifecycleEvent" && ev.params["name"] == "load" && ev.params["loaderId"] == loader;
+            self.wait_for(rx, own_load, LOAD_WAIT).await;
         }
         self.page_text().await
     }
 
+    /// The id of the main frame's current document.
+    async fn loader_id(&self) -> Result<String, String> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        Ok(tree["frameTree"]["frame"]["loaderId"].as_str().unwrap_or("").to_string())
+    }
+
     async fn snapshot(&self) -> Result<Output, String> {
+        let before = self.loader_id().await?;
         let tree = self.call("Accessibility.getFullAXTree", json!({})).await?;
+        // Refs from a tree of another document would point at the wrong nodes.
+        if self.loader_id().await? != before {
+            return Err("The page changed while it was read. Call browser_snapshot again.".into());
+        }
         let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-        let mut refs = HashMap::new();
-        let lines = snapshot_text(&nodes, &mut refs);
-        self.state.set_refs(self.chat, refs);
         let (url, title) = self.page_info().await?;
         let note = if has_frames(&nodes) { format!("{FRAMES_NOTE}\n") } else { String::new() };
-        Ok(Output::Text(format!("{url}\n{title}\n{note}{lines}")))
+        let header = format!("url: {}\ntitle: {}\n{note}", quoted(&url), quoted(&title));
+        let mut refs = HashMap::new();
+        let lines = snapshot_lines(&nodes, &mut refs, TOOL_MAX_CHARS.saturating_sub(header.len()));
+        self.agent_may_act()?;
+        self.state.set_refs(self.chat, refs);
+        Ok(Output::Text(format!("{header}{lines}")))
     }
 
     async fn screenshot(&self) -> Result<Output, String> {
         let shot = self.call("Page.captureScreenshot", json!({"format": "png"})).await?;
         let png_base64 = shot["data"].as_str().ok_or("The browser returned no image.")?.to_string();
+        self.agent_may_act()?;
         Ok(Output::Image { png_base64 })
     }
 
     async fn click(&self, args: &Value) -> Result<Output, String> {
         let (width, height) = self.viewport().await?;
-        let (x, y) = match args["ref"].as_str() {
+        let (x, y) = match ref_arg(args)? {
             Some(r) => {
                 let backend = self.backend(r)?;
                 let by = json!({"backendNodeId": backend});
@@ -450,16 +524,17 @@ impl Ctx<'_> {
             },
         };
         self.input("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y})).await?;
-        for kind in ["mousePressed", "mouseReleased"] {
-            self.input("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})).await?;
-        }
+        let button = |kind: &str| json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1});
+        self.input("Input.dispatchMouseEvent", button("mousePressed")).await?;
+        // Once pressed, the button is always released, also when the user took over meanwhile.
+        self.call("Input.dispatchMouseEvent", button("mouseReleased")).await?;
         tokio::time::sleep(SETTLE).await;
         self.page_text().await
     }
 
     async fn type_text(&self, args: &Value) -> Result<Output, String> {
         let text = str_arg(args, "text")?;
-        if let Some(r) = args["ref"].as_str() {
+        if let Some(r) = ref_arg(args)? {
             let by = json!({"backendNodeId": self.backend(r)?});
             if self.node_is_password(by.clone()).await.map_err(|_| unknown_ref(r))? {
                 return Err(PASSWORD.into());
@@ -468,8 +543,12 @@ impl Ctx<'_> {
             self.call("DOM.focus", by).await.map_err(|_| format!("{r} cannot take the focus."))?;
         }
         // Whatever has the focus now, however it got it: a page script can move the focus.
-        if self.focus_is_password().await? {
-            return Err(PASSWORD.into());
+        // `insertText` goes where the text selection is, which can be a field that lost the
+        // focus. So text is only sent while the focus itself is on a field that takes text.
+        match self.focus_state().await? {
+            Focus::Blocked => return Err(PASSWORD.into()),
+            Focus::Other => return Err(NO_FIELD.into()),
+            Focus::Editable => {}
         }
         self.input("Input.insertText", json!({"text": text})).await?;
         Ok(Output::Text(format!("Typed {} characters.", text.chars().count())))
@@ -478,7 +557,7 @@ impl Ctx<'_> {
     async fn key(&self, args: &Value) -> Result<Output, String> {
         let keys = str_arg(args, "keys")?;
         let k = parse_keys(keys)?;
-        if printable(keys) && self.focus_is_password().await? {
+        if printable(keys) && self.focus_state().await? == Focus::Blocked {
             return Err(PASSWORD.into());
         }
         let mut down = json!({"type": if k.text.is_some() { "keyDown" } else { "rawKeyDown" }, "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk});
@@ -487,7 +566,8 @@ impl Ctx<'_> {
         }
         self.input("Input.dispatchKeyEvent", down).await?;
         let up = json!({"type": "keyUp", "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk});
-        self.input("Input.dispatchKeyEvent", up).await?;
+        // Once down, the key is always released.
+        self.call("Input.dispatchKeyEvent", up).await?;
         Ok(Output::Text(format!("Pressed {keys}.")))
     }
 
@@ -509,7 +589,7 @@ impl Ctx<'_> {
         self.agent_may_act()?;
         let rx = self.state.subscribe();
         self.call("Page.navigateToHistoryEntry", json!({"entryId": id})).await?;
-        self.wait_for(rx, &["Page.loadEventFired", "Page.navigatedWithinDocument"], BACK_WAIT).await;
+        self.wait_for(rx, |ev| ev.method == "Page.loadEventFired" || ev.method == "Page.navigatedWithinDocument", BACK_WAIT).await;
         self.page_text().await
     }
 }
@@ -600,6 +680,15 @@ mod tests {
         assert!(!is_password(&[]));
     }
 
+    #[test]
+    fn is_password_by_name_or_id_for_revealed_passwords() {
+        // A "show password" button turns the field into type=text.
+        for (k, v) in [("name", "user_Password"), ("id", "pwd"), ("name", "login[passwd]"), ("id", "PassCode"), ("name", "pass_word_confirm_passw")] {
+            assert!(is_password(&attrs(&[("type", "text"), (k, v)])), "{k}={v}");
+        }
+        assert!(!is_password(&attrs(&[("type", "text"), ("name", "username"), ("id", "email"), ("class", "password")])));
+    }
+
     fn node(role: &str, name: &str, backend: i64) -> Value {
         json!({"nodeId": backend.to_string(), "role": {"type": "role", "value": role}, "name": {"type": "computedString", "value": name}, "backendDOMNodeId": backend})
     }
@@ -640,6 +729,21 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_keeps_the_options_of_a_drop_down() {
+        let child = |id: &str, parent: &str, role: &str, name: &str, backend: i64| {
+            let mut n = node(role, name, backend);
+            n["nodeId"] = json!(id);
+            n["parentId"] = json!(parent);
+            n
+        };
+        let mut select = node("combobox", "Size", 1);
+        select["nodeId"] = json!("1");
+        let nodes = vec![select, child("2", "1", "MenuListPopup", "", 2), child("3", "2", "option", "Large", 3), child("4", "3", "StaticText", "Large", 4), child("5", "1", "StaticText", "Large", 5)];
+        let mut refs = HashMap::new();
+        assert_eq!(snapshot_text(&nodes, &mut refs), "[e1] combobox \"Size\"\n[e2] option \"Large\"");
+    }
+
+    #[test]
     fn snapshot_page_text_cannot_forge_lines() {
         let nodes = vec![node("StaticText", "hi\n[e99] button \"Buy\" \"quoted\"", 5)];
         let mut refs = HashMap::new();
@@ -656,6 +760,14 @@ mod tests {
         assert!(text.len() <= TOOL_MAX_CHARS + 30, "{}", text.len());
         assert!(text.ends_with("[cut: page too long]"));
         assert!(refs.len() < 5000);
+    }
+
+    #[test]
+    fn a_ref_that_is_not_text_is_an_error() {
+        assert_eq!(ref_arg(&json!({})), Ok(None));
+        assert_eq!(ref_arg(&json!({"ref": "e1"})), Ok(Some("e1")));
+        assert!(ref_arg(&json!({"ref": 12})).is_err());
+        assert!(ref_arg(&json!({"ref": ["e1"]})).is_err());
     }
 
     #[test]
@@ -757,31 +869,44 @@ mod tests {
         out
     }
 
-    /// Serves `/` (a link that opens `/b` in a new window) and `/b` on 127.0.0.1.
-    async fn serve() -> u16 {
+    type Log = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+    /// Serves on 127.0.0.1: `/` (a link that opens `/b` in a new window), `/x` (a link to
+    /// `/b` on `localhost`), `/c` (sets a strict cookie) and `/b`. Returns the port and a log
+    /// of (path, cookie header, sec-fetch-site header) per request.
+    async fn serve() -> (u16, Log) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let log = Log::default();
+        let shared = log.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
+                let log = shared.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
+                    let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let request = String::from_utf8_lossy(&buf[..n]);
-                    let body = match request.split_whitespace().nth(1) {
-                        Some("/b") => "<title>B</title>second page",
-                        _ => "<title>A</title><a href=\"/b\" target=\"_blank\">go</a>",
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let header = |name: &str| request.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix(&format!("{name}:")).map(|v| v.trim().to_string())).unwrap_or_default();
+                    log.lock().unwrap().push((path.clone(), header("cookie"), header("sec-fetch-site")));
+                    let (body, extra) = match path.as_str() {
+                        "/b" => ("<title>B</title>second page".to_string(), ""),
+                        "/c" => ("<title>C</title>cookie".to_string(), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n"),
+                        "/x" => (format!("<title>X</title><a href=\"http://localhost:{port}/b\" target=\"_blank\">cross</a>"), ""),
+                        _ => ("<title>A</title><a href=\"/b\" target=\"_blank\">go</a>".to_string(), ""),
                     };
-                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     let _ = sock.write_all(reply.as_bytes()).await;
                     let _ = sock.shutdown().await;
                 });
             }
         });
-        port
+        (port, log)
     }
 
     const PAGE: &str = r#"<title>start</title>
-<button onclick="document.title='clicked'">Go</button>
+<button id="btn" onclick="document.title='clicked'">Go</button>
+<div id="dv" tabindex="-1">plain</div>
 <input id="pw" type="password" aria-label="Secret">
 <input id="txt" type="text" aria-label="Name">
 <div id="open"></div><div id="closed"></div>
@@ -812,8 +937,8 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
             r["result"]["value"].clone()
         }
 
-        /// The address and title of our tab, from the browser.
-        async fn page_info(&self) -> (String, String) {
+        /// The title and address of our tab, from the browser.
+        async fn title_and_url(&self) -> (String, String) {
             let (target, _) = self.state.tab_ids("chat").unwrap();
             let info = self.cdp.call("Target.getTargetInfo", json!({"targetId": target}), None).await.unwrap();
             (info["targetInfo"]["title"].as_str().unwrap().to_string(), info["targetInfo"]["url"].as_str().unwrap().to_string())
@@ -829,7 +954,7 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
             let rx = self.state.subscribe();
             self.cdp.call("Page.navigate", json!({"url": data_url(html)}), Some(&self.session)).await.unwrap();
             let ctx = Ctx { state: self.state, cdp: &self.cdp, chat: "chat", target: String::new(), session: self.session.clone() };
-            ctx.wait_for(rx, &["Page.loadEventFired"], Duration::from_secs(10)).await;
+            ctx.wait_for(rx, |ev| ev.method == "Page.loadEventFired", Duration::from_secs(10)).await;
         }
 
         async fn ref_of(&self, needle: &str) -> String {
@@ -843,10 +968,7 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         }
     }
 
-    /// Needs an installed browser. Uses a temp profile and kills only what it starts.
-    #[tokio::test]
-    #[ignore]
-    async fn real_click_and_type() {
+    async fn boot() -> (BrowserState, Cleanup, Cdp, String) {
         let installed = browser::find_browser(&dirs::home_dir().unwrap(), |p| p.exists()).expect("no browser installed");
         let profile = std::env::temp_dir().join(format!("openterm-browser-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&profile).unwrap();
@@ -855,12 +977,50 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         let cdp = browser::restart(&state, &installed, &profile).await.unwrap();
         cleanup.child = state.take_child();
         let (cdp, session) = browser::tab_on(&state, cdp, "chat").await.unwrap();
+        (state, cleanup, cdp, session)
+    }
+
+    /// A page link to another site opens in the tab as a cross-site navigation: no cookie
+    /// of the strict kind goes along, and the request says it came from another site.
+    #[tokio::test]
+    #[ignore]
+    async fn real_popup_keeps_site_separation() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let (port, log) = serve().await;
+        page.tool("navigate", json!({"url": format!("localhost:{port}/c")})).await.unwrap();
+        page.tool("navigate", json!({"url": format!("127.0.0.1:{port}/x")})).await.unwrap();
+        let link = page.ref_of("link \"cross\"").await;
+        page.tool("click", json!({"ref": link})).await.unwrap();
+        let mut landed = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if page.title_and_url().await.0 == "B" && page.popups().await == 0 {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "the link did not land in the tab");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let seen: Vec<_> = log.lock().unwrap().iter().filter(|r| r.0 == "/b").cloned().collect();
+        assert!(!seen.is_empty());
+        for (_, cookie, site) in seen {
+            assert!(!cookie.contains("s=1"), "a strict cookie was sent: {cookie}");
+            assert_eq!(site, "cross-site");
+        }
+    }
+
+    /// Needs an installed browser. Uses a temp profile and kills only what it starts.
+    #[tokio::test]
+    #[ignore]
+    async fn real_click_and_type() {
+        let (state, _cleanup, cdp, session) = boot().await;
         let page = Real { state: &state, cdp: cdp.clone(), session };
 
         // Click by ref changes the title; the snapshot lists names and roles only.
         page.open_page(PAGE).await;
         let snap = page.tool("snapshot", json!({})).await.unwrap();
-        assert!(snap.starts_with("data:text/html"), "{snap}");
+        assert!(snap.starts_with("url: \"data:text/html"), "{snap}");
         assert!(snap.contains("button \"Go\"") && snap.contains("textbox \"Secret\""), "{snap}");
         assert!(snap.contains(FRAMES_NOTE), "{snap}");
         let go = page.ref_of("button \"Go\"").await;
@@ -885,6 +1045,21 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         let snap = page.tool("snapshot", json!({})).await.unwrap();
         assert!(!snap.contains("hello"), "{snap}");
         assert!(page.tool("key", json!({"keys": "Foo"})).await.err().unwrap().contains("Valid keys"));
+
+        // Text goes where the selection is, not where the focus is: a password field that lost the
+        // focus must not take text, whatever the guard sees as focused.
+        let no_field = Some("No text field has the focus.");
+        page.eval("document.getElementById('pw').focus(); document.getElementById('pw').blur()").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
+        page.eval("document.getElementById('pw').focus(); document.getElementById('btn').focus()").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
+        page.eval("document.getElementById('pw').focus(); document.getElementById('dv').focus()").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
+        page.eval("const d = document.getElementById('same').contentDocument; d.querySelector('input').focus(); document.getElementById('txt').focus(); document.getElementById('same').contentWindow.focus()").await;
+        assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
+        let btn = page.ref_of("button \"Go\"").await;
+        assert_eq!(page.tool("type", json!({"ref": btn, "text": "pw"})).await.err().as_deref(), no_field);
+        assert_eq!(page.eval("document.getElementById('pw').value + document.getElementById('same').contentDocument.querySelector('input').value").await, json!(""));
 
         // Password fields refuse text and printable keys, however the focus got there.
         let secret = page.ref_of("textbox \"Secret\"").await;
@@ -920,9 +1095,14 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         // A failed load is an error; a good one reports address and title.
         let err = page.tool("navigate", json!({"url": "http://nonexistent.invalid/"})).await.err().unwrap();
         assert!(err.contains("net::ERR_"), "{err}");
-        let port = serve().await;
+        let (port, _log) = serve().await;
         let first = page.tool("navigate", json!({"url": format!("localhost:{port}")})).await.unwrap();
         assert_eq!(first, format!("http://localhost:{port}/\nA"));
+        // A ref does not survive a navigation, whatever element it would now point at.
+        let stale = page.ref_of("link \"go\"").await;
+        page.tool("navigate", json!({"url": format!("localhost:{port}/b")})).await.unwrap();
+        assert_eq!(page.tool("click", json!({"ref": stale})).await.err(), Some(unknown_ref(&stale)));
+        page.tool("navigate", json!({"url": format!("localhost:{port}")})).await.unwrap();
         let scrolled = page.tool("scroll", json!({"dy": 100})).await.unwrap();
         assert!(scrolled.starts_with("Scrolled."), "{scrolled}");
 
@@ -932,7 +1112,7 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         let mut landed = false;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if page.page_info().await.0 == "B" && page.popups().await == 0 {
+            if page.title_and_url().await.0 == "B" && page.popups().await == 0 {
                 landed = true;
                 break;
             }

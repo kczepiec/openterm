@@ -149,7 +149,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     const h = presses.down(button, pt, clickCount(e.detail), modifiers(e));
     if (controlRef.current === "agent") {
       // take over first, then press; the pill follows the `browser-control` event
-      try { await api.browserControl(chatId, "user"); } catch (err) { presses.fail(h); setGoError(pageText(String(err))); return; }
+      try { await api.browserControl(chatId, "user"); } catch (err) { for (const i of presses.fail(h)) queue.push(i); setGoError(pageText(String(err))); return; }
     }
     for (const i of presses.ready(h)) queue.push(i);
   };
@@ -261,17 +261,17 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
             } else if (e.key === "Escape") { e.stopPropagation(); setDraft(null); e.currentTarget.blur(); }
           }}
         />
+        {onClose && <button className="bp-ib" onClick={onClose} aria-label={t("browser.close")} data-tip={t("browser.close")}><X size={15} /></button>}
         {!userOnly && (
-          <>
+          <div className="bp-ctl">
             <span className={`bp-pill ${control === "user" ? "you" : "agent"}`} role="status" aria-label={t("browser.controlIs", { who })}>
               {control === "user" ? <User size={12} /> : <Bot size={12} />}{who}
             </span>
             {control === "agent"
               ? <button className="bp-act primary" onClick={() => setControlTo("user")}><Hand size={13} />{t("browser.takeOver")}</button>
               : <button className="bp-act" onClick={() => setControlTo("agent")}><Undo2 size={13} />{t("browser.giveBack")}</button>}
-          </>
+          </div>
         )}
-        {onClose && <button className="bp-ib" onClick={onClose} aria-label={t("browser.close")} data-tip={t("browser.close")}><X size={15} /></button>}
       </div>
       {goError && <div className="bp-note err" role="alert">{goError}</div>}
       {pasteCut && <div className="bp-note" role="status">{t("browser.pasteCut")}</div>}

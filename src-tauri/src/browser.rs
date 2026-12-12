@@ -176,6 +176,13 @@ impl BrowserState {
         self.inner.lock().unwrap().tabs.get(chat_id).map(|t| (t.target.clone(), t.session.clone()))
     }
 
+    /// The chats that have a tab, the user's own not among them, with their target ids.
+    pub(crate) fn agent_tabs(&self) -> Vec<(String, String)> {
+        let mut tabs: Vec<_> = self.inner.lock().unwrap().tabs.iter().filter(|(chat, _)| chat.as_str() != USER_CHAT).map(|(chat, t)| (chat.clone(), t.target.clone())).collect();
+        tabs.sort();
+        tabs
+    }
+
     /// Replaces the refs of a chat's tab.
     pub(crate) fn set_refs(&self, chat_id: &str, refs: HashMap<String, RefInfo>) {
         if let Some(tab) = self.inner.lock().unwrap().tabs.get_mut(chat_id) {
@@ -202,7 +209,7 @@ impl BrowserState {
     }
 
     /// The connection of a browser that is still running.
-    fn alive(&self) -> Option<Cdp> {
+    pub(crate) fn alive(&self) -> Option<Cdp> {
         let mut inner = self.inner.lock().unwrap();
         let exited = match inner.child.as_mut() {
             Some(child) => !matches!(child.try_wait(), Ok(None)),

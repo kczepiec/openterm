@@ -1,0 +1,62 @@
+import { useEffect, useState } from "react";
+import { Bot, User } from "lucide-react";
+import { useT } from "../i18n";
+import { loadBrowserTabs, useAgents, useBrowserUi } from "./agentChat";
+import { tabLabel } from "./browserHandoff";
+import { BrowserPane } from "./BrowserPane";
+import "./AgentsView.css";
+import "./BrowserPane.css";
+
+/** The full-size browser. "Your browser" is the user's own tab (it starts only when this view opens);
+ *  the agents' open tabs are listed beside it and each can be watched, and taken over, in the same place.
+ *  `focus` is an agent's chat to show first. */
+export default function BrowserView({ focus }: { focus?: string | null }) {
+  const t = useT();
+  const { chats, agents } = useAgents();
+  const ui = useBrowserUi();
+  const [sel, setSel] = useState<string>(focus ?? "user");
+  useEffect(() => { loadBrowserTabs(); }, []);
+  useEffect(() => { if (focus) setSel(focus); }, [focus]);
+  // a tab that closed leaves the list: back to the user's own browser
+  const shown = sel !== "user" && !ui.tabs.some((x) => x.chatId === sel) ? "user" : sel;
+
+  return (
+    <div className="view ag-view chat bv">
+      <div className="view-head">
+        <div><h1>{t("browser.title")}</h1><p>{t("browser.subtitle")}</p></div>
+      </div>
+      <div className="ac bv-body">
+        <aside className="ac-list">
+          <ul>
+            <li className={shown === "user" ? "on" : ""}>
+              <button className="ac-item" onClick={() => setSel("user")} aria-current={shown === "user"}>
+                <span className="ac-item-title"><User size={13} />{t("browser.mine")}</span>
+                <span className="ac-item-sub"><span>{t("browser.mineHint")}</span></span>
+              </button>
+            </li>
+          </ul>
+          <div className="tm-section-head bv-head"><span>{t("browser.agentTabs")}</span></div>
+          {ui.tabs.length === 0 ? <p className="tm-section-empty">{t("browser.noAgentTabs")}</p> : (
+            <ul>
+              {ui.tabs.map((x) => {
+                const chat = chats.find((c) => c.id === x.chatId);
+                const label = tabLabel(chat?.title || agents.find((a) => a.id === chat?.agentId)?.name || t("browser.chatFallback"), x.url);
+                return (
+                  <li key={x.chatId} className={shown === x.chatId ? "on" : ""}>
+                    <button className="ac-item" onClick={() => setSel(x.chatId)} aria-current={shown === x.chatId}>
+                      <span className="ac-item-title"><Bot size={13} />{label.name}</span>
+                      <span className="ac-item-sub"><span>{label.host || t("browser.blank")}</span><span>{t(x.control === "user" ? "browser.you" : "browser.agent")}</span></span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </aside>
+        <section className="ac-main bv-main">
+          {shown === "user" ? <BrowserPane chatId="user" userOnly /> : <BrowserPane chatId={shown} />}
+        </section>
+      </div>
+    </div>
+  );
+}

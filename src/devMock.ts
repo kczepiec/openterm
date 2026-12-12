@@ -213,10 +213,95 @@ function mockAskRun(a: Record<string, unknown>) {
   });
 }
 
+
+// ---------- the built-in browser (browser_pane.rs, board_mcp.rs) ----------
+
+/** Preview only: a small plain login page as the live picture (640x400, drawn once). */
+let mockPicture = "";
+function browserPicture(): string {
+  if (mockPicture) return mockPicture;
+  const c = document.createElement("canvas");
+  c.width = 640; c.height = 400;
+  const g = c.getContext("2d")!;
+  g.fillStyle = "#f3f4f6"; g.fillRect(0, 0, 640, 400);
+  g.fillStyle = "#ffffff"; g.fillRect(190, 50, 260, 290);
+  g.fillStyle = "#111827"; g.font = "600 20px sans-serif"; g.fillText("Sign in", 215, 95);
+  g.fillStyle = "#6b7280"; g.font = "12px sans-serif"; g.fillText("Email", 215, 130); g.fillText("Password", 215, 188);
+  g.strokeStyle = "#d1d5db"; g.strokeRect(215, 138, 210, 30); g.strokeRect(215, 196, 210, 30);
+  g.fillStyle = "#374151"; g.fillRect(215, 250, 210, 34);
+  g.fillStyle = "#ffffff"; g.font = "600 13px sans-serif"; g.fillText("Continue", 288, 272);
+  mockPicture = c.toDataURL("image/jpeg", 0.7).split(",")[1];
+  return mockPicture;
+}
+
+/** Preview only: per chat, who holds the browser and which tabs are open; and the commands the page sent. */
+const mockBrowser = new Map<string, "agent" | "user">();
+const mockHandoffs = new Map<string, string>();
+/** Chats whose picture is watched: the picture starts with the tab, as in browser_pane.rs. */
+const mockWatched = new Set<string>();
+const sendFrame = (chatId: string) => window.setTimeout(() => void emit("browser-frame", { chatId, seq: 1, data: browserPicture(), width: 1280, height: 800 }), 60);
+const browserLog: string[] = [];
+const loginPage = { url: "https://accounts.shop.example/login?next=%2Fcart", title: "Sign in" };
+
+function mockBrowserOpen(chatId: string) {
+  browserLog.push(`open ${chatId}`);
+  // `localStorage.openterm.mock.noBrowser = "1"`: the machine has no Chromium browser (the pane's empty state)
+  if (localStorage.getItem("openterm.mock.noBrowser")) throw "No Chromium browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium to use the OpenTerm browser.";
+  if (localStorage.getItem("openterm.mock.openFail")) throw "The browser did not start.";
+  if (!mockBrowser.has(chatId)) {
+    mockBrowser.set(chatId, chatId === "user" ? "user" : "agent");
+    void emit("browser-page", { chatId, url: "about:blank", title: "" });
+    window.setTimeout(() => void emit("browser-page", { chatId, ...loginPage }), 30);
+  }
+  if (mockWatched.has(chatId)) sendFrame(chatId);
+  return { ...loginPage, control: mockBrowser.get(chatId)!, width: 1280, height: 800 };
+}
+
+function agentChat(): { id: string; agentId: string } | undefined {
+  const chats = JSON.parse(localStorage.getItem("openterm.chats") ?? "[]") as { id: string; agentId?: string; task?: boolean }[];
+  const c = chats.find((x) => x.agentId && !x.task);
+  return c && { id: c.id, agentId: c.agentId! };
+}
+
+/** Preview only: an agent asks the user to take over (the card at the end of the thread). */
+function mockHandoff(reason = "Log in to the shop, then press Done.", at?: string) {
+  const chat = at ?? agentChat()?.id;
+  if (!chat) return "no agent chat";
+  mockBrowserOpen(chat);
+  mockBrowser.set(chat, "user");
+  void emit("browser-control", { chatId: chat, control: "user" });
+  const request = crypto.randomUUID();
+  mockHandoffs.set(request, chat);
+  void emit("browser-handoff", { request, chatId: chat, reason });
+  return request;
+}
+
+/** Preview only: a browser question as board_mcp.rs sends it, with the page context of task 5b. */
+function mockBrowserApproval(kind: "click" | "navigate" | "long" = "click") {
+  const chat = agentChat();
+  if (!chat) return "no agent chat";
+  const long = "accounts." + "very-long-subdomain-name.".repeat(5) + "shop.example";
+  const ask = {
+    request: crypto.randomUUID(), agentId: chat.agentId, chatId: chat.id,
+    tool: `mcp__openterm_board__browser_${kind === "navigate" ? "navigate" : "click"}`,
+    input: kind === "navigate" ? { url: "https://billing.shop.example/pay" } : { ref: "e12" },
+    risk: { level: "medium", reasons: ["acts in the browser"], host: null }, suggest: null, cwd: null,
+    browser: kind === "navigate"
+      ? { url: loginPage.url, host: "accounts.shop.example", title: loginPage.title, opens: { url: "https://billing.shop.example/pay", host: "billing.shop.example" } }
+      : kind === "long"
+        ? { url: `https://${long}/cart?token=abc#top`, host: long, title: "Cart", target: 'button "Pay 129,00 zł now and place the order"' }
+        : { url: loginPage.url, host: "accounts.shop.example", title: loginPage.title, target: 'button "Continue"' },
+  };
+  mockAsked.set(ask.request, ask as unknown as MockAsk);
+  void emit("approval-request", ask);
+  return ask.request;
+}
+
 export function installDevMock() {
   (window as unknown as { __agentPropose: typeof mockAgentPropose }).__agentPropose = mockAgentPropose;
   (window as unknown as { __approval: typeof mockApproval }).__approval = mockApproval;
   (window as unknown as { __teamAsk: typeof mockTeamAsk }).__teamAsk = mockTeamAsk;
+  Object.assign(window, { __browserHandoff: mockHandoff, __browserApproval: mockBrowserApproval, __browserPage: () => { const c = agentChat(); if (c) mockBrowserOpen(c.id); return !!c; }, __browserLog: browserLog });
   // ?shot: skip onboarding so a fresh headless browser lands on the main view (README screenshots)
   if (location.search.includes("shot")) localStorage.setItem("openterm.onboarded", "true");
   mockWindows("main");
@@ -373,6 +458,40 @@ case "providers_list": return [
         if (q) mockAudit.unshift({ at: Math.floor(Date.now() / 1000), agent_id: q.agentId, agent: "", chat_id: q.chatId, tool: q.tool, input: q.input, risk: q.risk.level, decision: a.decision, reason: a.reason ?? null });
         return null;
       }
+      case "browser_open": return mockBrowserOpen(a.chatId as string);
+      case "browser_watch": browserLog.push(`watch ${a.chatId} ${a.on ? "on" : "off"}`);
+        if (a.on) { mockWatched.add(a.chatId as string); if (mockBrowser.has(a.chatId as string)) sendFrame(a.chatId as string); } else mockWatched.delete(a.chatId as string);
+        return null;
+      case "browser_frame_done": return null;
+      case "browser_input": {
+        // only the kind of input is logged, never what was typed
+        const input = a.input as { kind: string; type?: string };
+        browserLog.push(`input ${input.kind}${input.type ? ` ${input.type}` : ""} ${a.chatId}`);
+        if (a.chatId !== "user" && mockBrowser.get(a.chatId as string) !== "user") throw "The agent holds the browser.";
+        return null;
+      }
+      case "browser_control": {
+        browserLog.push(`control ${a.chatId} ${a.control}`);
+        if (a.chatId === "user") throw "The user's own browser always stays with the user.";
+        mockBrowser.set(a.chatId as string, a.control as "agent" | "user");
+        void emit("browser-control", { chatId: a.chatId, control: a.control });
+        if (a.control === "agent") for (const [r, c] of mockHandoffs) if (c === a.chatId) { mockHandoffs.delete(r); void emit("browser-handoff-closed", { request: r, chatId: c }); }
+        return null;
+      }
+      case "browser_go": browserLog.push(`go ${a.chatId} ${a.action}`); return null;
+      case "browser_handoff_done": {
+        browserLog.push(`handoff_done ${a.note ? "with note" : "no note"}`);
+        const chat = mockHandoffs.get(a.request as string);
+        if (chat) { mockHandoffs.delete(a.request as string); mockBrowser.set(chat, "agent"); void emit("browser-control", { chatId: chat, control: "agent" }); }
+        void emit("browser-handoff-closed", { request: a.request, chatId: chat ?? "" });
+        return null;
+      }
+      case "browser_tabs": return [...mockBrowser].filter(([c]) => c !== "user").map(([chatId, control]) => ({ chatId, control, ...loginPage }));
+      case "browser_info": return localStorage.getItem("openterm.mock.browser") === "none" ? null : localStorage.getItem("openterm.mock.browser") ?? "chrome";
+      case "browser_clear_data":
+        browserLog.push("clear_data");
+        if (localStorage.getItem("openterm.mock.clearFail")) throw "Could not delete the browser data: Directory not empty";
+        return null;
       case "team_reset": mockTeamAsks.clear(); return null;
       case "team_reply": mockTeamAsks.delete(a.request as string); return null;
       case "agent_run": return a.teamRole ? mockTeamRun(a) : /\b(question|pytani)/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockAskRun(a) : /\bagent/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockPlainRun(a) : null;

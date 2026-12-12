@@ -19,7 +19,7 @@
 //
 // Everything is kept in localStorage; runs keep going while you look elsewhere, and routines are
 // checked every 30 seconds while the app is open.
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
@@ -29,6 +29,7 @@ import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
 import { findProposal, proposalItem, proposedAgent, type AgentProposalItem } from "./agentProposal";
 import { AUTO_MIGRATION_KEY, autoMigration, codexPick } from "./autoMode";
+import { handoffs as handoffsReduce, opensPane, tabsReduce, type AgentTab, type Handoff } from "./browserHandoff";
 import { notify } from "../notify";
 import { tr } from "../i18n";
 
@@ -377,7 +378,7 @@ export function removeAgent(id: string) {
 }
 
 export function threadStatus(c: Chat): "waiting" | "running" | "queued" | "failed" | "done" | "idle" {
-  if (c.items.some((i) => i.role === "approval" && i.state === "pending")) return "waiting";
+  if (c.items.some((i) => i.role === "approval" && i.state === "pending") || browserUi.handoffs.some((h) => h.chatId === c.id)) return "waiting";
   if (busy(c.id)) return "running";
   if (c.pending !== undefined) return "queued";
   const last = [...c.items].reverse().find((i) => i.role !== "memory" && i.role !== "board" && i.role !== "card" && i.role !== "approval");
@@ -390,7 +391,7 @@ export type Mood = "idle" | "working" | "waiting" | "error";
 /** How the agent is doing, for its mascot: working beats waiting beats a failed last thread. */
 export function agentMood(agentId: string, list: Chat[] = chats): Mood {
   const own = list.filter((c) => c.agentId === agentId && !c.groupId && !c.archived);
-  const asking = waitingChats(own);
+  const asking = new Set([...waitingChats(own), ...own.filter((c) => browserUi.handoffs.some((h) => h.chatId === c.id)).map((c) => c.id)]);
   if (own.some((c) => running.has(c.id) && !asking.has(c.id))) return "working";
   if (asking.size || own.some((c) => c.pending !== undefined)) return "waiting";
   const last = own.reduce<Chat | null>((m, c) => (!m || c.updated > m.updated ? c : m), null);
@@ -682,7 +683,9 @@ export const approvalReset: Promise<void> = new Promise((r) => { resetDone = r; 
 export function startApprovals() {
   // questions open before a reload show as stopped; tell the CLI so too
   void invoke("approval_reset").catch(() => {}).finally(resetDone);
+  loadBrowserTabs();
   const offs = [
+    ...browserEvents(),
     listen<ApprovalEvent>("approval-request", ({ payload: e }) => {
       if (!chats.some((c) => c.id === e.chatId)) { void invoke("approval_reply", { request: e.request, decision: "denied", reason: "The thread is gone." }); return; }
       push(e.chatId, {
@@ -706,6 +709,96 @@ export function startApprovals() {
     }),
   ];
   return () => offs.forEach((o) => void o.then((f) => f()));
+}
+
+// ---------- the browser beside the thread ----------
+// What the page knows of the built-in browser (browser_pane.rs, board_mcp.rs): the handoff cards, the
+// agents' open tabs, and whether each chat's pane is open. Pure rules are in browserHandoff.ts.
+
+type BrowserUi = {
+  /** Open handoffs: the agent waits for the user in the browser. They are not kept over a reload. */
+  handoffs: Handoff[];
+  tabs: AgentTab[];
+  /** Chats whose pane is open beside the thread. */
+  open: ReadonlySet<string>;
+  /** Chats where the user closed the pane since the app started: the pane does not open by itself there. */
+  closed: ReadonlySet<string>;
+  /** The chat on screen that can have a browser (a Claude agent's own thread), if any. */
+  screen: string | null;
+};
+let browserUi: BrowserUi = { handoffs: [], tabs: [], open: new Set(), closed: new Set(), screen: null };
+const browserSubs = new Set<() => void>();
+
+function setBrowserUi(next: Partial<BrowserUi>) {
+  browserUi = { ...browserUi, ...next };
+  browserSubs.forEach((f) => f());
+}
+
+const browserSubscribe = (f: () => void) => { browserSubs.add(f); return () => { browserSubs.delete(f); }; };
+export const useBrowserUi = () => useSyncExternalStore(browserSubscribe, () => browserUi);
+
+/** The chat on screen that can have a browser, or null. */
+export function setScreenChat(id: string | null) {
+  if (browserUi.screen !== id) setBrowserUi({ screen: id });
+}
+
+/** Opens or closes a chat's pane. Closing it makes the pane stay shut there until the app restarts,
+ *  unless the user opens it again. */
+export function setPane(chatId: string, on: boolean) {
+  const open = new Set(browserUi.open);
+  const closed = new Set(browserUi.closed);
+  if (on) { open.add(chatId); closed.delete(chatId); } else { open.delete(chatId); closed.add(chatId); }
+  setBrowserUi({ open, closed });
+}
+
+/** Done on a handoff card: the note goes to the agent only through `browser_handoff_done`, and is
+ *  kept nowhere else. A second Done for the same request sends nothing. */
+export function finishHandoff(request: string, note: string) {
+  if (!browserUi.handoffs.some((h) => h.request === request)) return;
+  setBrowserUi({ handoffs: handoffsReduce(browserUi.handoffs, { type: "done", request }) });
+  void invoke("browser_handoff_done", { request, note: note.trim() || null }).catch(() => {});
+}
+
+/** The agents' open tabs, listed again from the backend (after a reload). */
+export function loadBrowserTabs() {
+  void invoke<AgentTab[]>("browser_tabs").then((tabs) => setBrowserUi({ tabs: tabsReduce(browserUi.tabs, { type: "list", tabs }) }), () => {});
+}
+
+function browserEvents() {
+  const on = <T,>(name: string, f: (p: T) => void) => listen<T>(name, ({ payload }) => f(payload));
+  const tabs = (e: Parameters<typeof tabsReduce>[1]) => {
+    const next = tabsReduce(browserUi.tabs, e);
+    if (next !== browserUi.tabs) setBrowserUi({ tabs: next });
+  };
+  return [
+    on<{ request: string; chatId: string; reason: string }>("browser-handoff", (e) => {
+      // a thread that is gone has no card to answer: let the agent go on
+      if (!chats.some((c) => c.id === e.chatId)) { void invoke("browser_handoff_done", { request: e.request, note: null }).catch(() => {}); return; }
+      const next = handoffsReduce(browserUi.handoffs, { type: "open", ...e });
+      if (next === browserUi.handoffs) return;
+      setBrowserUi({ handoffs: next });
+      // the same call for attention as an approval gets
+      if (!document.hasFocus()) {
+        const chat = chats.find((c) => c.id === e.chatId);
+        const who = agents.find((a) => a.id === chat?.agentId)?.name ?? tr("agents.approvalChat");
+        void notify(tr("browser.handoffNotify", { name: who }), e.reason.slice(0, 120));
+      }
+    }),
+    on<{ request: string }>("browser-handoff-closed", (e) => {
+      const next = handoffsReduce(browserUi.handoffs, { type: "closed", request: e.request });
+      if (next !== browserUi.handoffs) setBrowserUi({ handoffs: next });
+    }),
+    on<{ chatId: string; url: string; title: string }>("browser-page", (e) => {
+      tabs({ type: "page", ...e });
+      // the agent's first browser use shows its pane, if this is the chat on screen (never for another chat)
+      if (opensPane({ chatId: e.chatId, screen: browserUi.screen, open: browserUi.open.has(e.chatId), closedByUser: browserUi.closed.has(e.chatId), offered: true })) {
+        const open = new Set(browserUi.open).add(e.chatId);
+        setBrowserUi({ open });
+      }
+    }),
+    on<{ chatId: string; control: "agent" | "user" }>("browser-control", (e) => tabs({ type: "control", ...e })),
+    on<{ chatId: string }>("browser-gone", (e) => tabs({ type: "gone", ...e })),
+  ];
 }
 
 // ---------- board tools ----------

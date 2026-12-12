@@ -188,20 +188,29 @@ export function inputText(inputType: string, isComposing: boolean, value: string
 
 // ---------- presses ----------
 
-type Held = { button: "left" | "middle" | "right"; pt: Point; count: number; mods: number; sent: boolean; released: boolean; cancelled: boolean };
+type Held = { button: "left" | "middle" | "right"; pt: Point; count: number; mods: number; ok: boolean; sent: boolean; released: boolean; cancelled: boolean };
 
 /** The mouse buttons held down. A press waits (`down`) while the take over from the agent is
- *  answered, then `ready` gives what to send. A press already let go stays in line (a fast double
- *  click keeps its first click). Whatever the outcome, no press is left without its release:
- *  cancelled before it was sent it is never sent; sent, `cancelAll` releases it. */
+ *  answered; `ready` then gives what to send, always from the front of the line, so presses never go
+ *  out of order (a press whose take over answered first waits for the one before it). A press already
+ *  let go stays in line (a fast double click keeps its first click). A button that goes down again
+ *  while its earlier press is still down (its release was lost) gets that release first. Whatever
+ *  the outcome, no press is left without its release: cancelled before it was sent it is never sent;
+ *  sent, `cancelAll` releases it. */
 export class Presses {
   private held: Held[] = [];
+  /** Releases of dropped presses, handed out with the next result of `ready`, `fail` or `cancelAll`. */
+  private stale: MouseInput[] = [];
 
   down(button: Held["button"], pt: Point, count: number, mods: number): Held {
-    // a button still down (not let go) when it goes down again is stale
-    for (const o of this.held) if (o.button === button && !o.released && !o.sent) o.cancelled = true;
+    for (const o of this.held) {
+      if (o.button !== button || o.released) continue;
+      // a button still down when it goes down again is stale
+      if (o.sent) this.stale.push(this.mouse("mouseReleased", o));
+      o.cancelled = true;
+    }
     this.held = this.held.filter((o) => !o.cancelled);
-    const h: Held = { button, pt, count, mods, sent: false, released: false, cancelled: false };
+    const h: Held = { button, pt, count, mods, ok: false, sent: false, released: false, cancelled: false };
     this.held.push(h);
     return h;
   }
@@ -210,19 +219,38 @@ export class Presses {
     return { kind: "mouse", type, x: pt.x, y: pt.y, button: h.button, clickCount: h.count, modifiers: mods };
   }
 
-  /** After the take over was answered: the press (and its release, if the button was let go meanwhile). */
-  ready(h: Held): MouseInput[] {
-    if (h.cancelled || !this.held.includes(h)) return [];
-    h.sent = true;
-    const out = [this.mouse("mousePressed", h)];
-    if (h.released) { out.push(this.mouse("mouseReleased", h)); this.held = this.held.filter((o) => o !== h); }
+  private take(): MouseInput[] {
+    const out = this.stale;
+    this.stale = [];
     return out;
   }
 
-  /** The take over failed: forget the press. */
-  fail(h: Held): void {
+  /** What may go out now: the presses at the front of the line whose take over has been answered. */
+  private flush(): MouseInput[] {
+    const out = this.take();
+    for (const h of [...this.held]) {
+      if (h.sent) continue;
+      if (!h.ok) break;
+      h.sent = true;
+      out.push(this.mouse("mousePressed", h));
+      if (h.released) { out.push(this.mouse("mouseReleased", h)); this.held = this.held.filter((o) => o !== h); }
+    }
+    return out;
+  }
+
+  /** After the take over was answered: the press (and its release, if the button was let go meanwhile),
+   *  and any press behind it that was only waiting for this one. */
+  ready(h: Held): MouseInput[] {
+    if (h.cancelled || !this.held.includes(h)) return this.take();
+    h.ok = true;
+    return this.flush();
+  }
+
+  /** The take over failed: forget the press. Presses behind it that were waiting go out now. */
+  fail(h: Held): MouseInput[] {
     h.cancelled = true;
     this.held = this.held.filter((o) => o !== h);
+    return this.flush();
   }
 
   /** The button went up: the release to send, or null (not held, or its press is still waiting). */
@@ -246,7 +274,7 @@ export class Presses {
 
   /** Focus lost, pane closed, tab gone: waiting presses are cancelled, sent ones released. */
   cancelAll(): MouseInput[] {
-    const out: MouseInput[] = [];
+    const out = this.take();
     for (const h of this.held) { if (h.sent) out.push(this.mouse("mouseReleased", h)); else h.cancelled = true; }
     this.held = [];
     return out;

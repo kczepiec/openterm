@@ -707,6 +707,31 @@ async fn tab_info(state: &BrowserState, cdp: &Cdp, chat: &str) -> Result<TabInfo
     Ok(TabInfo { url: text("url"), title: text("title"), control: state.control(chat), width: VIEWPORT.0, height: VIEWPORT.1 })
 }
 
+/// One agent tab as the full-size view lists it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabSummary {
+    pub chat_id: String,
+    pub url: String,
+    pub title: String,
+    pub control: Control,
+}
+
+/// How long one tab may take to name its page before it is listed without.
+const LIST_WAIT: Duration = Duration::from_secs(2);
+
+/// The agents' open tabs (not the user's own) with page and holder. Without a running browser the
+/// list is empty: nothing is started.
+pub async fn tabs_with(state: &BrowserState, cdp: Option<&Cdp>) -> Vec<TabSummary> {
+    let Some(cdp) = cdp else { return Vec::new() };
+    let asks = state.agent_tabs().into_iter().map(|(chat, target)| async move {
+        let info = tokio::time::timeout(LIST_WAIT, cdp.call("Target.getTargetInfo", json!({"targetId": target}), None)).await;
+        let text = |k: &str| info.as_ref().ok().and_then(|r| r.as_ref().ok()).and_then(|r| r["targetInfo"][k].as_str()).unwrap_or("").to_string();
+        TabSummary { url: text("url"), title: text("title"), control: state.control(&chat), chat_id: chat }
+    });
+    futures_util::future::join_all(asks).await
+}
+
 /// The chat's tab and the connection to its browser, when it is open. Makes neither.
 fn open_tab(state: &BrowserState, chat: &str) -> Result<(Cdp, String), String> {
     browser::existing_tab(state, chat).ok_or_else(|| NO_PAGE.to_string())
@@ -771,6 +796,13 @@ pub async fn browser_go(app: AppHandle, chat_id: String, action: String, url: Op
 #[tauri::command]
 pub async fn browser_clear_data(app: AppHandle) -> Result<(), String> {
     clear_data_with(&app.state::<BrowserState>(), &browser::profile_root(&app)?).await
+}
+
+/// The agents' open tabs, so the full-size view lists them right after a reload. Starts nothing.
+#[tauri::command]
+pub async fn browser_tabs(app: AppHandle) -> Vec<TabSummary> {
+    let state = app.state::<BrowserState>();
+    tabs_with(&state, state.alive().as_ref()).await
 }
 
 /// The vendor of the browser that would be used, without starting anything.
@@ -1813,6 +1845,40 @@ mod tests {
         assert_eq!(live.state.control("chat"), Control::User);
     }
 
+
+    // --- the list of tabs ---
+
+    #[tokio::test]
+    async fn tabs_list_every_chat_but_the_users_with_page_and_control() {
+        let state = BrowserState::default();
+        state.add_tab("chat-a", tab("T1", "S1"));
+        state.add_tab(USER_CHAT, tab("T2", "S2"));
+        state.set_control("chat-a", Control::User);
+        let (cdp, seen) = fake_cdp();
+        let list = tabs_with(&state, Some(&cdp)).await;
+        assert_eq!(list.len(), 1);
+        let v = serde_json::to_value(&list[0]).unwrap();
+        assert_eq!(v, json!({"chatId": "chat-a", "url": "https://example.com/", "title": "Example", "control": "user"}));
+        // only the one tab was asked about
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tabs_are_empty_without_a_running_browser_and_start_nothing() {
+        let state = BrowserState::default();
+        state.add_tab("chat-a", tab("T1", "S1"));
+        assert!(tabs_with(&state, None).await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_that_does_not_answer_is_listed_without_page_text() {
+        let state = BrowserState::default();
+        state.add_tab("chat-a", tab("T1", "S1"));
+        let (cdp, _) = fake_cdp_slow("Target.getTargetInfo", 60_000);
+        let list = tabs_with(&state, Some(&cdp)).await;
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].url.as_str(), list[0].title.as_str()), ("", ""));
+    }
 
     #[test]
     fn browser_info_names_only_the_vendor() {

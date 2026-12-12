@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Boxes, ChevronDown, ChevronRight, ChevronUp, Cog, Folder, ListTree, Network, Plus, ScrollText,
-  Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, PanelLeft, Pin, PinOff, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot, SquareKanban,
+  Globe, Package, Search, Server, Settings as SettingsIcon, SquareTerminal, TerminalSquare, Columns2, Rows2, PanelRight, PanelLeft, Pin, PinOff, HardDrive, History, RadioTower, FolderOpen, Activity, Sparkles, X, Zap, Workflow, Monitor, KeyRound, Bot, SquareKanban,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -25,6 +25,7 @@ import { tr, useLang, useT } from "./i18n";
 import ProxmoxView from "./components/ProxmoxView";
 import AutomationsView from "./components/AutomationsView";
 import AgentsView from "./components/AgentsView";
+import BrowserView from "./components/BrowserView";
 import BoardView from "./components/BoardView";
 import { getCards, migrateAutoMode, setBoardWs, startApprovals, startBoardTools, startFlows, startTeams } from "./components/agentChat";
 import { startJiraSync, syncJira } from "./components/jiraSync";
@@ -48,7 +49,7 @@ interface Tab {
   panes: Pane[]; focused: number; dir: "row" | "column"; ratio: number;
 }
 
-type View = "terminal" | "sessions" | "history" | "ssh" | "files" | "monitor" | "proxmox" | "containers" | "ports" | "packages" | "snippets" | "automations" | "agents" | "board" | "logs" | "vault" | "settings";
+type View = "terminal" | "sessions" | "history" | "ssh" | "files" | "monitor" | "proxmox" | "containers" | "ports" | "packages" | "snippets" | "automations" | "agents" | "board" | "logs" | "browser" | "vault" | "settings";
 
 const NAV_DEF: { id: View; icon: typeof TerminalSquare }[] = [
   { id: "terminal", icon: TerminalSquare },
@@ -66,6 +67,7 @@ const NAV_DEF: { id: View; icon: typeof TerminalSquare }[] = [
   { id: "agents", icon: Bot },
   { id: "board", icon: SquareKanban },
   { id: "logs", icon: ScrollText },
+  { id: "browser", icon: Globe },
   { id: "vault", icon: KeyRound },
   { id: "settings", icon: SettingsIcon },
 ];
@@ -104,6 +106,8 @@ export default function App() {
   const [tabs, setTabs] = useState<Tab[]>(() => restoreLayout(currentWsId));
   const [activeId, setActiveId] = useState(() => tabs[0].id);
   const [view, setViewRaw] = useState<View>("terminal");
+  // the agent chat the Browser view shows first (from a handoff card of a thread that has no pane)
+  const [browserFocus, setBrowserFocus] = useState<string | null>(null);
   const [slim, setSlim] = useState(() => localStorage.getItem("openterm.sidebar.slim") === "1");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"look" | "mcp" | "providers">("look");
@@ -725,7 +729,9 @@ export default function App() {
             {view === "vault" && <VaultView />}
             {view === "automations" && <AutomationsView onCommand={(command, title) => openTab({ command, title })} />}
             {view === "agents" && <AgentsView projects={projects ?? []} onOpenTerminal={(cwd) => openTab({ cwd })}
-              onOpenProviders={() => { setSettingsTab("providers"); setSettingsOpen(true); }} />}
+              onOpenProviders={() => { setSettingsTab("providers"); setSettingsOpen(true); }}
+              onOpenBrowser={(chatId) => { setBrowserFocus(chatId); setView("browser"); }} />}
+            {view === "browser" && <BrowserView focus={browserFocus} />}
             {view === "board" && <BoardView projects={projects ?? []} ws={currentWs} wsName={workspaces.find((w) => w.id === currentWs)?.name ?? ""} />}
             {view === "logs" && <LogsView containers={containers} onOpen={openLogs} />}
 

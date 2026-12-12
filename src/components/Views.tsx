@@ -1,5 +1,6 @@
 import { AiSettings } from "./AiPanel";
 import { AskAlwaysSettings } from "./AskAlwaysSettings";
+import { BrowserSettings } from "./BrowserSettings";
 import { UPDATE_CHECK, UPDATE_RESULT, type UpdateResult } from "./UpdateIsland";
 import { ProvidersSettings } from "./Providers";
 import { useEffect, useState } from "react";
@@ -482,7 +483,7 @@ export function SettingsView({ settings, setSettings, shell, onClose, initialTab
           </div>
             )}
             {tab === "ai" && <AiSettings />}
-            {tab === "providers" && <><ProvidersSettings onCommand={(c, title) => { onClose(); onCommand?.(c, title); }} /><AgentsHomeSettings /><AskAlwaysSettings /></>}
+            {tab === "providers" && <><ProvidersSettings onCommand={(c, title) => { onClose(); onCommand?.(c, title); }} /><AgentsHomeSettings /><AskAlwaysSettings /><BrowserSettings /></>}
             {tab === "mcp" && <McpSettings />}
             {tab === "about" && <AboutSettings shell={shell} onGuide={onGuide} />}
           </div>

@@ -303,6 +303,36 @@ describe("Presses", () => {
     expect(p.up("left", pt, 0)).toBeNull();
     expect(p.ready(h)).toEqual([]);
   });
+  it("presses go out in the order they went down, even when the take over answers late", () => {
+    const p = new Presses();
+    const a = p.down("left", pt, 1, 0), b = p.down("right", pt, 1, 0);
+    expect(p.ready(b)).toEqual([]);
+    expect(p.ready(a).map((i) => (i as { button: string }).button)).toEqual(["left", "right"]);
+    expect(p.up("right", pt, 0)).toMatchObject({ type: "mouseReleased", button: "right" });
+  });
+  it("a press behind one whose take over failed goes out when that one is forgotten", () => {
+    const p = new Presses();
+    const a = p.down("left", pt, 1, 0), b = p.down("right", pt, 1, 0);
+    expect(p.ready(b)).toEqual([]);
+    expect(p.fail(a).map((i) => (i as { button: string }).button)).toEqual(["right"]);
+  });
+  it("a press sent twice without a release in between releases the first one first", () => {
+    const p = new Presses();
+    p.ready(p.down("left", { x: 1, y: 2 }, 1, 0));
+    const second = p.down("left", { x: 9, y: 9 }, 1, 0);
+    const out = p.ready(second);
+    expect(out.map((i) => i.type)).toEqual(["mouseReleased", "mousePressed"]);
+    expect(out[0]).toMatchObject({ x: 1, y: 2, button: "left" });
+    // only the second is held now: one release for it
+    expect(p.cancelAll()).toHaveLength(1);
+  });
+  it("the release of a dropped press is also given when the second one fails", () => {
+    const p = new Presses();
+    p.ready(p.down("left", pt, 1, 0));
+    const second = p.down("left", pt, 1, 0);
+    expect(p.fail(second).map((i) => i.type)).toEqual(["mouseReleased"]);
+    expect(p.moveButton()).toBe("none");
+  });
   it("moves report the held button, nothing while a press is pending", () => {
     const p = new Presses();
     expect(p.moveButton()).toBe("none");

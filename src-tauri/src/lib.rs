@@ -174,6 +174,7 @@ pub fn run() {
             browser_pane::browser_go,
             browser_pane::browser_clear_data,
             browser_pane::browser_info,
+            browser_pane::browser_tabs,
             board_mcp::team_reply,
             board_mcp::team_reset,
             approval::agent_audit_read,

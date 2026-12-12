@@ -2966,6 +2966,7 @@ version = "0.2.23"
 dependencies = [
  "axum",
  "dirs",
+ "flate2",
  "futures-util",
  "keyring",
  "libc",
@@ -2973,7 +2974,9 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

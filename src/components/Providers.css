@@ -54,6 +54,7 @@
 .prov-detail-title { display: flex; align-items: center; gap: 12px; }
 .prov-detail-name { font-size: 24px; font-weight: 600; letter-spacing: -.02em; }
 .prov-wrap { white-space: normal; }
+.prov-install { font-variant-numeric: tabular-nums; }
 
 .prov-page .set-card > .prov-row { gap: 20px; padding: 13px 0; min-height: 0; }
 .prov-row.off .usage-rings { opacity: .6; }

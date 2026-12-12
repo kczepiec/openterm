@@ -11,6 +11,7 @@ mod agent_mcp;
 mod ai;
 mod automations;
 mod brew;
+mod codex_install;
 mod history;
 mod i18n;
 mod migrate;
@@ -68,6 +69,7 @@ pub fn run() {
             board_mcp::init(app.handle());
             automations::init(app.handle());
             monitor::init(app.handle());
+            codex_install::init(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -100,6 +102,9 @@ pub fn run() {
             providers::provider_rename,
             providers::provider_remove,
             providers::provider_login_command,
+            codex_install::codex_install_status,
+            codex_install::codex_install_run,
+            codex_install::codex_install_remove,
             providers::agent_run,
             providers::agent_cancel,
             pty::pty_spawn,

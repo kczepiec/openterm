@@ -60,6 +60,8 @@ The conversation stays in place; tasks, routines, memory, skills, connectors and
 
 OpenTerm drives the CLIs you already have, `claude` and `codex`, in non-interactive mode. Each account uses its own `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
 
+If no `codex` is installed, OpenTerm gets it for you: adding a ChatGPT account downloads Codex from [OpenAI's GitHub releases](https://github.com/openai/codex/releases) (about 140 MB) into OpenTerm's own data folder, then opens the sign-in. While a ChatGPT account is saved, that copy is checked for a new stable release at start and once a day. A Codex you installed yourself is used instead and never changed.
+
 | | Claude Code | Codex |
 | --- | --- | --- |
 | Instructions, skills and memory | `--append-system-prompt` on every turn | At the start of a thread's first turn |
@@ -101,13 +103,14 @@ Existing files are not moved when you pick another folder.
 - **Each agent has an access level** that maps to the CLI's own permission modes.
 - **The MCP server is off by default.** When on, it listens on `127.0.0.1` only and requires a bearer token.
 - **Update checks** read `latest.json` from GitHub and listen to the public [ntfy.sh](https://ntfy.sh) topic `openterm-releases`. A message there only triggers a check: every update must pass the signature check before it installs.
+- **Codex downloads** come from OpenAI's GitHub releases over HTTPS, only while a ChatGPT account is saved and no Codex of your own is found. A file installs only with the right SHA-256, OpenAI's Apple signature and the version of its release, and never over a newer version. The requests carry nothing about you.
 - **Where data lives**: app data in `~/Library/Application Support/app.openterm.terminal`, agent work in the agents folder above.
 
 ## Install
 
 1. Download `OpenTerm_<version>_aarch64.dmg` from the [latest release](https://github.com/kczepiec/openterm/releases/latest).
 2. Drag **OpenTerm** to **Applications** and open it.
-3. For agents, install [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or [Codex](https://github.com/openai/codex), then sign in to an account in *Settings → Providers*.
+3. For agents, sign in to an account in *Settings → Providers*. Claude needs [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed first; Codex is downloaded when you add a ChatGPT account.
 
 The app is signed with a Developer ID and notarized by Apple. New versions show up in the bottom-left corner of the sidebar, usually within minutes of a release, and install with one click.
 
@@ -158,6 +161,7 @@ src-tauri/src/           Rust backend
   ssh.rs, sftp.rs          SSH and file transfer
   proxmox.rs, monitor.rs   Proxmox and system stats
   providers.rs             Claude Code / Codex accounts and agent turns
+  codex_install.rs         OpenTerm's own copy of the Codex CLI: download, checks, updates
   skills.rs                skill library, agents folder, attachments
   agent_mcp.rs             MCP connectors for agents
   mcp.rs                   the built-in MCP server

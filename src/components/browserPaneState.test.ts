@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  InputQueue, clickCount, createWatchChain, isEscapeHatch, isNoBrowser, keyInput, keyUpOf, modifiers, onGone, pasteText,
-  toPage, toPageClamped, urlShown, wheelPixels, type PaneInput,
-} from "./browserPane";
+  InputQueue, Presses, clickCount, createWatchChain, initialTab, inputText, isEscapeHatch, isNoBrowser, keyInput, keyUpOf, modifiers, pasteText,
+  tabReduce, toPage, toPageClamped, urlOnFocus, urlShown, urlSubmit, wheelPixels, type PaneInput, type Tab,
+} from "./browserPaneState";
 
 const PAGE = { width: 1280, height: 800 };
 const key = (o: Partial<Parameters<typeof keyInput>[1]> & { key: string }) =>
@@ -61,11 +61,18 @@ describe("keyInput", () => {
     expect(k).toEqual({ kind: "key", type: "keyDown", key: "Enter", code: "Enter", modifiers: 0 });
   });
   it("Option letter arrives as that letter without the Alt bit", () => {
-    expect(keyInput("keyDown", key({ key: "ą", code: "KeyA", altKey: true }))).toMatchObject({ key: "ą", text: "ą", modifiers: 0 });
-    expect(keyInput("keyDown", key({ key: "Ą", code: "KeyA", altKey: true, shiftKey: true }))).toMatchObject({ text: "Ą", modifiers: 8 });
+    expect(keyInput("keyDown", key({ key: "ą", code: "KeyA", altKey: true }), true)).toMatchObject({ key: "ą", text: "ą", modifiers: 0 });
+    expect(keyInput("keyDown", key({ key: "Ą", code: "KeyA", altKey: true, shiftKey: true }), true)).toMatchObject({ text: "Ą", modifiers: 8 });
   });
   it("AltGr letter (Ctrl+Alt) loses both bits", () => {
     expect(keyInput("keyDown", key({ key: "ł", code: "KeyL", altKey: true, ctrlKey: true }))).toMatchObject({ text: "ł", modifiers: 0 });
+  });
+  it("on Windows and Linux Alt+D is a shortcut, not the letter d", () => {
+    expect(keyInput("keyDown", key({ key: "d", code: "KeyD", altKey: true }))).toEqual({ kind: "key", type: "keyDown", key: "d", code: "KeyD", modifiers: 1 });
+  });
+  it("on macOS Option+D that produced another character is that character", () => {
+    expect(keyInput("keyDown", key({ key: "∂", code: "KeyD", altKey: true }), true)).toMatchObject({ text: "∂", modifiers: 0 });
+    expect(keyInput("keyDown", key({ key: "ą", code: "KeyA", altKey: true }), true)).toMatchObject({ text: "ą", modifiers: 0 });
   });
   it("Alt with an arrow keeps Alt", () => {
     expect(keyInput("keyDown", key({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }))).toMatchObject({ modifiers: 1 });
@@ -102,7 +109,7 @@ describe("keyInput", () => {
     expect(isEscapeHatch(key({ key: "Escape", shiftKey: true, metaKey: true }))).toBe(false);
   });
   it("the keyUp of a pressed key repeats it without text", () => {
-    const down = keyInput("keyDown", key({ key: "ą", code: "KeyA", altKey: true }))!;
+    const down = keyInput("keyDown", key({ key: "ą", code: "KeyA", altKey: true }), true)!;
     expect(keyUpOf(down)).toEqual({ kind: "key", type: "keyUp", key: "ą", code: "KeyA", modifiers: 0 });
   });
 });
@@ -180,18 +187,16 @@ describe("InputQueue", () => {
   });
 });
 
-describe("reopen rule", () => {
-  it("reopens once, and again only after a frame arrived", () => {
-    let can = true;
-    expect(onGone(can)).toBe("reopen"); can = false;
-    expect(onGone(can)).toBe("empty");
-    expect(onGone(can)).toBe("empty");
-    can = true; // a frame arrived
-    expect(onGone(can)).toBe("reopen");
-  });
-});
-
 describe("URL field", () => {
+  it("editing starts from the raw address only when the shown text differs; focus alone changes nothing", () => {
+    expect(urlOnFocus("https://a.test/", "https://a.test/")).toBeNull();
+    expect(urlOnFocus("https://a.test/\u202e", "https://a.test/\\u202e")).toBe("https://a.test/\u202e");
+  });
+  it("Enter without a change does nothing; a change goes", () => {
+    expect(urlSubmit(null, "https://a.test/")).toBeNull();
+    expect(urlSubmit("https://a.test/", "https://a.test/")).toBeNull();
+    expect(urlSubmit("https://b.test/", "https://a.test/")).toBe("https://b.test/");
+  });
   it("follows the page unless the user is typing; Escape (no draft) restores the page", () => {
     expect(urlShown(null, "https://a.test/")).toBe("https://a.test/");
     expect(urlShown("https://b.", "https://a.test/")).toBe("https://b.");
@@ -226,5 +231,106 @@ describe("isNoBrowser", () => {
   it("recognises the missing-browser error", () => {
     expect(isNoBrowser("No Chromium browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium to use the OpenTerm browser.")).toBe(true);
     expect(isNoBrowser("something else")).toBe(false);
+  });
+});
+
+describe("insertText outside key events", () => {
+  it("queues text of insertText and insertReplacementText, never composition", () => {
+    expect(inputText("insertText", false, "😀")).toBe("😀");
+    expect(inputText("insertReplacementText", false, "é")).toBe("é");
+    expect(inputText("insertText", true, "x")).toBeNull();
+    expect(inputText("insertFromComposition", false, "x")).toBeNull();
+    expect(inputText("insertCompositionText", false, "x")).toBeNull();
+    expect(inputText("insertText", false, "")).toBeNull();
+    expect(inputText("insertFromPaste", false, "x")).toBeNull();
+  });
+});
+
+describe("InputQueue after an error", () => {
+  it("keeps waiting releases and drops the rest", async () => {
+    const sent: PaneInput[] = [];
+    let n = 0;
+    const q = new InputQueue(async (i) => { sent.push(i); if (++n === 1) throw new Error("x"); });
+    const up: PaneInput = { kind: "mouse", type: "mouseReleased", x: 9, y: 0, button: "left", clickCount: 1, modifiers: 0 };
+    const keyUp: PaneInput = { kind: "key", type: "keyUp", key: "a", code: "KeyA", modifiers: 0 };
+    q.push(press(1)); q.push(press(2)); q.push(up); q.push(wheel(1)); q.push(keyUp);
+    await tick(); await tick(); await tick();
+    expect(sent.map((s) => s.kind + (s.kind === "mouse" ? s.type : s.kind === "key" ? s.type : ""))).toEqual(["mousemousePressed", "mousemouseReleased", "keykeyUp"]);
+  });
+});
+
+describe("Presses", () => {
+  const pt = { x: 5, y: 6 };
+  it("two buttons at once are two presses, each released by its own button", () => {
+    const p = new Presses();
+    const l = p.down("left", pt, 1, 0), r = p.down("right", pt, 1, 0);
+    expect(p.ready(l)).toHaveLength(1); expect(p.ready(r)).toHaveLength(1);
+    expect(p.up("left", pt, 0)).toMatchObject({ type: "mouseReleased", button: "left" });
+    expect(p.up("right", pt, 0)).toMatchObject({ type: "mouseReleased", button: "right" });
+    expect(p.up("left", pt, 0)).toBeNull();
+  });
+  it("a button let go while the take over is pending makes a whole click", () => {
+    const p = new Presses();
+    const h = p.down("left", pt, 1, 0);
+    expect(p.up("left", pt, 0)).toBeNull();
+    expect(p.ready(h).map((i) => (i as { type: string }).type)).toEqual(["mousePressed", "mouseReleased"]);
+    expect(p.cancelAll()).toEqual([]);
+  });
+  it("a press cancelled while pending is never sent", () => {
+    const p = new Presses();
+    const h = p.down("left", pt, 1, 0);
+    expect(p.cancelAll()).toEqual([]);
+    expect(p.ready(h)).toEqual([]);
+  });
+  it("cancelAll releases presses already sent", () => {
+    const p = new Presses();
+    p.ready(p.down("left", { x: 7, y: 8 }, 2, 4));
+    expect(p.cancelAll()).toEqual([{ kind: "mouse", type: "mouseReleased", x: 7, y: 8, button: "left", clickCount: 2, modifiers: 4 }]);
+  });
+  it("a failed take over forgets the press", () => {
+    const p = new Presses();
+    const h = p.down("left", pt, 1, 0);
+    p.fail(h);
+    expect(p.up("left", pt, 0)).toBeNull();
+    expect(p.ready(h)).toEqual([]);
+  });
+  it("moves report the held button, nothing while a press is pending", () => {
+    const p = new Presses();
+    expect(p.moveButton()).toBe("none");
+    const h = p.down("left", pt, 1, 0);
+    expect(p.moveButton()).toBeNull();
+    p.ready(h);
+    expect(p.moveButton()).toBe("left");
+  });
+});
+
+describe("tab state", () => {
+  const run = (s: Tab, ...evs: Parameters<typeof tabReduce>[1][]) => evs.reduce(tabReduce, s);
+  it("shows starting until the first frame", () => {
+    let s = run(initialTab(), { type: "opened", control: "agent" });
+    expect(s).toMatchObject({ phase: "live", hasFrame: false });
+    s = run(s, { type: "frame" });
+    expect(s.hasFrame).toBe(true);
+  });
+  it("reopens once on gone, again only after a frame; the picture goes away while reopening", () => {
+    let s = run(initialTab(), { type: "opened", control: "agent" }, { type: "frame" });
+    s = run(s, { type: "gone" });
+    expect(s).toMatchObject({ phase: "starting", hasFrame: false, canReopen: false });
+    s = run(s, { type: "opened", control: "agent" }, { type: "gone" });
+    expect(s.phase).toBe("gone");
+    s = run(s, { type: "retry" });
+    expect(s).toMatchObject({ phase: "starting", canReopen: false });
+    s = run(s, { type: "opened", control: "agent" }, { type: "frame" }, { type: "gone" });
+    expect(s.phase).toBe("starting");
+  });
+  it("a late open answer does not overwrite a newer control event", () => {
+    let s = run(initialTab(), { type: "start" }, { type: "control", control: "user" }, { type: "opened", control: "agent" });
+    expect(s.control).toBe("user");
+    s = run(s, { type: "start" }, { type: "opened", control: "agent" });
+    expect(s.control).toBe("agent");
+  });
+  it("tells no browser from other failures", () => {
+    expect(run(initialTab(), { type: "failed", noBrowser: true }).phase).toBe("nobrowser");
+    expect(run(initialTab(), { type: "failed", noBrowser: false }).phase).toBe("failed");
   });
 });

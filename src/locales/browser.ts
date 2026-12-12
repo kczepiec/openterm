@@ -17,7 +17,6 @@ export default {
     clearData: "Clear browser data",
     clearDataConfirm: "Click again to delete cookies and logins of the OpenTerm browser",
     starting: "Starting the browser…",
-    controlLabel: "Who controls the browser",
     pageAlt: "Live view of the browser page",
     keyboard: "Browser page: keyboard input",
     escapeHint: "Keys go to the page while you are in control. Press Shift+Escape to leave the page and reach the toolbar.",
@@ -25,6 +24,8 @@ export default {
     openFailed: "The browser could not be started.",
     gone: "The browser page closed.",
     tryAgain: "Try again",
+    controlIs: "Control: {who}",
+    pageTitle: 'Page: "{title}"',
   },
   pl: {
     title: "Przeglądarka",
@@ -44,7 +45,6 @@ export default {
     clearData: "Wyczyść dane przeglądarki",
     clearDataConfirm: "Kliknij ponownie, aby usunąć ciasteczka i logowania przeglądarki OpenTerm",
     starting: "Uruchamiam przeglądarkę…",
-    controlLabel: "Kto steruje przeglądarką",
     pageAlt: "Podgląd strony w przeglądarce na żywo",
     keyboard: "Strona w przeglądarce: wpisywanie z klawiatury",
     escapeHint: "Klawisze trafiają na stronę, gdy to Ty sterujesz. Naciśnij Shift+Escape, aby opuścić stronę i przejść do paska narzędzi.",
@@ -52,5 +52,7 @@ export default {
     openFailed: "Nie udało się uruchomić przeglądarki.",
     gone: "Strona w przeglądarce została zamknięta.",
     tryAgain: "Spróbuj ponownie",
+    controlIs: "Steruje: {who}",
+    pageTitle: 'Strona: „{title}”',
   },
 };

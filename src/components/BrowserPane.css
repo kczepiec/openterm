@@ -14,15 +14,15 @@
 .bp-act.primary:hover { color: var(--on-accent, #fff); background: var(--accent); filter: brightness(1.1); }
 .bp-ib:focus-visible, .bp-act:focus-visible, .bp-url:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); outline: none; }
 
-/* the page's own title: plain text, one line */
-.bp-title { padding: 0 4px; font-size: 11.5px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* the page's own title: below the picture, quoted and labelled, quieter than the notes above it */
+.bp-title { padding: 0 4px; font-size: 11px; font-style: italic; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bp-note { margin: 0; padding: 0 4px; font-size: 12px; color: var(--text-dim); }
 .bp-note.err { color: var(--red, #f87171); }
 
 /* the picture keeps the page's 1280x800 ratio and never stretches */
 .bp-stage { position: relative; width: 100%; aspect-ratio: 1280 / 800; border-radius: 12px; overflow: hidden; background: var(--s-sunken); box-shadow: var(--sh-1); user-select: none; -webkit-user-select: none; }
 .bp-stage:focus-within { box-shadow: var(--sh-1), 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
-.bp-stage.user.live { cursor: default; }
+.bp-surface { position: absolute; inset: 0; }
 .bp-img { display: block; width: 100%; height: 100%; object-fit: contain; -webkit-user-drag: none; pointer-events: none; }
 .bp-stage:not(.live) .bp-img { visibility: hidden; }
 .bp-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; text-align: center; font-size: 12.5px; line-height: 1.5; color: var(--text-dim); }

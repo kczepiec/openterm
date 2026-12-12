@@ -76,11 +76,15 @@ const CMD_KEYS = new Set(["a", "z", "ArrowLeft", "ArrowRight", "ArrowUp", "Arrow
 /** Shift+Escape moves focus out of the picture to the toolbar. */
 export const isEscapeHatch = (e: KeyLike): boolean => e.key === "Escape" && e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
 
+/** The letter or digit a physical key stands for (`KeyA` is "a"), or null for other keys. */
+const baseOf = (code: string): string | null => (/^Key[A-Z]$/.test(code) ? code.slice(3).toLowerCase() : /^Digit\d$/.test(code) ? code.slice(5) : null);
+
 /** The `browser_input` key event for a key, or null when it is not sent: lone modifiers, dead keys and
  *  composition (the text arrives with compositionend), Cmd shortcuts of OpenTerm, and Ctrl+V (the paste
- *  event carries the text). A printable key is one keyDown with its `text`. When Option (or AltGr) only
- *  produced the character, the Alt bit is dropped so the page sees the letter, not a shortcut. */
-export function keyInput(type: "keyDown" | "keyUp", e: KeyLike): KeyInput | null {
+ *  event carries the text). A printable key is one keyDown with its `text`. On macOS, when Option made
+ *  another character than the key's own, the Alt bit is dropped so the page sees the character; with
+ *  AltGr (Ctrl+Alt, a non-ASCII character) both bits go. Elsewhere Alt+D stays a shortcut: no text. */
+export function keyInput(type: "keyDown" | "keyUp", e: KeyLike, mac = false): KeyInput | null {
   if (e.isComposing || e.keyCode === 229 || e.key === "Dead" || e.key === "Process" || e.key === "Unidentified" || MODIFIER_KEYS.has(e.key)) return null;
   const printable = [...e.key].length === 1;
   const name = printable ? e.key.toLowerCase() : e.key;
@@ -88,9 +92,11 @@ export function keyInput(type: "keyDown" | "keyUp", e: KeyLike): KeyInput | null
   if (e.ctrlKey && !e.altKey && name === "v") return null;
   let mods = modifiers(e);
   const altGr = printable && e.ctrlKey && e.altKey && !e.metaKey && e.key.codePointAt(0)! > 127;
-  const typed = printable && ((!e.ctrlKey && !e.metaKey) || altGr);
+  const base = baseOf(e.code);
+  const optionChar = mac && printable && e.altKey && !e.ctrlKey && !e.metaKey && (base === null ? e.key !== " " : e.key.toLowerCase() !== base);
+  const typed = printable && ((!e.ctrlKey && !e.metaKey && (!e.altKey || optionChar)) || altGr);
   if (altGr) mods &= ~3;
-  else if (typed && e.altKey) mods &= ~1;
+  else if (optionChar) mods &= ~1;
   const out: KeyInput = { kind: "key", type, key: e.key, code: e.code, modifiers: mods };
   if (typed && type === "keyDown") out.text = e.key;
   return out;
@@ -119,8 +125,11 @@ function merged(prev: PaneInput, next: PaneInput): PaneInput | null {
   return null;
 }
 
+/** A release: kept when an error drops the queue, so no button or key stays down in the page. */
+const isRelease = (i: PaneInput): boolean => (i.kind === "mouse" && i.type === "mouseReleased") || (i.kind === "key" && i.type === "keyUp");
+
 /** All `browser_input` calls of a pane go through one queue, one after another. What waits is merged
- *  (see `merged`); on an error what waits is dropped. */
+ *  (see `merged`); on an error what waits is dropped, except releases. */
 export class InputQueue {
   private waiting: PaneInput[] = [];
   private busy = false;
@@ -137,7 +146,7 @@ export class InputQueue {
   private async run(): Promise<void> {
     this.busy = true;
     while (this.waiting.length) {
-      try { await this.send(this.waiting.shift()!); } catch { this.waiting = []; }
+      try { await this.send(this.waiting.shift()!); } catch { this.waiting = this.waiting.filter(isRelease); }
     }
     this.busy = false;
   }
@@ -161,12 +170,120 @@ export function createWatchChain(send: (on: boolean) => Promise<unknown>, ready:
   };
 }
 
-/** `browser-gone`: reopen the tab, but only once until a frame has arrived since. `canReopen` is true
- *  at the start and after every frame, and false after a reopen. */
-export const onGone = (canReopen: boolean): "reopen" | "empty" => (canReopen ? "reopen" : "empty");
+/** What the URL field shows: what the user is typing, else the page's address as shown. */
+export const urlShown = (draft: string | null, shown: string): string => draft ?? shown;
 
-/** What the URL field shows: what the user is typing, else the page's address. */
-export const urlShown = (draft: string | null, pageUrl: string): string => draft ?? pageUrl;
+/** On focus: the draft starts from the raw address only when the shown text differs from it (cut,
+ *  hidden characters escaped); otherwise there is no draft and the field keeps following the page. */
+export const urlOnFocus = (raw: string, shown: string): string | null => (raw === shown ? null : raw);
+
+/** The address to open on Enter, or null when the user changed nothing. */
+export const urlSubmit = (draft: string | null, raw: string): string | null => (draft !== null && draft !== raw ? draft : null);
+
+/** Text that arrived as an `input` event and no key event sent: emoji picker, dictation, accent
+ *  popups. Composition is sent once, at compositionend, never here. */
+export function inputText(inputType: string, isComposing: boolean, value: string): string | null {
+  if (isComposing || (inputType !== "insertText" && inputType !== "insertReplacementText") || !value) return null;
+  return pasteText(value).text;
+}
+
+// ---------- presses ----------
+
+type Held = { button: "left" | "middle" | "right"; pt: Point; count: number; mods: number; sent: boolean; released: boolean; cancelled: boolean };
+
+/** The mouse buttons held down, by button. A press waits (`down`) while the take over from the agent
+ *  is answered, then `ready` gives what to send. Whatever the outcome, no press is left without its
+ *  release: cancelled before it was sent it is never sent; sent, `cancelAll` releases it. */
+export class Presses {
+  private held = new Map<string, Held>();
+
+  down(button: Held["button"], pt: Point, count: number, mods: number): Held {
+    const old = this.held.get(button);
+    if (old) old.cancelled = true;
+    const h: Held = { button, pt, count, mods, sent: false, released: false, cancelled: false };
+    this.held.set(button, h);
+    return h;
+  }
+
+  private mouse(type: "mousePressed" | "mouseReleased", h: Held, pt = h.pt, mods = h.mods): MouseInput {
+    return { kind: "mouse", type, x: pt.x, y: pt.y, button: h.button, clickCount: h.count, modifiers: mods };
+  }
+
+  /** After the take over was answered: the press (and its release, if the button was let go meanwhile). */
+  ready(h: Held): MouseInput[] {
+    if (h.cancelled || this.held.get(h.button) !== h) return [];
+    h.sent = true;
+    const out = [this.mouse("mousePressed", h)];
+    if (h.released) { out.push(this.mouse("mouseReleased", h)); this.held.delete(h.button); }
+    return out;
+  }
+
+  /** The take over failed: forget the press. */
+  fail(h: Held): void {
+    h.cancelled = true;
+    if (this.held.get(h.button) === h) this.held.delete(h.button);
+  }
+
+  /** The button went up: the release to send, or null (not held, or its press is still waiting). */
+  up(button: Held["button"], pt: Point, mods: number): MouseInput | null {
+    const h = this.held.get(button);
+    if (!h) return null;
+    if (!h.sent) { h.released = true; return null; }
+    this.held.delete(button);
+    return this.mouse("mouseReleased", h, pt, mods);
+  }
+
+  /** The button to report on a move: "none", the held one, or null while a press is waiting. */
+  moveButton(): MouseInput["button"] | null {
+    let button: MouseInput["button"] = "none";
+    for (const h of this.held.values()) { if (!h.sent) return null; button = h.button; }
+    return button;
+  }
+
+  /** Remembers where the pointer is, for a release that comes without a position. */
+  track(pt: Point): void { for (const h of this.held.values()) if (h.sent) h.pt = pt; }
+
+  /** Focus lost, pane closed: waiting presses are cancelled, sent ones released. */
+  cancelAll(): MouseInput[] {
+    const out: MouseInput[] = [];
+    for (const h of this.held.values()) { if (h.sent) out.push(this.mouse("mouseReleased", h)); else h.cancelled = true; }
+    this.held.clear();
+    return out;
+  }
+}
+
+// ---------- the tab ----------
+
+export type Tab = {
+  phase: "starting" | "live" | "gone" | "nobrowser" | "failed";
+  /** A picture has arrived since the tab was (re)opened. */
+  hasFrame: boolean;
+  /** The one automatic reopen after `browser-gone` is free: true at the start and after every frame. */
+  canReopen: boolean;
+  control: "agent" | "user";
+  /** A `browser-control` event came since the open started; a later answer of the open is older. */
+  controlSeen: boolean;
+};
+export type TabEvent =
+  | { type: "start" } | { type: "opened"; control: "agent" | "user" } | { type: "failed"; noBrowser: boolean }
+  | { type: "frame" } | { type: "control"; control: "agent" | "user" } | { type: "gone" } | { type: "retry" };
+
+export const initialTab = (control: "agent" | "user" = "agent"): Tab => ({ phase: "starting", hasFrame: false, canReopen: true, control, controlSeen: false });
+
+/** The pane's state: open, picture, control and the reopen rule. `gone` reopens once (phase goes to
+ *  "starting", the caller opens again), and again only after a frame arrived; otherwise the empty
+ *  state shows. The picture is dropped while reopening. */
+export function tabReduce(s: Tab, e: TabEvent): Tab {
+  switch (e.type) {
+    case "start": return { ...s, phase: "starting", controlSeen: false };
+    case "opened": return { ...s, phase: "live", control: s.controlSeen ? s.control : e.control };
+    case "failed": return { ...s, phase: e.noBrowser ? "nobrowser" : "failed" };
+    case "frame": return { ...s, phase: s.phase === "gone" ? "live" : s.phase, hasFrame: true, canReopen: true };
+    case "control": return { ...s, control: e.control, controlSeen: true };
+    case "gone": return s.canReopen ? { ...s, phase: "starting", hasFrame: false, canReopen: false, controlSeen: false } : { ...s, phase: "gone", hasFrame: false };
+    case "retry": return { ...s, phase: "starting", hasFrame: false, canReopen: false, controlSeen: false };
+  }
+}
 
 /** True for the backend's "no browser installed" error. */
 export const isNoBrowser = (err: unknown): boolean => String(err).startsWith("No Chromium browser found");

@@ -27,6 +27,8 @@ pub struct BoardMcpState {
     asks: Mutex<HashMap<String, PendingAsk>>,
     /// Open `browser_handoff` waits by request id.
     handoffs: Mutex<HashMap<String, PendingHandoff>>,
+    /// What the user approved and the browser has not yet used.
+    grants: Mutex<Vec<Grant>>,
     /// Asks made so far this turn: token -> member id -> count.
     rounds: Mutex<HashMap<String, HashMap<String, u32>>>,
 }
@@ -35,6 +37,33 @@ pub struct BoardMcpState {
 pub struct PendingAsk {
     token: String,
     tx: oneshot::Sender<String>,
+}
+
+/// The user's approval of one browser action, used up by the call it approves. The board server
+/// would otherwise run an action on the bearer token alone, which an agent's shell can read.
+struct Grant {
+    token: String,
+    tool: String,
+    input: Value,
+}
+
+fn add_grant(grants: &mut Vec<Grant>, token: &str, tool: &str, input: &Value) {
+    grants.push(Grant { token: token.into(), tool: tool.into(), input: input.clone() });
+}
+
+/// Uses up one grant for exactly this turn, tool and input; false when there is none.
+fn take_grant(grants: &mut Vec<Grant>, token: &str, tool: &str, input: &Value) -> bool {
+    match grants.iter().position(|g| g.token == token && g.tool == tool && g.input == *input) {
+        Some(i) => {
+            grants.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+fn drop_grants_for(token: &str, grants: &mut Vec<Grant>) {
+    grants.retain(|g| g.token != token);
 }
 
 /// A `browser_handoff` waiting for the user; `tx` gets their note.
@@ -154,6 +183,7 @@ impl Drop for Access {
         }
         drop(map);
         drop_asks_for(&self.token, &mut st.asks.lock().unwrap());
+        drop_grants_for(&self.token, &mut st.grants.lock().unwrap());
         // the browser stays with the user: nothing hands it back for them
         let closed = drop_handoffs_for(&self.token, &mut st.handoffs.lock().unwrap());
         for (request, chat_id) in closed {
@@ -358,16 +388,44 @@ pub fn approval_reply(app: AppHandle, request: String, decision: String, reason:
 pub fn approval_reset(app: AppHandle) {
     let st = app.state::<BoardMcpState>();
     drop_all(&mut st.approvals.lock().unwrap());
+    st.grants.lock().unwrap().clear();
     // the cards of open handoffs are gone too; their waits end and the user keeps the browser
-    st.handoffs.lock().unwrap().clear();
+    let open: Vec<(String, PendingHandoff)> = st.handoffs.lock().unwrap().drain().collect();
+    for (request, h) in open {
+        let _ = app.emit("browser-handoff-closed", json!({ "request": request, "chatId": h.chat_id }));
+    }
 }
 
 /// The user is done with a handed-off browser, with an optional note for the agent.
 #[tauri::command]
 pub fn browser_handoff_done(app: AppHandle, request: String, note: Option<String>) {
-    if let Some(h) = app.state::<BoardMcpState>().handoffs.lock().unwrap().remove(&request) {
-        let _ = h.tx.send(note.unwrap_or_default());
+    // The browser goes back and the card closes here, not in the waiting call: the turn may end
+    // in between, and a takeover right after Done must not be overwritten later.
+    let chat = finish_handoff(&mut app.state::<BoardMcpState>().handoffs.lock().unwrap(), &app.state::<crate::browser::BrowserState>(), &request, note.unwrap_or_default());
+    if let Some(chat_id) = chat {
+        let _ = app.emit("browser-handoff-closed", json!({ "request": request, "chatId": chat_id }));
     }
+}
+
+/// Opens a handoff of a turn: the browser goes to the user. Returns the wait for their note and who
+/// held the browser before. One open handoff per turn.
+fn open_handoff(map: &mut HashMap<String, PendingHandoff>, state: &crate::browser::BrowserState, token: &str, chat_id: &str, request: &str) -> Result<(oneshot::Receiver<String>, crate::browser::Control), String> {
+    if map.values().any(|h| h.token == token) {
+        return Err("A handoff is already open: wait for the user to finish it.".into());
+    }
+    let (tx, rx) = oneshot::channel();
+    map.insert(request.into(), PendingHandoff { token: token.into(), chat_id: chat_id.into(), tx });
+    let before = state.control(chat_id);
+    state.set_control(chat_id, crate::browser::Control::User);
+    Ok((rx, before))
+}
+
+/// The user is done: the browser goes back to the agent and the note is sent. Returns the chat.
+fn finish_handoff(map: &mut HashMap<String, PendingHandoff>, state: &crate::browser::BrowserState, request: &str, note: String) -> Option<String> {
+    let h = map.remove(request)?;
+    state.set_control(&h.chat_id, crate::browser::Control::Agent);
+    let _ = h.tx.send(note);
+    Some(h.chat_id)
 }
 
 /// A member's reply to a `team-ask`.
@@ -548,14 +606,29 @@ async fn dispatch(app: &AppHandle, run: &BoardRun, token: &str, msg: Value) -> O
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-/// A `browser_*` call: the tool's answer as MCP content. The actions have been approved by the
-/// user already (the CLI asks before it calls); a tool not offered to this turn is refused.
-async fn browser_call(app: &AppHandle, run: &BoardRun, token: &str, name: &str, args: &Value) -> Value {
-    let text = |t: String, is_error: bool| json!({ "content": [{ "type": "text", "text": t }], "isError": is_error });
+/// The tool of a `browser_*` call, when this turn may make it: it must be offered, and an action
+/// needs the grant of the user's approval, which this uses up (also when the tool then fails).
+fn browser_gate<'a>(run: &BoardRun, name: &'a str, grants: &mut Vec<Grant>, token: &str, args: &Value) -> Result<&'a str, String> {
     let tool = name.strip_prefix("browser_").unwrap_or("");
     if !browser_offered(run) || !BROWSER_TOOLS.contains(&tool) {
-        return text(format!("{name} is not available."), true);
+        return Err(format!("{name} is not available."));
     }
+    let full = format!("mcp__{NAME}__{name}");
+    if crate::approval::BROWSER_ACTIONS.contains(&full.as_str()) && !take_grant(grants, token, &full, args) {
+        return Err("The user has not approved this browser action.".into());
+    }
+    Ok(tool)
+}
+
+/// A `browser_*` call: the tool's answer as MCP content. The CLI's own asking is not proof: the
+/// token can be read by the agent's shell, so an action runs only with the grant `approve` recorded.
+async fn browser_call(app: &AppHandle, run: &BoardRun, token: &str, name: &str, args: &Value) -> Value {
+    let text = |t: String, is_error: bool| json!({ "content": [{ "type": "text", "text": t }], "isError": is_error });
+    let gate = browser_gate(run, name, &mut app.state::<BoardMcpState>().grants.lock().unwrap(), token, args);
+    let tool = match gate {
+        Ok(t) => t,
+        Err(e) => return text(e, true),
+    };
     let result = if tool == "handoff" {
         handoff(app, run, token, args).await.map(crate::browser_tools::Output::Text)
     } else {
@@ -589,15 +662,11 @@ async fn handoff(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     let reason = handoff_reason(args)?;
     let st = app.state::<BoardMcpState>();
     let request = uuid::Uuid::new_v4().to_string();
-    let (tx, rx) = oneshot::channel();
-    {
-        let mut map = st.handoffs.lock().unwrap();
-        if map.values().any(|h| h.token == token) {
-            return Err("A handoff is already open: wait for the user to finish it.".into());
-        }
-        map.insert(request.clone(), PendingHandoff { token: token.into(), chat_id: run.chat_id.clone(), tx });
-    }
-    crate::browser::set_control(app, &run.chat_id, crate::browser::Control::User);
+    let browser = app.state::<crate::browser::BrowserState>();
+    let (rx, before) = open_handoff(&mut st.handoffs.lock().unwrap(), &browser, token, &run.chat_id, &request)?;
+    let closed = |app: &AppHandle| {
+        let _ = app.emit("browser-handoff-closed", json!({ "request": request, "chatId": run.chat_id }));
+    };
     // dropped mid-wait (the CLI hung up): the card closes, the browser stays with the user
     let mut forget = {
         let (app, request, chat_id) = (app.clone(), request.clone(), run.chat_id.clone());
@@ -608,22 +677,38 @@ async fn handoff(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
         })
     };
     if app.emit("browser-handoff", json!({ "request": request, "chatId": run.chat_id, "reason": reason })).is_err() {
+        st.handoffs.lock().unwrap().remove(&request);
         forget.finish("");
-        crate::browser::set_control(app, &run.chat_id, crate::browser::Control::Agent);
+        browser.set_control(&run.chat_id, before);
         return Err("OpenTerm could not show the handoff; is its window open?".into());
     }
     match rx.await {
-        Ok(note) => {
-            forget.finish("");
-            crate::browser::set_control(app, &run.chat_id, crate::browser::Control::Agent);
-            let _ = app.emit("browser-handoff-closed", json!({ "request": request, "chatId": run.chat_id }));
-            Ok(done_text(&note))
-        }
+        // `browser_handoff_done` gave the browser back and closed the card before sending this
+        Ok(note) => Ok(done_text(&note)),
         Err(_) => {
             forget.finish("");
+            // the turn may have ended before the card opened: close it again, after the open
+            closed(app);
             Err("The handoff was closed before the user pressed Done. The browser stays with the user.".into())
         }
     }
+}
+
+/// The input as the audit log keeps it: cut, and without what the agent typed into a page. The
+/// approval box shows the whole input.
+fn audit_input(tool: &str, input: &Value) -> Value {
+    let mut v = crate::approval::trim_input(input);
+    let key = |t: &str| format!("mcp__{NAME}__browser_{t}");
+    if tool == key("type") {
+        if let Some(n) = input.get("text").and_then(|t| t.as_str()).map(|t| t.chars().count()) {
+            v["text"] = json!(format!("[{n} characters]"));
+        }
+    } else if tool == key("key") {
+        if input.get("keys").and_then(|k| k.as_str()).is_some_and(crate::browser_tools::printable) {
+            v["keys"] = json!("[key]");
+        }
+    }
+    v
 }
 
 /// Claude's permission prompt: shows the question in the thread and waits, with no time limit, for
@@ -641,9 +726,10 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
         "request": request, "agentId": run.agent_id, "chatId": run.chat_id, "tool": tool, "input": input,
         "risk": risk, "suggest": suggest, "cwd": run.cwd,
     }));
+    let browser_action = crate::approval::BROWSER_ACTIONS.contains(&tool.as_str()).then(|| tool.clone());
     let logged_reason = std::sync::Arc::new(Mutex::new(None::<String>));
     let mut log = {
-        let (app, run, input, why, req) = (app.clone(), run.clone(), crate::approval::trim_input(&input), logged_reason.clone(), request.clone());
+        let (app, run, input, why, req) = (app.clone(), run.clone(), audit_input(&tool, &input), logged_reason.clone(), request.clone());
         LogOnDrop::new(move |decision: &str| {
             // dropped mid-wait: forget the question too
             app.state::<BoardMcpState>().approvals.lock().unwrap().remove(&req);
@@ -672,6 +758,10 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
         return ask_answer(&input, a.answers.as_ref(), stopped);
     }
     *logged_reason.lock().unwrap() = a.reason.clone();
+    // the user said yes to this exact call: the browser may run it once
+    if let (Some(tool), "allowed" | "always") = (&browser_action, a.decision.as_str()) {
+        add_grant(&mut app.state::<BoardMcpState>().grants.lock().unwrap(), token, tool, &input);
+    }
     log.finish(&a.decision);
     approve_answer(&a.decision, &input, a.reason.as_deref(), &a.patterns)
 }
@@ -1125,6 +1215,90 @@ mod tests {
         assert!(map.contains_key("r2") && map.len() == 1);
         // the wait ends: nothing will answer it
         assert!(matches!(rxs.remove(0).try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+    }
+
+    const CLICK: &str = "mcp__openterm_board__browser_click";
+
+    #[test]
+    fn a_grant_is_one_use_for_what_the_user_approved() {
+        let input = json!({ "ref": "e1" });
+        let mut g = vec![];
+        // no grant: refused
+        assert!(!take_grant(&mut g, "t", CLICK, &input));
+        add_grant(&mut g, "t", CLICK, &input);
+        // other input, other tool, other token: refused, and the grant stays
+        assert!(!take_grant(&mut g, "t", CLICK, &json!({ "ref": "e2" })));
+        assert!(!take_grant(&mut g, "t", "mcp__openterm_board__browser_key", &input));
+        assert!(!take_grant(&mut g, "u", CLICK, &input));
+        assert!(take_grant(&mut g, "t", CLICK, &input));
+        // used up
+        assert!(!take_grant(&mut g, "t", CLICK, &input));
+        // two identical approvals are two grants
+        add_grant(&mut g, "t", CLICK, &input);
+        add_grant(&mut g, "t", CLICK, &input);
+        assert!(take_grant(&mut g, "t", CLICK, &input));
+        assert!(take_grant(&mut g, "t", CLICK, &input));
+        assert!(!take_grant(&mut g, "t", CLICK, &input));
+        // dropped with the turn, only that turn's
+        add_grant(&mut g, "t", CLICK, &input);
+        add_grant(&mut g, "u", CLICK, &input);
+        drop_grants_for("t", &mut g);
+        assert!(!take_grant(&mut g, "t", CLICK, &input));
+        assert!(take_grant(&mut g, "u", CLICK, &input));
+    }
+
+    #[test]
+    fn the_gate_wants_an_offer_and_a_grant_for_actions() {
+        let on = BoardRun { claude: true, ..run(false) };
+        let input = json!({ "ref": "e1" });
+        let mut g = vec![];
+        // not offered
+        assert!(browser_gate(&run(false), "browser_snapshot", &mut g, "t", &input).unwrap_err().contains("not available"));
+        assert!(browser_gate(&on, "browser_nope", &mut g, "t", &input).unwrap_err().contains("not available"));
+        // reads and the handoff need none
+        assert_eq!(browser_gate(&on, "browser_snapshot", &mut g, "t", &json!({})), Ok("snapshot"));
+        assert_eq!(browser_gate(&on, "browser_handoff", &mut g, "t", &json!({})), Ok("handoff"));
+        // an action without a grant
+        assert_eq!(browser_gate(&on, "browser_click", &mut g, "t", &input), Err("The user has not approved this browser action.".to_string()));
+        add_grant(&mut g, "t", CLICK, &input);
+        assert_eq!(browser_gate(&on, "browser_click", &mut g, "t", &input), Ok("click"));
+        assert!(browser_gate(&on, "browser_click", &mut g, "t", &input).is_err());
+    }
+
+    #[test]
+    fn the_audit_log_never_keeps_typed_text() {
+        let typed = audit_input("mcp__openterm_board__browser_type", &json!({ "text": "hunter2 secret", "ref": "e3" }));
+        assert_eq!(typed, json!({ "text": "[14 characters]", "ref": "e3" }));
+        assert_eq!(audit_input("mcp__openterm_board__browser_key", &json!({ "keys": "a" })), json!({ "keys": "[key]" }));
+        assert_eq!(audit_input("mcp__openterm_board__browser_key", &json!({ "keys": "Enter" })), json!({ "keys": "Enter" }));
+        assert_eq!(audit_input("mcp__openterm_board__browser_key", &json!({ "keys": "Shift+x" })), json!({ "keys": "[key]" }));
+        assert_eq!(audit_input("mcp__openterm_board__browser_navigate", &json!({ "url": "a.com" })), json!({ "url": "a.com" }));
+        assert_eq!(audit_input("Bash", &json!({ "text": "x" })), json!({ "text": "x" }));
+    }
+
+    #[test]
+    fn handoff_state_changes() {
+        use crate::browser::{BrowserState, Control};
+        let state = BrowserState::default();
+        let mut map = HashMap::new();
+        let (mut rx, before) = open_handoff(&mut map, &state, "t", "chat", "r1").unwrap();
+        assert_eq!(before, Control::Agent);
+        assert_eq!(state.control("chat"), Control::User);
+        // a second handoff of the turn is refused, another turn's is not
+        assert!(open_handoff(&mut map, &state, "t", "chat", "r2").is_err());
+        assert!(open_handoff(&mut map, &state, "u", "other", "r3").is_ok());
+        assert_eq!(state.control("chat"), Control::User);
+        // Done: the browser goes back to the agent, the note is sent
+        assert_eq!(finish_handoff(&mut map, &state, "r1", "ok".into()), Some("chat".to_string()));
+        assert_eq!(state.control("chat"), Control::Agent);
+        assert_eq!(rx.try_recv().unwrap(), "ok");
+        assert_eq!(finish_handoff(&mut map, &state, "r1", "again".into()), None);
+        // the turn ends first: the browser stays with the user
+        assert_eq!(drop_handoffs_for("u", &mut map), vec![("r3".to_string(), "other".to_string())]);
+        assert_eq!(state.control("other"), Control::User);
+        // who held it before is reported, so a failed open can give it back
+        state.set_control("held", Control::User);
+        assert_eq!(open_handoff(&mut map, &state, "v", "held", "r4").unwrap().1, Control::User);
     }
 
     #[test]

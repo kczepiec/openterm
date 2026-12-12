@@ -180,6 +180,7 @@ pub(crate) async fn kill_and_wait(child: &mut Child) {
 
 /// Hands the chat's browser to the agent or the user. It outlives the tab: a new tab of the
 /// chat starts with the same holder.
+#[allow(dead_code)]
 pub fn set_control(app: &AppHandle, chat_id: &str, control: Control) {
     app.state::<BrowserState>().set_control(chat_id, control);
 }

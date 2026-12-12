@@ -1,5 +1,17 @@
 [
   {
+    "version": "0.2.24",
+    "changes": [
+      { "type": "added", "en": "ChatGPT: OpenTerm downloads the Codex CLI by itself when you add a ChatGPT provider, and keeps it up to date. It takes only OpenAI's official releases and checks their signature. A Codex you installed yourself is used as it is and never changed.", "pl": "ChatGPT: gdy dodasz dostawcę ChatGPT, OpenTerm sam pobiera Codex CLI i go aktualizuje. Korzysta tylko z oficjalnych wydań OpenAI i sprawdza ich podpis. Codexa zainstalowanego przez Ciebie używa bez zmian." },
+      { "type": "added", "en": "Browser: you answer a page's questions (OK, Cancel or a text) in the pane. The agent waits for your answer and learns what you chose.", "pl": "Przeglądarka: na pytania strony (OK, Anuluj lub tekst) odpowiadasz w panelu. Agent czeka na odpowiedź i dowiaduje się, co wybierasz." },
+      { "type": "added", "en": "Browser: Cmd+C and Cmd+X copy the page's selected text. Password fields are never copied.", "pl": "Przeglądarka: Cmd+C i Cmd+X kopiują tekst zaznaczony na stronie. Pola haseł nigdy nie są kopiowane." },
+      { "type": "added", "en": "Browser: clearing the data can also remove the browser's screenshots from the saved conversations of OpenTerm's Claude agents.", "pl": "Przeglądarka: przy czyszczeniu danych możesz też usunąć zrzuty ekranu przeglądarki z zapisanych rozmów agentów Claude w OpenTerm." },
+      { "type": "improved", "en": "Browser: pages nobody watches or uses rest, so their animations take almost no CPU.", "pl": "Przeglądarka: strony, których nikt nie ogląda ani nie używa, odpoczywają, więc ich animacje prawie nie obciążają procesora." },
+      { "type": "fixed", "en": "Browser: a login made just before you quit OpenTerm is kept.", "pl": "Przeglądarka: logowanie wykonane tuż przed zamknięciem OpenTerm nie przepada." },
+      { "type": "fixed", "en": "Agents: tool lines in long group threads are no longer cut off and show readable names.", "pl": "Agenci: wiersze narzędzi w długich wątkach grup nie są już ucinane i pokazują czytelne nazwy." }
+    ]
+  },
+  {
     "version": "0.2.23",
     "changes": [
       { "type": "added", "en": "Built-in browser for Claude agents: an agent can open pages, read them, click, type and scroll while you watch it live beside the conversation. Every action waits for your approval, in every access mode. You log in yourself, and you can take over at any time. It needs Google Chrome, Edge, Brave or Chromium.", "pl": "Wbudowana przeglądarka dla agentów Claude: agent otwiera strony, czyta je, klika, pisze i przewija, a Ty widzisz to na żywo obok rozmowy. Każda akcja czeka na Twoją zgodę, w każdym trybie dostępu. Logujesz się sam i możesz przejąć przeglądarkę w każdej chwili. Potrzebna jest przeglądarka Google Chrome, Edge, Brave albo Chromium." },

@@ -135,6 +135,52 @@ export function storedInput(input: Record<string, unknown>): Record<string, unkn
   return cut(input) as Record<string, unknown>;
 }
 
+const BROWSER_PREFIX = "mcp__openterm_board__browser_";
+export const isBrowserTool = (tool: string) => tool.startsWith(BROWSER_PREFIX);
+
+// Bidi controls and marks: shown as escapes, so text cannot read differently from what it is.
+const BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/** Every field of a browser tool's input, one `name: value` line each. Values are JSON, so control
+ *  and bidi characters show as escapes. The grant covers the whole input, so the box shows all of it. */
+export function browserLines(input: Record<string, unknown>): string[] {
+  return Object.entries(input).map(([k, v]) => `${k}: ${JSON.stringify(v).replace(BIDI, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}`);
+}
+
+const KEY_MODS: Record<string, number> = { alt: 1, option: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
+const KEY_NAMED = ["enter", "tab", "escape", "backspace", "delete", "arrowleft", "arrowup", "arrowright", "arrowdown", "home", "end", "pageup", "pagedown"];
+
+/** A named key or a shortcut, which types nothing: safe to keep. Mirrors browser_tools.rs `names_no_typed_key`. */
+function namesNoTypedKey(keys: string): boolean {
+  let rest = keys.trim();
+  let mods = 0;
+  for (;;) {
+    const i = rest.indexOf("+");
+    const m = i < 0 ? undefined : KEY_MODS[rest.slice(0, i).toLowerCase()];
+    if (m === undefined || i === rest.length - 1) break;
+    mods |= m;
+    rest = rest.slice(i + 1);
+  }
+  if (KEY_NAMED.includes(rest.toLowerCase())) return true;
+  return [...rest].length === 1 && (mods & 7) !== 0;
+}
+
+/** The input as it is written to storage: what the agent typed into a page is not kept (the open
+ *  question shows it from memory). Mirrors the audit log (board_mcp.rs `audit_input`). */
+function storedBrowserInput(tool: string, input: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...input };
+  if (tool === `${BROWSER_PREFIX}type` && "text" in out) out.text = typeof out.text === "string" ? `[${[...out.text].length} characters]` : "[redacted]";
+  if (tool === `${BROWSER_PREFIX}key` && "keys" in out && !(typeof out.keys === "string" && namesNoTypedKey(out.keys))) out.keys = "[key]";
+  return out;
+}
+
+/** The chats as they are written to storage. */
+export function redactForStorage(chats: Chat[]): Chat[] {
+  return chats.map((c) => (c.items.some((i) => i.role === "approval" && isBrowserTool(i.tool))
+    ? { ...c, items: c.items.map((i) => (i.role === "approval" && isBrowserTool(i.tool) ? { ...i, input: storedBrowserInput(i.tool, i.input) } : i)) }
+    : c));
+}
+
 /** Enter allows only a question that is not high risk and has been on screen for a second, so a keystroke meant for the composer can't. */
 export function enterAllows(risk: string, shownAt: number, now: number): boolean {
   return risk !== "high" && now - shownAt >= 1000;

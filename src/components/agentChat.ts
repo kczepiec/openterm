@@ -23,7 +23,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
-import { applyAnswer, ASK_TOOL, askQuestions, closeStale, saveAllows, storedInput, waitingChats, type Decision } from "./approvalState";
+import { applyAnswer, ASK_TOOL, askQuestions, closeStale, redactForStorage, saveAllows, storedInput, waitingChats, type Decision } from "./approvalState";
 import { boardUpdate, memoryBlock, searchMemories, WORK_RULES } from "./agentPrompt";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
@@ -265,7 +265,7 @@ function migrate(): Agent[] {
   const agent = blankAgent(pl ? "Asystent" : "Assistant", first?.cwd ?? "", COLORS[0]);
   if (first) { agent.pick = first.account ? `id:${first.account}` : first.pick; agent.mode = first.mode; agent.model = first.model ?? ""; }
   chats = chats.map((c) => ({ ...c, agentId: agent.id, task: true }));
-  try { localStorage.setItem(CHATS_KEY, JSON.stringify(chats)); localStorage.setItem(AGENTS_KEY, JSON.stringify([agent])); } catch { /* ignore */ }
+  try { localStorage.setItem(CHATS_KEY, JSON.stringify(redactForStorage(chats))); localStorage.setItem(AGENTS_KEY, JSON.stringify([agent])); } catch { /* ignore */ }
   return [agent];
 }
 
@@ -306,7 +306,7 @@ export function subscribeAutoNotice(f: () => void) { noticeSubs.add(f); return (
 
 function commit() {
   chats = chats.slice(0, MAX_CHATS);
-  try { localStorage.setItem(CHATS_KEY, JSON.stringify(chats)); } catch { /* full: keep in memory */ }
+  try { localStorage.setItem(CHATS_KEY, JSON.stringify(redactForStorage(chats))); } catch { /* full: keep in memory */ }
   try { localStorage.setItem(AGENTS_KEY, JSON.stringify(agents)); } catch { /* ignore */ }
   try { localStorage.setItem(BOARD_KEY, JSON.stringify(cards)); } catch { /* ignore */ }
   try { localStorage.setItem(GROUPS_KEY, JSON.stringify(groups)); } catch { /* ignore */ }

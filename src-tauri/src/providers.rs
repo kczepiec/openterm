@@ -1283,6 +1283,9 @@ mod tests {
     fn parses_text_and_tools() {
         let l = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use","name":"Bash","input":{}}]}}"#;
         assert_eq!(parse_claude(l), vec![AgentEvent::Text { text: "hi".into() }, AgentEvent::Tool { name: "Bash".into() }]);
+        // a tool item keeps the name only: typed text never reaches the thread through it
+        let l = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__openterm_board__browser_type","input":{"text":"hunter2"}}]}}"#;
+        assert_eq!(parse_claude(l), vec![AgentEvent::Tool { name: "mcp__openterm_board__browser_type".into() }]);
     }
 
     #[test]

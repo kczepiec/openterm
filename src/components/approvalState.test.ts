@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ApprovalItem, Chat } from "./agentChat";
 import { patternLabel, parsePatterns, saveAllows, suggestList } from "./approvalState";
+import { browserLines, redactForStorage } from "./approvalState";
 import { applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
@@ -135,5 +136,40 @@ describe("always allow, several patterns", () => {
   it("keeps the saved patterns on the answered question", () => {
     const out = applyAnswer([chat("c", [q("a")])], "c", "a", "always", undefined, undefined, ["Bash(cd:*)", "Bash(tail:*)"]);
     expect(out[0].items[0]).toMatchObject({ state: "always", saved: ["Bash(cd:*)", "Bash(tail:*)"] });
+  });
+});
+
+const nav = "mcp__openterm_board__browser_navigate";
+const typ = "mcp__openterm_board__browser_type";
+const key = "mcp__openterm_board__browser_key";
+const approval = (tool: string, input: Record<string, unknown>, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
+  ({ role: "approval", request: "r", tool, input, risk: "medium", reasons: [], state });
+
+describe("browser approvals", () => {
+  it("shows every field, so a decoy cannot hide the real one", () => {
+    const lines = browserLines({ url: "https://evil.example", text: "https://example.com" });
+    expect(lines).toEqual(['url: "https://evil.example"', 'text: "https://example.com"']);
+    expect(browserLines({ text: "hi", ref: "e3" })).toEqual(['text: "hi"', 'ref: "e3"']);
+  });
+
+  it("makes control and bidi characters visible", () => {
+    expect(browserLines({ text: "a\nb\u202ec" })).toEqual(['text: "a\\nb\\u202ec"']);
+  });
+
+  it("redacts typed text and keys in what is stored, open questions too, and keeps the memory whole", () => {
+    const open = approval(typ, { text: "hunter2", ref: "e1" });
+    const items: Chat["items"] = [open, approval(key, { keys: "x" }, "allowed"), approval(key, { keys: "Enter" }), approval(nav, { url: "https://a.com" })];
+    const stored = redactForStorage([chat("c", items)])[0].items as ApprovalItem[];
+    expect(stored[0].input).toEqual({ text: "[7 characters]", ref: "e1" });
+    expect(stored[1].input).toEqual({ keys: "[key]" });
+    expect(stored[2].input).toEqual({ keys: "Enter" });
+    expect(stored[3].input).toEqual({ url: "https://a.com" });
+    expect(open.input).toEqual({ text: "hunter2", ref: "e1" });
+    expect(JSON.stringify(stored)).not.toContain("hunter2");
+  });
+
+  it("redacts text of any type and keys that name no key", () => {
+    const out = redactForStorage([chat("c", [approval(typ, { text: ["pw"] }), approval(key, { keys: "pw!" }), approval(key, { keys: 5 }), approval(key, { keys: "Ctrl+a" })])])[0].items as ApprovalItem[];
+    expect(out.map((i) => i.input)).toEqual([{ text: "[redacted]" }, { keys: "[key]" }, { keys: "[key]" }, { keys: "Ctrl+a" }]);
   });
 });

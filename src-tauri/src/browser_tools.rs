@@ -263,6 +263,12 @@ pub fn printable(keys: &str) -> bool {
     parse_keys(keys).is_ok_and(|k| k.prints && k.modifiers & (CTRL | ALT | META) == 0)
 }
 
+/// True when `keys` is a named key (Enter, Tab, an arrow...) or a shortcut: pressing it types no
+/// character, so it can be kept in a log. Anything else, or text that is no key, may be typed text.
+pub fn names_no_typed_key(keys: &str) -> bool {
+    parse_keys(keys).is_ok() && !printable(keys)
+}
+
 /// The point to click for a box of four corners (x1,y1,...,x4,y4): the centre of the part
 /// inside the viewport, or none when no part is visible.
 fn click_point(quad: &[f64], width: f64, height: f64) -> Option<(f64, f64)> {

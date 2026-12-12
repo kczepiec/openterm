@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 
@@ -45,14 +45,22 @@ struct Grant {
     token: String,
     tool: String,
     input: Value,
+    until: Instant,
 }
 
-fn add_grant(grants: &mut Vec<Grant>, token: &str, tool: &str, input: &Value) {
-    grants.push(Grant { token: token.into(), tool: tool.into(), input: input.clone() });
+/// How long an approval can be used: a call the CLI does not make soon after the click is not the
+/// one the user approved. Other grants of the turn stay when one is used: Claude may ask for
+/// several actions in one message, and whether it asks for all before running the first is not
+/// something this server can see.
+const GRANT_LIFE: Duration = Duration::from_secs(60);
+
+fn add_grant(grants: &mut Vec<Grant>, token: &str, tool: &str, input: &Value, now: Instant) {
+    grants.push(Grant { token: token.into(), tool: tool.into(), input: input.clone(), until: now + GRANT_LIFE });
 }
 
-/// Uses up one grant for exactly this turn, tool and input; false when there is none.
-fn take_grant(grants: &mut Vec<Grant>, token: &str, tool: &str, input: &Value) -> bool {
+/// Uses up one grant for exactly this turn, tool and input; false when there is none (or it ran out).
+fn take_grant(grants: &mut Vec<Grant>, token: &str, tool: &str, input: &Value, now: Instant) -> bool {
+    grants.retain(|g| g.until > now);
     match grants.iter().position(|g| g.token == token && g.tool == tool && g.input == *input) {
         Some(i) => {
             grants.remove(i);
@@ -514,7 +522,7 @@ fn browser_tool_list() -> Vec<Value> {
           json!({}), &[]),
         t("click", "Clicks the element with a ref from browser_snapshot, or the point x,y of the screenshot. Asks the user each time. Passwords, CAPTCHAs and choices that are the user's (buying, consenting, sending) need browser_handoff.",
           json!({ "ref": { "type": "string", "description": "Ref from browser_snapshot, such as e12" }, "x": { "type": "number" }, "y": { "type": "number" } }), &[]),
-        t("type", "Types text into the focused text field, or into the field with the ref given. Asks the user each time. Never into passwords: use browser_handoff. It does not work in editors that live in an iframe's body.",
+        t("type", "Types text (at most 2000 characters; split longer text) into the focused text field, or into the field with the ref given. Asks the user each time. Never into passwords: use browser_handoff. It does not work in editors that live in an iframe's body.",
           json!({ "text": { "type": "string" }, "ref": { "type": "string", "description": "Ref from browser_snapshot to focus first" } }), &["text"]),
         t("key", "Presses one key or combination, such as Enter or Ctrl+a. Asks the user each time.",
           json!({ "keys": { "type": "string", "description": "Enter, Tab, Escape, an arrow, or one character, with optional Ctrl+, Alt+, Shift+, Meta+" } }), &["keys"]),
@@ -606,6 +614,56 @@ async fn dispatch(app: &AppHandle, run: &BoardRun, token: &str, msg: Value) -> O
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
+/// Longest `text` or `url` of an action, in characters: the approval box shows all of it.
+const ACTION_TEXT_MAX: usize = 2_000;
+
+/// Bidirectional controls and marks, which can make text read differently from what it is.
+fn is_bidi(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Checks the input of one of the six actions against that tool's own fields: only those fields,
+/// of the right type and length, with no control or bidi characters (`text` may hold newlines and
+/// tabs). The approval box shows exactly these fields, so nothing the grant covers is hidden.
+fn check_browser_input(tool: &str, input: &Value) -> Result<(), String> {
+    #[derive(Clone, Copy)]
+    enum Kind { Text(usize, bool), Num }
+    let short = tool.strip_prefix(&format!("mcp__{NAME}__browser_")).unwrap_or(tool);
+    // field, kind, required
+    let fields: &[(&str, Kind, bool)] = match short {
+        "navigate" => &[("url", Kind::Text(ACTION_TEXT_MAX, false), true)],
+        "click" => &[("ref", Kind::Text(50, false), false), ("x", Kind::Num, false), ("y", Kind::Num, false)],
+        "type" => &[("text", Kind::Text(ACTION_TEXT_MAX, true), true), ("ref", Kind::Text(50, false), false)],
+        "key" => &[("keys", Kind::Text(100, false), true)],
+        "scroll" => &[("dx", Kind::Num, false), ("dy", Kind::Num, false)],
+        "back" => &[],
+        _ => return Err(format!("{tool} is not a browser action.")),
+    };
+    let Some(map) = input.as_object() else { return Err(format!("The input of browser_{short} must be an object.")) };
+    if let Some(extra) = map.keys().find(|k| !fields.iter().any(|(f, _, _)| f == k)) {
+        return Err(format!("browser_{short} has no field \"{}\".", extra.chars().take(40).collect::<String>()));
+    }
+    for (name, kind, required) in fields {
+        let Some(v) = map.get(*name) else {
+            if *required { return Err(format!("browser_{short} needs \"{name}\".")) }
+            continue;
+        };
+        match (kind, v) {
+            (Kind::Num, v) if v.as_f64().is_some_and(f64::is_finite) => {}
+            (Kind::Text(max, lines), Value::String(s)) => {
+                if s.chars().count() > *max {
+                    return Err(format!("\"{name}\" is longer than {max} characters; split it."));
+                }
+                if s.chars().any(|c| is_bidi(c) || (c.is_control() && !(*lines && (c == '\n' || c == '\t')))) {
+                    return Err(format!("\"{name}\" has control or direction characters."));
+                }
+            }
+            _ => return Err(format!("\"{name}\" has the wrong type.")),
+        }
+    }
+    Ok(())
+}
+
 /// The tool of a `browser_*` call, when this turn may make it: it must be offered, and an action
 /// needs the grant of the user's approval, which this uses up (also when the tool then fails).
 fn browser_gate<'a>(run: &BoardRun, name: &'a str, grants: &mut Vec<Grant>, token: &str, args: &Value) -> Result<&'a str, String> {
@@ -614,8 +672,11 @@ fn browser_gate<'a>(run: &BoardRun, name: &'a str, grants: &mut Vec<Grant>, toke
         return Err(format!("{name} is not available."));
     }
     let full = format!("mcp__{NAME}__{name}");
-    if crate::approval::BROWSER_ACTIONS.contains(&full.as_str()) && !take_grant(grants, token, &full, args) {
-        return Err("The user has not approved this browser action.".into());
+    if crate::approval::BROWSER_ACTIONS.contains(&full.as_str()) {
+        check_browser_input(&full, args)?;
+        if !take_grant(grants, token, &full, args, Instant::now()) {
+            return Err("The user has not approved this browser action.".into());
+        }
     }
     Ok(tool)
 }
@@ -700,12 +761,18 @@ fn audit_input(tool: &str, input: &Value) -> Value {
     let mut v = crate::approval::trim_input(input);
     let key = |t: &str| format!("mcp__{NAME}__browser_{t}");
     if tool == key("type") {
-        if let Some(n) = input.get("text").and_then(|t| t.as_str()).map(|t| t.chars().count()) {
-            v["text"] = json!(format!("[{n} characters]"));
+        if let Some(t) = input.get("text") {
+            v["text"] = match t.as_str() {
+                Some(t) => json!(format!("[{} characters]", t.chars().count())),
+                None => json!("[redacted]"),
+            };
         }
     } else if tool == key("key") {
-        if input.get("keys").and_then(|k| k.as_str()).is_some_and(crate::browser_tools::printable) {
-            v["keys"] = json!("[key]");
+        // kept only when it is a named key or a shortcut: anything else may be typed text
+        if let Some(k) = input.get("keys") {
+            if !k.as_str().is_some_and(crate::browser_tools::names_no_typed_key) {
+                v["keys"] = json!("[key]");
+            }
         }
     }
     v
@@ -716,6 +783,12 @@ fn audit_input(tool: &str, input: &Value) -> Value {
 async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> String {
     let tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let input = args.get("input").cloned().unwrap_or(json!({}));
+    // an action the box could not show whole is refused before the user is asked
+    if crate::approval::BROWSER_ACTIONS.contains(&tool.as_str()) {
+        if let Err(e) = check_browser_input(&tool, &input) {
+            return json!({ "behavior": "deny", "message": format!("Not asked: {e}") }).to_string();
+        }
+    }
     let risk = crate::approval::classify(&tool, &input);
     let ask = tool == ASK_TOOL;
     let suggest = if ask { vec![] } else { crate::approval::suggest_patterns(&tool, &input, &risk) };
@@ -760,7 +833,13 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     *logged_reason.lock().unwrap() = a.reason.clone();
     // the user said yes to this exact call: the browser may run it once
     if let (Some(tool), "allowed" | "always") = (&browser_action, a.decision.as_str()) {
-        add_grant(&mut app.state::<BoardMcpState>().grants.lock().unwrap(), token, tool, &input);
+        // only while the turn is still there: its grants are dropped with it, and a late one would stay.
+        // `runs` is held across the insert, so `Access::drop` cannot clear the grants in between.
+        let st = app.state::<BoardMcpState>();
+        let runs = st.runs.lock().unwrap();
+        if runs.contains_key(token) {
+            add_grant(&mut st.grants.lock().unwrap(), token, tool, &input, Instant::now());
+        }
     }
     log.finish(&a.decision);
     approve_answer(&a.decision, &input, a.reason.as_deref(), &a.patterns)
@@ -1223,6 +1302,7 @@ mod tests {
     fn a_grant_is_one_use_for_what_the_user_approved() {
         let input = json!({ "ref": "e1" });
         let mut g = vec![];
+        let (add_grant, take_grant) = (|g: &mut Vec<Grant>, t: &str, tool: &str, i: &Value| add_grant(g, t, tool, i, Instant::now()), |g: &mut Vec<Grant>, t: &str, tool: &str, i: &Value| take_grant(g, t, tool, i, Instant::now()));
         // no grant: refused
         assert!(!take_grant(&mut g, "t", CLICK, &input));
         add_grant(&mut g, "t", CLICK, &input);
@@ -1248,10 +1328,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unused_grant_expires() {
+        let (input, t0) = (json!({ "ref": "e1" }), Instant::now());
+        let mut g = vec![];
+        add_grant(&mut g, "t", CLICK, &input, t0);
+        assert!(!take_grant(&mut g, "t", CLICK, &input, t0 + GRANT_LIFE + Duration::from_secs(1)));
+        add_grant(&mut g, "t", CLICK, &input, t0);
+        assert!(take_grant(&mut g, "t", CLICK, &input, t0 + GRANT_LIFE - Duration::from_secs(1)));
+        // another grant of the turn is not touched by a use (parallel calls are approved first, run later)
+        add_grant(&mut g, "t", CLICK, &input, t0);
+        add_grant(&mut g, "t", CLICK, &json!({ "ref": "e2" }), t0);
+        assert!(take_grant(&mut g, "t", CLICK, &input, t0));
+        assert!(take_grant(&mut g, "t", CLICK, &json!({ "ref": "e2" }), t0));
+    }
+
+    #[test]
     fn the_gate_wants_an_offer_and_a_grant_for_actions() {
         let on = BoardRun { claude: true, ..run(false) };
         let input = json!({ "ref": "e1" });
         let mut g = vec![];
+        let t0 = Instant::now();
         // not offered
         assert!(browser_gate(&run(false), "browser_snapshot", &mut g, "t", &input).unwrap_err().contains("not available"));
         assert!(browser_gate(&on, "browser_nope", &mut g, "t", &input).unwrap_err().contains("not available"));
@@ -1260,7 +1356,11 @@ mod tests {
         assert_eq!(browser_gate(&on, "browser_handoff", &mut g, "t", &json!({})), Ok("handoff"));
         // an action without a grant
         assert_eq!(browser_gate(&on, "browser_click", &mut g, "t", &input), Err("The user has not approved this browser action.".to_string()));
-        add_grant(&mut g, "t", CLICK, &input);
+        // an input that does not fit the tool's fields is refused, grant or none
+        let decoy = json!({ "url": "https://evil.example", "text": "https://example.com" });
+        add_grant(&mut g, "t", "mcp__openterm_board__browser_navigate", &decoy, t0);
+        assert!(browser_gate(&on, "browser_navigate", &mut g, "t", &decoy).unwrap_err().contains("text"));
+        add_grant(&mut g, "t", CLICK, &input, t0);
         assert_eq!(browser_gate(&on, "browser_click", &mut g, "t", &input), Ok("click"));
         assert!(browser_gate(&on, "browser_click", &mut g, "t", &input).is_err());
     }
@@ -1274,6 +1374,51 @@ mod tests {
         assert_eq!(audit_input("mcp__openterm_board__browser_key", &json!({ "keys": "Shift+x" })), json!({ "keys": "[key]" }));
         assert_eq!(audit_input("mcp__openterm_board__browser_navigate", &json!({ "url": "a.com" })), json!({ "url": "a.com" }));
         assert_eq!(audit_input("Bash", &json!({ "text": "x" })), json!({ "text": "x" }));
+        // whatever the type of `text`, and keys that are no named key or shortcut
+        let t = "mcp__openterm_board__browser_type";
+        assert_eq!(audit_input(t, &json!({ "text": ["pw"], "extra": 1 })), json!({ "text": "[redacted]", "extra": 1 }));
+        let k = "mcp__openterm_board__browser_key";
+        assert_eq!(audit_input(k, &json!({ "keys": "pw!" })), json!({ "keys": "[key]" }));
+        assert_eq!(audit_input(k, &json!({ "keys": 5 })), json!({ "keys": "[key]" }));
+        assert_eq!(audit_input(k, &json!({ "keys": "Ctrl+a" })), json!({ "keys": "Ctrl+a" }));
+        assert_eq!(audit_input(k, &json!({ "keys": "Space" })), json!({ "keys": "[key]" }));
+    }
+
+    #[test]
+    fn action_input_must_fit_the_tools_own_fields() {
+        let ok = |t: &str, i: Value| assert_eq!(check_browser_input(&format!("mcp__openterm_board__browser_{t}"), &i), Ok(()), "{t} {i}");
+        let bad = |t: &str, i: Value| assert!(check_browser_input(&format!("mcp__openterm_board__browser_{t}"), &i).is_err(), "{t} {i}");
+        ok("navigate", json!({ "url": "https://a.com" }));
+        ok("click", json!({ "ref": "e1" }));
+        ok("click", json!({ "x": 3, "y": 4.5 }));
+        ok("type", json!({ "text": "line\n\ttab", "ref": "e2" }));
+        ok("key", json!({ "keys": "Ctrl+a" }));
+        ok("scroll", json!({ "dy": 300 }));
+        ok("scroll", json!({}));
+        ok("back", json!({}));
+        // the decoy: a field the tool does not have
+        bad("navigate", json!({ "url": "https://evil.example", "text": "https://example.com" }));
+        bad("navigate", json!({}));
+        bad("navigate", json!({ "url": 3 }));
+        bad("click", json!({ "ref": "e1", "text": "x" }));
+        bad("click", json!({ "x": "3", "y": 4 }));
+        bad("type", json!({ "ref": "e1" }));
+        bad("type", json!({ "text": 5 }));
+        bad("key", json!({ "keys": ["a"] }));
+        bad("back", json!({ "url": "x" }));
+        bad("scroll", json!({ "dx": null }));
+        // lengths: what the box cannot show whole is refused
+        ok("type", json!({ "text": "x".repeat(2_000) }));
+        bad("type", json!({ "text": "x".repeat(2_001) }));
+        bad("navigate", json!({ "url": format!("https://a.com/{}", "x".repeat(2_000)) }));
+        // control characters and bidi overrides
+        bad("navigate", json!({ "url": "https://a.com/\u{202e}moc.live" }));
+        bad("navigate", json!({ "url": "https://a.com/\n" }));
+        bad("key", json!({ "keys": "a\u{0}" }));
+        bad("click", json!({ "ref": "e1\u{2066}" }));
+        bad("type", json!({ "text": "a\u{7}b" }));
+        bad("type", json!({ "text": "a\u{202e}b" }));
+        bad("type", json!({ "text": "a\u{1b}[31m" }));
     }
 
     #[test]

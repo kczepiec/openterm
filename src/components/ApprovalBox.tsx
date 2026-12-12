@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, FilePen, Pencil, Plug, ShieldAlert, ShieldCheck, ShieldQuestion, SquareTerminal, X } from "lucide-react";
 import { useT } from "../i18n";
 import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
-import { ASK_TOOL, enterAllows, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
+import { ASK_TOOL, browserLines, enterAllows, isBrowserTool, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
 import { QuestionBox } from "./QuestionBox";
 import "./ApprovalBox.css";
 
@@ -23,6 +23,9 @@ function What({ item }: { item: ApprovalItem }) {
     else if (i.content !== undefined) parts.push(str(i.content));
     else if (Array.isArray(i.edits)) parts.push(...i.edits.map((e: { old_string?: string; new_string?: string }) => `- ${e.old_string ?? ""}\n+ ${e.new_string ?? ""}`));
     text = parts.join("\n");
+  } else if (isBrowserTool(item.tool)) {
+    // the user's yes covers the whole input: every field is shown
+    text = browserLines(i).join("\n");
   } else {
     const cmd = i.command ?? i.text;
     text = typeof cmd === "string" ? cmd : str(i);

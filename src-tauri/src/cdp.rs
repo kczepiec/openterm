@@ -111,6 +111,11 @@ impl Cdp {
         (Cdp { state, out }, events_rx)
     }
 
+    /// Whether both are the same connection.
+    pub fn same(&self, other: &Cdp) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     pub fn closed(&self) -> bool {
         self.state.closed.load(Ordering::SeqCst)
     }

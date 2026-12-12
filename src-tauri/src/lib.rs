@@ -168,6 +168,7 @@ pub fn run() {
             board_mcp::browser_handoff_done,
             browser_pane::browser_open,
             browser_pane::browser_watch,
+            browser_pane::browser_frame_done,
             browser_pane::browser_input,
             browser_pane::browser_control,
             browser_pane::browser_go,

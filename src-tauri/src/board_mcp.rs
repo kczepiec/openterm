@@ -394,6 +394,8 @@ pub fn approval_reply(app: AppHandle, request: String, decision: String, reason:
 /// Called when the page loads: questions from before a reload can no longer be answered.
 #[tauri::command]
 pub fn approval_reset(app: AppHandle) {
+    // the views of the page that was are gone: nobody watches the browser's picture any more
+    crate::browser_pane::reset(&app);
     let st = app.state::<BoardMcpState>();
     drop_all(&mut st.approvals.lock().unwrap());
     st.grants.lock().unwrap().clear();
@@ -791,6 +793,10 @@ async fn handoff(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     }
 }
 
+/// Most fields, and longest field name, the audit log keeps of a browser tool's input.
+const AUDIT_FIELDS_MAX: usize = 10;
+const AUDIT_NAME_MAX: usize = 40;
+
 /// The input as the audit log keeps it: cut, and without what the agent typed into a page. The
 /// approval box shows the whole input. For a browser tool only its own fields are kept (an input
 /// that is no object, a field it has not and any value that is more than a number or text is
@@ -802,15 +808,23 @@ fn audit_input(tool: &str, input: &Value) -> Value {
         None => crate::approval::trim_input(input),
         Some(fields) => match input.as_object() {
             None => return json!("[redacted]"),
-            Some(map) => Value::Object(
-                map.iter()
-                    .map(|(k, v)| {
-                        let own = fields.iter().any(|(f, _, _)| f == k);
-                        let plain = matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null);
-                        (k.clone(), if own && plain { crate::approval::trim_input(v) } else { json!("[redacted]") })
-                    })
-                    .collect(),
-            ),
+            // the tool's own fields first, then at most as many others as fit in ten, by a name cut short
+            Some(map) => {
+                let own = |k: &String| fields.iter().any(|(f, _, _)| f == k);
+                let plain = |v: &Value| matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null);
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort_by_key(|k| !own(k));
+                Value::Object(
+                    keys.into_iter()
+                        .take(AUDIT_FIELDS_MAX)
+                        .map(|k| {
+                            let v = &map[k];
+                            let kept = if own(k) && plain(v) { crate::approval::trim_input(v) } else { json!("[redacted]") };
+                            (if own(k) { k.clone() } else { k.chars().take(AUDIT_NAME_MAX).collect() }, kept)
+                        })
+                        .collect(),
+                )
+            }
         },
     };
     if tool == key("type") {
@@ -1518,6 +1532,21 @@ mod tests {
         // other tools are logged as before
         assert_eq!(audit_input("Bash", &json!({ "command": "ls", "o": { "k": 1 } })), json!({ "command": "ls", "o": { "k": 1 } }));
         assert_eq!(audit_input("mcp__other__browser_type", &json!({ "text": "x", "o": 1 })), json!({ "text": "x", "o": 1 }));
+    }
+
+    #[test]
+    fn the_audit_entry_of_a_browser_tool_is_small() {
+        let mut input = Map::new();
+        input.insert("url".into(), json!("a.com"));
+        for i in 0..40 {
+            input.insert(format!("{i:02}{}", "n".repeat(100)), json!("v"));
+        }
+        let v = audit_input("mcp__openterm_board__browser_navigate", &Value::Object(input));
+        let map = v.as_object().unwrap();
+        assert_eq!(map.len(), 10);
+        // its own field first, and always
+        assert_eq!(map["url"], "a.com");
+        assert!(map.keys().all(|k| k.chars().count() <= 40));
     }
 
     #[test]

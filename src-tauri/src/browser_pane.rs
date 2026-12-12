@@ -8,12 +8,13 @@ use crate::browser_tools::check_url;
 use crate::cdp::{Cdp, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 
 /// The chat id of the user's own tab (the full-size view): always in the user's hands, and no
 /// agent may use it.
@@ -21,6 +22,12 @@ pub const USER_CHAT: &str = "user";
 
 /// At most about 15 pictures a second: the next one is only asked for this long after the last.
 const FRAME_GAP: Duration = Duration::from_millis(66);
+/// How long a picture waits for the page to say it drew it, before it is acknowledged anyway.
+const FRAME_WAIT: Duration = Duration::from_secs(1);
+/// How often, and how far apart, deleting the profile folder is tried again: a helper process
+/// may still write for a moment after the kill.
+const DELETE_TRIES: u32 = 5;
+const DELETE_PAUSE: Duration = Duration::from_millis(250);
 /// Longest text one `Text` input may carry, in characters.
 const TEXT_MAX: usize = 10_000;
 /// Longest `key`, `code` and key `text`, in characters.
@@ -58,8 +65,14 @@ pub struct Release {
 
 pub struct Pane {
     sink: StdMutex<Sink>,
-    // Who watches each chat's picture. Kept per chat, not per tab: it survives a replaced tab.
-    watchers: StdMutex<HashMap<String, u32>>,
+    // Who watches each chat's picture, by the id each view gave. Kept per chat, not per tab: it
+    // survives a replaced tab.
+    watchers: StdMutex<HashMap<String, HashSet<String>>>,
+    // One at a time per chat: starting and stopping its picture.
+    chat_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    // The picture each chat's page has not yet confirmed: its number, and how to wake the ack.
+    pending: StdMutex<HashMap<String, (u64, Arc<Notify>)>>,
+    frame_seq: AtomicU64,
     // When each tab's next picture may be acknowledged.
     next_ack: StdMutex<HashMap<String, Instant>>,
     held: StdMutex<HashMap<String, Held>>,
@@ -72,6 +85,9 @@ impl Default for Pane {
         Pane {
             sink: StdMutex::new(Arc::new(|_, _| {})),
             watchers: StdMutex::default(),
+            chat_locks: StdMutex::default(),
+            pending: StdMutex::default(),
+            frame_seq: AtomicU64::new(0),
             next_ack: StdMutex::default(),
             held: StdMutex::default(),
             releases: StdMutex::default(),
@@ -97,27 +113,48 @@ impl Pane {
         }
     }
 
-    pub fn watch_add(&self, chat: &str) -> u32 {
-        let mut w = self.watchers.lock().unwrap();
-        let n = w.entry(chat.to_string()).or_insert(0);
-        *n += 1;
-        *n
+    pub fn watch_add(&self, chat: &str, watcher: &str) {
+        self.watchers.lock().unwrap().entry(chat.to_string()).or_default().insert(watcher.to_string());
     }
 
-    /// One watcher fewer, never below none.
-    pub fn watch_remove(&self, chat: &str) -> u32 {
+    /// An "off" of a watcher that is not there changes nothing.
+    pub fn watch_remove(&self, chat: &str, watcher: &str) {
         let mut w = self.watchers.lock().unwrap();
-        let n = w.get(chat).copied().unwrap_or(0).saturating_sub(1);
-        if n == 0 {
-            w.remove(chat);
-        } else {
-            w.insert(chat.to_string(), n);
+        if let Some(set) = w.get_mut(chat) {
+            set.remove(watcher);
+            if set.is_empty() {
+                w.remove(chat);
+            }
         }
-        n
     }
 
     pub fn watching(&self, chat: &str) -> bool {
         self.watchers.lock().unwrap().contains_key(chat)
+    }
+
+    /// Forgets every watcher, as when the page reloads; returns the chats that had one.
+    pub fn take_all_watchers(&self) -> Vec<String> {
+        self.watchers.lock().unwrap().drain().map(|(chat, _)| chat).collect()
+    }
+
+    fn chat_lock(&self, chat: &str) -> Arc<Mutex<()>> {
+        self.chat_locks.lock().unwrap().entry(chat.to_string()).or_default().clone()
+    }
+
+    /// The page drew picture `seq` of the chat: its ack may go. An old or unknown number does nothing.
+    pub fn frame_done(&self, chat: &str, seq: u64) {
+        if let Some((n, notify)) = self.pending.lock().unwrap().get(chat) {
+            if *n == seq {
+                notify.notify_one();
+            }
+        }
+    }
+
+    /// Forgets what belongs to tabs that are gone: held buttons, pacing, pictures not confirmed.
+    pub fn forget_tabs(&self) {
+        self.held.lock().unwrap().clear();
+        self.next_ack.lock().unwrap().clear();
+        self.pending.lock().unwrap().clear();
     }
 
     /// How long to wait before acknowledging a picture of this tab, so that no more than about
@@ -198,37 +235,54 @@ impl Pane {
     }
 
     /// Acts on a browser event for the pane: pictures, page changes, tabs that went away. Called
-    /// before the pump forgets a closed tab.
-    pub fn route(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event) {
+    /// before the pump forgets a closed tab. Returns the chat whose tab went away: tell the page
+    /// (`gone`) once the tab is forgotten.
+    pub fn route(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event) -> Option<String> {
         match event.method.as_str() {
             "Page.screencastFrame" => self.frame(inner, cdp, event),
-            "Page.frameNavigated" if event.params["frame"]["parentId"].is_null() => self.page_changed(inner, cdp, event),
-            "Page.loadEventFired" => self.page_changed(inner, cdp, event),
+            "Page.frameNavigated" if event.params["frame"]["parentId"].is_null() => self.page_changed(inner, cdp, event, false),
+            "Page.loadEventFired" => self.page_changed(inner, cdp, event, false),
+            // The main frame has the id of its target.
+            "Page.navigatedWithinDocument" => self.page_changed(inner, cdp, event, true),
             "Target.targetDestroyed" | "Target.targetCrashed" => {
-                let Some(id) = event.params["targetId"].as_str() else { return };
+                let id = event.params["targetId"].as_str()?;
                 let found = inner.lock().unwrap().tabs.iter().find(|(_, t)| t.target == id).map(|(c, t)| (c.clone(), t.session.clone()));
-                if let Some((chat, session)) = found {
-                    self.next_ack.lock().unwrap().remove(&session);
-                    self.held.lock().unwrap().remove(&chat);
-                    self.gone(vec![chat]);
-                }
+                let (chat, session) = found?;
+                self.next_ack.lock().unwrap().remove(&session);
+                self.held.lock().unwrap().remove(&chat);
+                self.pending.lock().unwrap().remove(&chat);
+                return Some(chat);
             }
             _ => {}
         }
+        None
     }
 
     fn frame(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event) {
         let Some(session) = event.session.clone() else { return };
-        let chat = chat_of(inner, &session).map(|(chat, _)| chat);
-        if let Some(chat) = chat.filter(|c| self.watching(c)) {
+        let chat = chat_of(inner, &session).map(|(chat, _)| chat).filter(|c| self.watching(c));
+        // A watched picture goes to the page, which says when it has drawn it.
+        let waiting = chat.map(|chat| {
+            let seq = self.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let notify = Arc::new(Notify::new());
+            self.pending.lock().unwrap().insert(chat.clone(), (seq, notify.clone()));
             let meta = &event.params["metadata"];
-            self.emit("browser-frame", json!({"chatId": chat, "data": event.params["data"], "width": meta["deviceWidth"], "height": meta["deviceHeight"]}));
-        }
-        // Always acknowledged, also when nobody watches any more: the browser sends no
-        // further picture before it is. Late, so the pictures come at a steady pace.
-        let delay = self.ack_delay(&session, Instant::now());
-        let (cdp, ack) = (cdp.clone(), event.params["sessionId"].clone());
+            self.emit("browser-frame", json!({"chatId": chat, "seq": seq, "data": event.params["data"], "width": meta["deviceWidth"], "height": meta["deviceHeight"]}));
+            (chat, seq, notify)
+        });
+        // Always acknowledged, also when nobody watches any more: the browser sends no further
+        // picture before it is. A watched one waits for the page (at most a second), and every
+        // ack keeps the gap, so the pictures come at a steady pace and cannot pile up.
+        let (pane, cdp, ack) = (self.clone(), cdp.clone(), event.params["sessionId"].clone());
         tokio::spawn(async move {
+            if let Some((chat, seq, notify)) = waiting {
+                let _ = tokio::time::timeout(FRAME_WAIT, notify.notified()).await;
+                let mut pending = pane.pending.lock().unwrap();
+                if pending.get(&chat).is_some_and(|(n, _)| *n == seq) {
+                    pending.remove(&chat);
+                }
+            }
+            let delay = pane.ack_delay(&session, Instant::now());
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
@@ -236,8 +290,11 @@ impl Pane {
         });
     }
 
-    fn page_changed(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event) {
+    fn page_changed(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event, main_only: bool) {
         let Some((chat, target)) = event.session.as_deref().and_then(|s| chat_of(inner, s)) else { return };
+        if main_only && event.params["frameId"] != target.as_str() {
+            return;
+        }
         let (pane, cdp) = (self.clone(), cdp.clone());
         tokio::spawn(async move {
             let Ok(info) = cdp.call("Target.getTargetInfo", json!({"targetId": target}), None).await else { return };
@@ -396,19 +453,21 @@ pub async fn input_with(state: &BrowserState, cdp: &Cdp, chat: &str, input: User
     }
     let (_, session) = state.tab_ids(chat).ok_or(NO_PAGE)?;
     let Some((method, params)) = plan(&input)? else { return Ok(()) };
-    // The error of the browser is not passed on: it could quote the input.
-    cdp.call(method, params.clone(), Some(&session)).await.map_err(|_| NOT_TAKEN.to_string())?;
+    // A button counts as held from the moment its press is sent, not when the browser answers: the
+    // agent may take over in between, and then it is let go.
+    let pane = state.pane();
     if let UserInput::Mouse { type_, button, .. } = &input {
-        let pane = state.pane();
         pane.track_mouse(chat, type_, button, params["x"].as_f64().unwrap_or(0.0), params["y"].as_f64().unwrap_or(0.0));
-        // The agent took over while the event was on its way: nothing is left held.
-        if !input_allowed(state.control(chat)) {
-            if let Some(held) = pane.take_held(chat) {
-                pane.queue_release(Release { session, buttons: held.buttons, x: held.x, y: held.y });
-            }
+    }
+    // The error of the browser is not passed on: it could quote the input.
+    let sent = cdp.call(method, params, Some(&session)).await.map_err(|_| NOT_TAKEN.to_string());
+    // The agent took over while the event was on its way: nothing is left held.
+    if matches!(input, UserInput::Mouse { .. }) && !input_allowed(state.control(chat)) {
+        if let Some(held) = pane.take_held(chat) {
+            pane.queue_release(Release { session, buttons: held.buttons, x: held.x, y: held.y });
         }
     }
-    Ok(())
+    sent.map(|_| ())
 }
 
 async fn start_screencast(cdp: &Cdp, session: &str) {
@@ -419,20 +478,65 @@ async fn start_screencast(cdp: &Cdp, session: &str) {
 /// A tab was made for a chat: the page learns of it, and the picture starts if someone watches.
 pub async fn tab_created(state: &BrowserState, cdp: &Cdp, chat: &str, session: &str) {
     state.pane().emit("browser-page", json!({"chatId": chat, "url": "about:blank", "title": ""}));
+    let lock = state.pane().chat_lock(chat);
+    let _turn = lock.lock().await;
     if state.pane().watching(chat) {
         start_screencast(cdp, session).await;
     }
 }
 
-/// One more watcher of the chat's picture, or one fewer. The picture runs while anyone watches.
-pub async fn watch_with(state: &BrowserState, cdp: &Cdp, chat: &str, on: bool) {
+async fn stop_screencast(cdp: &Cdp, session: &str) {
+    let _ = cdp.call("Page.stopScreencast", json!({}), Some(session)).await;
+}
+
+/// A view (`watcher`, its own id) starts or stops watching the chat's picture. The picture runs
+/// while any view watches. Starting and stopping go one at a time per chat and are decided from
+/// who watches at that moment, so calls that overlap cannot leave the picture in the wrong state.
+pub async fn watch_with(state: &BrowserState, cdp: &Cdp, chat: &str, watcher: &str, on: bool) {
     let pane = state.pane();
-    let now = if on { pane.watch_add(chat) } else { pane.watch_remove(chat) };
+    let lock = pane.chat_lock(chat);
+    let _turn = lock.lock().await;
+    let was = pane.watching(chat);
+    if on { pane.watch_add(chat, watcher) } else { pane.watch_remove(chat, watcher) }
     let Some((_, session)) = state.tab_ids(chat) else { return };
-    if on && now == 1 {
+    if on {
+        // A running picture is restarted, so a view that joins a still page gets one too.
+        if was {
+            stop_screencast(cdp, &session).await;
+        }
         start_screencast(cdp, &session).await;
-    } else if !on && now == 0 {
-        let _ = cdp.call("Page.stopScreencast", json!({}), Some(&session)).await;
+    } else if was && !pane.watching(chat) {
+        stop_screencast(cdp, &session).await;
+    }
+}
+
+/// Stops the pictures of chats that lost all their watchers.
+async fn stop_casts(state: &BrowserState, cdp: &Cdp, chats: Vec<String>) {
+    for chat in chats {
+        let lock = state.pane().chat_lock(&chat);
+        let _turn = lock.lock().await;
+        // A view of the new page may have joined meanwhile.
+        if let (false, Some((_, session))) = (state.pane().watching(&chat), state.tab_ids(&chat)) {
+            stop_screencast(cdp, &session).await;
+        }
+    }
+}
+
+/// `reset` without the app: the page loaded again, its views are gone, nobody watches any more.
+#[cfg(test)]
+pub async fn reset_with(state: &BrowserState, cdp: &Cdp) {
+    let chats = state.pane().take_all_watchers();
+    stop_casts(state, cdp, chats).await;
+}
+
+/// `reset_with` for the app, called when the page loads.
+pub fn reset(app: &AppHandle) {
+    let state = app.state::<BrowserState>();
+    let chats = state.pane().take_all_watchers();
+    let cdp = state.inner.lock().unwrap().cdp.clone();
+    if let (Some(cdp), false) = (cdp, chats.is_empty()) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { stop_casts(&app.state::<BrowserState>(), &cdp, chats).await });
     }
 }
 
@@ -449,7 +553,8 @@ pub fn go_command(action: &str, url: Option<&str>) -> Result<Go, String> {
         "back" => Ok(Go::Back),
         "forward" => Ok(Go::Forward),
         "reload" => Ok(Go::Reload),
-        "url" => Ok(Go::Url(check_url(url.ok_or("Give a web address to open.")?)?)),
+        // The address is the user's own, but an error still never repeats it.
+        "url" => url.and_then(|u| check_url(u).ok()).map(Go::Url).ok_or_else(|| "That address cannot be opened. Give an http or https address.".to_string()),
         _ => Err("Unknown browser action.".into()),
     }
 }
@@ -467,7 +572,7 @@ pub async fn go_with(state: &BrowserState, cdp: &Cdp, chat: &str, go: Go) -> Res
         Go::Url(url) => {
             let reply = call("Page.navigate", json!({"url": url})).await?;
             if let Some(error) = reply["errorText"].as_str() {
-                return Err(format!("Could not load {url}: {error}"));
+                return Err(format!("Could not load the page: {error}"));
             }
         }
         Go::Back | Go::Forward => {
@@ -477,6 +582,10 @@ pub async fn go_with(state: &BrowserState, cdp: &Cdp, chat: &str, go: Go) -> Res
             let to = if matches!(go, Go::Back) { at - 1 } else { at + 1 };
             let entry = usize::try_from(to).ok().and_then(|i| entries.get(i)).and_then(|e| e["id"].as_i64());
             let id = entry.ok_or(if matches!(go, Go::Back) { "No page to go back to." } else { "No page to go forward to." })?;
+            // The agent may have taken over while the history was read.
+            if !input_allowed(state.control(chat)) {
+                return Err(NOT_YOURS.into());
+            }
             call("Page.navigateToHistoryEntry", json!({"entryId": id})).await?;
         }
     }
@@ -484,14 +593,23 @@ pub async fn go_with(state: &BrowserState, cdp: &Cdp, chat: &str, go: Go) -> Res
 }
 
 /// Removes the browser's profile folder. A link in its place is removed itself, never followed.
-fn remove_profile(root: &Path) -> Result<(), String> {
-    let result = match root.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(root),
-        Ok(_) => std::fs::remove_file(root),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    };
-    result.map_err(|e| format!("Could not delete the browser data: {e}"))
+/// A helper process may still write for a moment after the kill, so it is tried a few times.
+async fn remove_profile(root: &Path) -> Result<(), String> {
+    let mut tries = 0;
+    loop {
+        let result = match root.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(root),
+            Ok(_) => std::fs::remove_file(root),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        tries += 1;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if tries >= DELETE_TRIES => return Err(format!("Could not delete the browser data: {e}")),
+            Err(_) => tokio::time::sleep(DELETE_PAUSE).await,
+        }
+    }
 }
 
 /// Stops the browser, deletes its profile folder `root` and forgets every tab. Who holds which
@@ -507,7 +625,8 @@ pub async fn clear_data_with(state: &BrowserState, root: &Path) -> Result<(), St
     if let Some(mut child) = child {
         browser::kill_and_wait(&mut child).await;
     }
-    let result = remove_profile(root);
+    state.pane().forget_tabs();
+    let result = remove_profile(root).await;
     state.pane().gone(chats);
     result
 }
@@ -556,18 +675,26 @@ pub async fn browser_open(app: AppHandle, chat_id: String) -> Result<TabInfo, St
     tab_info(&app.state::<BrowserState>(), &cdp, &chat_id).await
 }
 
-/// One more watcher (`on`) of the chat's picture, or one fewer.
+/// A view of the page (`watcher`, an id of its own) watches the chat's picture, or stops.
 #[tauri::command]
-pub async fn browser_watch(app: AppHandle, chat_id: String, on: bool) -> Result<(), String> {
+pub async fn browser_watch(app: AppHandle, chat_id: String, watcher: String, on: bool) -> Result<(), String> {
     let state = app.state::<BrowserState>();
     match open_tab(&state, &chat_id) {
-        Ok((cdp, _)) => watch_with(&state, &cdp, &chat_id, on).await,
-        // No tab yet: the count is kept, and the picture starts with the tab.
+        Ok((cdp, _)) => watch_with(&state, &cdp, &chat_id, &watcher, on).await,
+        // No tab yet: the watcher is kept, and the picture starts with the tab.
         Err(_) => {
-            if on { state.pane().watch_add(&chat_id) } else { state.pane().watch_remove(&chat_id) };
+            let lock = state.pane().chat_lock(&chat_id);
+            let _turn = lock.lock().await;
+            if on { state.pane().watch_add(&chat_id, &watcher) } else { state.pane().watch_remove(&chat_id, &watcher) }
         }
     }
     Ok(())
+}
+
+/// The page drew picture `seq` of the chat: the browser may send the next one.
+#[tauri::command]
+pub fn browser_frame_done(app: AppHandle, chat_id: String, seq: u64) {
+    app.state::<BrowserState>().pane().frame_done(&chat_id, seq);
 }
 
 /// The user's mouse or keyboard. The input is taken as raw JSON, so that a malformed one
@@ -587,10 +714,11 @@ pub fn browser_control(app: AppHandle, chat_id: String, control: Control) -> Res
     if chat_id == USER_CHAT {
         return set_control_checked(&app.state::<BrowserState>(), &chat_id, control);
     }
+    // The browser changes hands first, so no handoff is left waiting for a user who gave it back.
+    browser::set_control(&app, &chat_id, control);
     if control == Control::Agent {
         crate::board_mcp::finish_chat_handoffs(&app, &chat_id);
     }
-    browser::set_control(&app, &chat_id, control);
     Ok(())
 }
 
@@ -655,6 +783,11 @@ mod tests {
 
     /// A browser that records every request and answers it with a page address and title.
     fn fake_cdp() -> (Cdp, Arc<StdMutex<Vec<Value>>>) {
+        fake_cdp_slow("", 0)
+    }
+
+    /// The same, but it answers `slow` only after `ms` milliseconds.
+    fn fake_cdp_slow(slow: &'static str, ms: u64) -> (Cdp, Arc<StdMutex<Vec<Value>>>) {
         let (client_w, mut browser_r) = tokio::io::duplex(1 << 20);
         let (mut browser_w, client_r) = tokio::io::duplex(1 << 20);
         let (cdp, _events) = Cdp::new(client_w, client_r);
@@ -670,7 +803,11 @@ mod tests {
                 let msg: Value = serde_json::from_slice(&buf).unwrap();
                 buf.clear();
                 let reply = json!({"id": msg["id"], "result": {"targetInfo": {"url": "https://example.com/", "title": "Example"}}});
+                let delay = msg["method"] == slow;
                 log.lock().unwrap().push(msg);
+                if delay {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
                 let _ = browser_w.write_all(&crate::cdp::frame(&reply)).await;
             }
         });
@@ -927,10 +1064,14 @@ mod tests {
         let state = BrowserState::default();
         let events = collect(&state);
         state.add_tab("chat", tab("t", "s"));
-        state.pane().watch_add("chat");
+        state.pane().watch_add("chat", "w");
         let (cdp, seen) = fake_cdp();
         state.pane().route(&state.inner, &cdp, &frame_event("s"));
-        assert_eq!(named(&events, "browser-frame"), vec![json!({"chatId": "chat", "data": "AAAA", "width": 1280, "height": 800})]);
+        assert_eq!(named(&events, "browser-frame"), vec![json!({"chatId": "chat", "seq": 1, "data": "AAAA", "width": 1280, "height": 800})]);
+        // The page has not drawn it yet: no ack, until it says so.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(seen.lock().unwrap().iter().all(|m| m["method"] != "Page.screencastFrameAck"));
+        state.pane().frame_done("chat", 1);
         let acks = wait_for(&seen, "Page.screencastFrameAck", 1).await;
         assert_eq!((acks[0]["params"]["sessionId"].clone(), acks[0]["sessionId"].clone()), (json!(7), json!("s")));
     }
@@ -947,7 +1088,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acks_are_spaced_so_frames_cannot_pile_up() {
+    async fn unwatched_frames_are_acked_about_a_gap_apart() {
         let state = BrowserState::default();
         state.add_tab("chat", tab("t", "s"));
         let (cdp, seen) = fake_cdp();
@@ -960,20 +1101,74 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(190), "{:?}", started.elapsed());
     }
 
+    #[tokio::test]
+    async fn a_frame_the_page_never_confirms_is_acked_after_a_second() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        state.pane().watch_add("chat", "w");
+        let (cdp, seen) = fake_cdp();
+        let started = Instant::now();
+        state.pane().route(&state.inner, &cdp, &frame_event("s"));
+        wait_for(&seen, "Page.screencastFrameAck", 1).await;
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(950) && waited < Duration::from_millis(1500), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_frame_is_acked_at_once_but_never_faster_than_the_gap() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        state.pane().watch_add("chat", "w");
+        let (cdp, seen) = fake_cdp();
+        let started = Instant::now();
+        for seq in 1..=3 {
+            state.pane().route(&state.inner, &cdp, &frame_event("s"));
+            state.pane().frame_done("chat", seq);
+            wait_for(&seen, "Page.screencastFrameAck", seq as usize).await;
+        }
+        let took = started.elapsed();
+        // three frames, confirmed at once: two gaps, far less than the second of waiting
+        assert!(took >= Duration::from_millis(125) && took < Duration::from_millis(600), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn an_old_or_unknown_confirmation_is_ignored() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        state.pane().watch_add("chat", "w");
+        let (cdp, seen) = fake_cdp();
+        state.pane().route(&state.inner, &cdp, &frame_event("s"));
+        for (chat, seq) in [("chat", 0), ("chat", 2), ("other", 1)] {
+            state.pane().frame_done(chat, seq);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(seen.lock().unwrap().iter().all(|m| m["method"] != "Page.screencastFrameAck"));
+    }
+
     #[test]
-    fn watching_is_counted_per_chat() {
+    fn watching_is_a_set_of_ids_per_chat() {
         let pane = Pane::default();
         assert!(!pane.watching("a"));
-        assert_eq!(pane.watch_add("a"), 1);
-        assert_eq!(pane.watch_add("a"), 2);
-        assert_eq!(pane.watch_add("b"), 1);
-        assert_eq!(pane.watch_remove("a"), 1);
+        pane.watch_add("a", "w1");
+        pane.watch_add("a", "w1");
+        pane.watch_add("a", "w2");
+        pane.watch_add("b", "w1");
+        // the same id twice is one watcher
+        pane.watch_remove("a", "w1");
         assert!(pane.watching("a"));
-        assert_eq!(pane.watch_remove("a"), 0);
+        pane.watch_remove("a", "w2");
         assert!(!pane.watching("a") && pane.watching("b"));
-        // An extra "off" never goes below none.
-        assert_eq!(pane.watch_remove("a"), 0);
-        assert_eq!(pane.watch_add("a"), 1);
+        // an extra "off", or one of an id that never watched, changes nothing
+        pane.watch_remove("a", "w2");
+        pane.watch_remove("b", "other");
+        assert!(pane.watching("b"));
+        assert_eq!(pane.take_all_watchers(), vec!["b".to_string()]);
+        assert!(!pane.watching("b"));
+    }
+
+    /// The start and stop calls a browser got, in order.
+    fn casts(seen: &Arc<StdMutex<Vec<Value>>>) -> Vec<String> {
+        seen.lock().unwrap().iter().filter_map(|m| m["method"].as_str().filter(|m| m.ends_with("Screencast")).map(|m| m.trim_end_matches("Screencast").trim_start_matches("Page.").to_string())).collect()
     }
 
     #[tokio::test]
@@ -981,16 +1176,72 @@ mod tests {
         let state = BrowserState::default();
         state.add_tab("chat", tab("t", "s"));
         let (cdp, seen) = fake_cdp();
-        watch_with(&state, &cdp, "chat", true).await;
-        watch_with(&state, &cdp, "chat", true).await;
-        wait_for(&seen, "Page.startScreencast", 1).await;
-        watch_with(&state, &cdp, "chat", false).await;
-        assert!(seen.lock().unwrap().iter().all(|m| m["method"] != "Page.stopScreencast"));
-        watch_with(&state, &cdp, "chat", false).await;
-        let stop = wait_for(&seen, "Page.stopScreencast", 1).await;
-        assert_eq!(stop[0]["sessionId"], "s");
+        watch_with(&state, &cdp, "chat", "page", true).await;
+        watch_with(&state, &cdp, "chat", "view", true).await;
+        watch_with(&state, &cdp, "chat", "page", false).await;
+        // the second watcher of a running cast restarts it, so it gets a picture of a still page
+        assert_eq!(casts(&seen), ["start", "stop", "start"]);
+        watch_with(&state, &cdp, "chat", "view", false).await;
+        assert_eq!(casts(&seen), ["start", "stop", "start", "stop"]);
+        let stop = seen.lock().unwrap().iter().rev().find(|m| m["method"] == "Page.stopScreencast").cloned().unwrap();
+        assert_eq!(stop["sessionId"], "s");
         let start = seen.lock().unwrap().iter().find(|m| m["method"] == "Page.startScreencast").cloned().unwrap();
         assert_eq!(start["params"], json!({"format": "jpeg", "quality": 70, "maxWidth": 1280, "maxHeight": 800, "everyNthFrame": 1}));
+    }
+
+    #[tokio::test]
+    async fn an_off_that_overtakes_its_on_leaves_nobody_watching() {
+        let state = Arc::new(BrowserState::default());
+        state.add_tab("chat", tab("t", "s"));
+        let (cdp, seen) = fake_cdp_slow("Page.startScreencast", 300);
+        let on = {
+            let (state, cdp) = (state.clone(), cdp.clone());
+            tokio::spawn(async move { watch_with(&state, &cdp, "chat", "w", true).await })
+        };
+        wait_for(&seen, "Page.startScreencast", 1).await;
+        // the off comes while the start is still on its way
+        watch_with(&state, &cdp, "chat", "w", false).await;
+        on.await.unwrap();
+        assert!(!state.pane().watching("chat"));
+        assert_eq!(casts(&seen).last().map(String::as_str), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn on_off_on_overlapping_leaves_the_watcher_with_a_picture() {
+        let state = Arc::new(BrowserState::default());
+        state.add_tab("chat", tab("t", "s"));
+        let (cdp, seen) = fake_cdp_slow("Page.startScreencast", 200);
+        let run = |on: bool| {
+            let (state, cdp) = (state.clone(), cdp.clone());
+            tokio::spawn(async move { watch_with(&state, &cdp, "chat", "w", on).await })
+        };
+        let a = run(true);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let b = run(false);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let c = run(true);
+        let _ = tokio::join!(a, b, c);
+        assert!(state.pane().watching("chat"));
+        assert_eq!(casts(&seen).last().map(String::as_str), Some("start"));
+    }
+
+    #[tokio::test]
+    async fn a_page_reload_forgets_every_watcher_and_stops_the_casts() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        state.add_tab("other", tab("t2", "s2"));
+        let (cdp, seen) = fake_cdp();
+        watch_with(&state, &cdp, "chat", "old-page", true).await;
+        watch_with(&state, &cdp, "other", "old-page", true).await;
+        reset_with(&state, &cdp).await;
+        assert!(!state.pane().watching("chat") && !state.pane().watching("other"));
+        let stops = wait_for(&seen, "Page.stopScreencast", 2).await;
+        let mut sessions: Vec<_> = stops.iter().map(|m| m["sessionId"].as_str().unwrap().to_string()).collect();
+        sessions.sort();
+        assert_eq!(sessions, ["s", "s2"]);
+        // the new page counts from none
+        watch_with(&state, &cdp, "chat", "new-page", false).await;
+        assert!(!state.pane().watching("chat"));
     }
 
     #[tokio::test]
@@ -999,9 +1250,11 @@ mod tests {
         let events = collect(&state);
         state.add_tab("chat", tab("t", "s"));
         let (cdp, seen) = fake_cdp();
-        watch_with(&state, &cdp, "chat", true).await;
-        // The tab crashes: the page is told, the watch stays.
-        state.pane().route(&state.inner, &cdp, &Event { method: "Target.targetCrashed".into(), params: json!({"targetId": "t"}), session: None });
+        watch_with(&state, &cdp, "chat", "w", true).await;
+        // The tab crashes: the page is told (as the pump does, after the tab is forgotten), the watch stays.
+        let gone = state.pane().route(&state.inner, &cdp, &Event { method: "Target.targetCrashed".into(), params: json!({"targetId": "t"}), session: None });
+        assert_eq!(gone.as_deref(), Some("chat"));
+        state.pane().gone(vec!["chat".into()]);
         assert_eq!(named(&events, "browser-gone"), vec![json!({"chatId": "chat"})]);
         assert!(state.pane().watching("chat"));
         // A new tab of the chat starts the picture without a new watch.
@@ -1071,6 +1324,103 @@ mod tests {
         input_with(&state, &cdp, "chat", mouse("mousePressed", 3.0, 4.0, "left", 1)).await.unwrap();
         state.set_control("chat", Control::Agent);
         assert_eq!(state.pane().take_releases().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_press_is_held_from_the_moment_it_is_sent() {
+        let state = Arc::new(BrowserState::default());
+        state.add_tab("chat", tab("t", "s"));
+        state.set_control("chat", Control::User);
+        let (cdp, seen) = fake_cdp_slow("Input.dispatchMouseEvent", 300);
+        let press = {
+            let (state, cdp) = (state.clone(), cdp.clone());
+            tokio::spawn(async move { input_with(&state, &cdp, "chat", mouse("mousePressed", 3.0, 4.0, "left", 1)).await })
+        };
+        wait_for(&seen, "Input.dispatchMouseEvent", 1).await;
+        // the agent takes over while the browser is still answering the press
+        state.set_control("chat", Control::Agent);
+        assert_eq!(state.pane().take_releases().len(), 1);
+        press.await.unwrap().unwrap();
+        assert!(state.pane().take_held("chat").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_press_the_browser_failed_is_still_released_on_handover() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        state.set_control("chat", Control::User);
+        // a connection that is closed: the call fails
+        let (a, b) = tokio::io::duplex(64);
+        drop(b);
+        let (r, w) = tokio::io::split(a);
+        let (dead, _events) = Cdp::new(w, r);
+        for _ in 0..50 {
+            if dead.closed() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(input_with(&state, &dead, "chat", mouse("mousePressed", 3.0, 4.0, "left", 1)).await.is_err());
+        state.set_control("chat", Control::Agent);
+        assert_eq!(state.pane().take_releases().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_release_after_its_press_leaves_nothing_held() {
+        let state = Arc::new(BrowserState::default());
+        state.add_tab("chat", tab("t", "s"));
+        state.set_control("chat", Control::User);
+        let (cdp, _seen) = fake_cdp_slow("Input.dispatchMouseEvent", 100);
+        let run = |kind: &'static str| {
+            let (state, cdp) = (state.clone(), cdp.clone());
+            tokio::spawn(async move { input_with(&state, &cdp, "chat", mouse(kind, 3.0, 4.0, "left", 1)).await })
+        };
+        let press = run("mousePressed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let release = run("mouseReleased");
+        press.await.unwrap().unwrap();
+        release.await.unwrap().unwrap();
+        assert!(state.pane().take_held("chat").is_none());
+    }
+
+    #[tokio::test]
+    async fn history_moves_check_control_again_before_they_act() {
+        let state = Arc::new(BrowserState::default());
+        state.add_tab("chat", tab("t", "s"));
+        state.set_control("chat", Control::User);
+        let (cdp, seen) = fake_cdp_slow("Page.getNavigationHistory", 200);
+        let back = {
+            let (state, cdp) = (state.clone(), cdp.clone());
+            tokio::spawn(async move { go_with(&state, &cdp, "chat", Go::Back).await })
+        };
+        wait_for(&seen, "Page.getNavigationHistory", 1).await;
+        state.set_control("chat", Control::Agent);
+        // the fake has no history, so this fails anyway: the point is no entry is ever navigated to
+        let _ = back.await.unwrap();
+        assert!(seen.lock().unwrap().iter().all(|m| m["method"] != "Page.navigateToHistoryEntry"));
+    }
+
+    #[test]
+    fn the_address_never_comes_back_in_an_error() {
+        for bad in ["hunter2://x", "file:///hunter2", "ftp://hunter2.example", "hunter2:hunter2"] {
+            let Err(e) = go_command("url", Some(bad)) else { panic!("accepted {bad}") };
+            assert!(!e.contains("hunter2"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_inside_the_main_frame_is_a_page_change_but_a_frame_inside_is_not() {
+        let state = BrowserState::default();
+        let events = collect(&state);
+        state.add_tab("chat", tab("t", "s"));
+        let (cdp, _seen) = fake_cdp();
+        let ev = |frame: &str| Event { method: "Page.navigatedWithinDocument".into(), params: json!({"frameId": frame, "url": "https://example.com/#x"}), session: Some("s".into()) };
+        state.pane().route(&state.inner, &cdp, &ev("child"));
+        state.pane().route(&state.inner, &cdp, &ev("t"));
+        for _ in 0..200 {
+            if !named(&events, "browser-page").is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(named(&events, "browser-page").len(), 1);
     }
 
     // --- clearing the data ---
@@ -1198,6 +1548,17 @@ mod tests {
             }
         }
 
+        /// Waits as the page does: it confirms every picture it gets.
+        async fn pass(&self, d: Duration) {
+            let end = Instant::now() + d;
+            while Instant::now() < end {
+                if let Some(f) = named(&self.events, "browser-frame").last() {
+                    self.state.pane().frame_done("chat", f["seq"].as_u64().unwrap());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
         fn frames(&self) -> usize {
             named(&self.events, "browser-frame").len()
         }
@@ -1209,13 +1570,13 @@ mod tests {
         let live = boot().await;
         live.load("<body><script>setInterval(() => { document.body.style.background = '#' + (Math.random() * 0xffffff | 0).toString(16).padStart(6, '0') }, 16)</script>").await;
         // The page and the thread pane both watch.
-        watch_with(&live.state, &live.cdp, "chat", true).await;
-        watch_with(&live.state, &live.cdp, "chat", true).await;
+        watch_with(&live.state, &live.cdp, "chat", "page", true).await;
+        watch_with(&live.state, &live.cdp, "chat", "view", true).await;
         for _ in 0..200 {
             if live.frames() >= 3 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            live.pass(Duration::from_millis(50)).await;
         }
         assert!(live.frames() >= 3, "no pictures arrived");
         let first = named(&live.events, "browser-frame")[0].clone();
@@ -1224,20 +1585,37 @@ mod tests {
         assert!(first["width"].as_f64().unwrap() > 0.0 && first["height"].as_f64().unwrap() > 0.0, "{}", first["width"]);
         // About 15 a second, not the 60 the page changes at.
         let before = live.frames();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        live.pass(Duration::from_secs(2)).await;
         let rate = (live.frames() - before) as f64 / 2.0;
         assert!(rate > 3.0 && rate < 20.0, "{rate} pictures a second");
         // One watcher leaves: the picture goes on.
-        watch_with(&live.state, &live.cdp, "chat", false).await;
+        watch_with(&live.state, &live.cdp, "chat", "page", false).await;
         let before = live.frames();
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        live.pass(Duration::from_millis(700)).await;
         assert!(live.frames() > before);
         // The last one leaves: it stops.
-        watch_with(&live.state, &live.cdp, "chat", false).await;
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        watch_with(&live.state, &live.cdp, "chat", "view", false).await;
+        live.pass(Duration::from_millis(700)).await;
         let settled = live.frames();
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        live.pass(Duration::from_secs(1)).await;
         assert_eq!(live.frames(), settled, "pictures kept coming");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_second_watcher_of_a_still_page_gets_a_picture() {
+        let live = boot().await;
+        live.load("<body>still</body>").await;
+        watch_with(&live.state, &live.cdp, "chat", "page", true).await;
+        live.pass(Duration::from_millis(1500)).await;
+        let first = live.frames();
+        assert!(first >= 1, "no picture for the first watcher");
+        // nothing on the page changes, yet the new view gets a picture
+        watch_with(&live.state, &live.cdp, "chat", "view", true).await;
+        live.pass(Duration::from_millis(1500)).await;
+        assert!(live.frames() > first, "the second watcher got no picture");
+        watch_with(&live.state, &live.cdp, "chat", "page", false).await;
+        watch_with(&live.state, &live.cdp, "chat", "view", false).await;
     }
 
     #[tokio::test]

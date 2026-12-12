@@ -142,22 +142,21 @@ impl BrowserState {
         if chat_id == USER_CHAT {
             return;
         }
-        let (before, session) = {
-            let mut inner = self.inner.lock().unwrap();
-            let before = inner.controls.get(chat_id).copied().unwrap_or(Control::Agent);
-            match control {
-                Control::User => inner.controls.insert(chat_id.to_string(), control),
-                Control::Agent => inner.controls.remove(chat_id),
-            };
-            (before, inner.tabs.get(chat_id).map(|t| t.session.clone()))
+        // The event goes out under the lock, so two quick changes reach the page in the order they
+        // happened. The sink only hands the event on; it never calls back here.
+        let mut inner = self.inner.lock().unwrap();
+        let before = inner.controls.get(chat_id).copied().unwrap_or(Control::Agent);
+        match control {
+            Control::User => inner.controls.insert(chat_id.to_string(), control),
+            Control::Agent => inner.controls.remove(chat_id),
         };
-        if control == Control::Agent {
-            if let (Some(held), Some(session)) = (self.pane.take_held(chat_id), session) {
-                self.pane.queue_release(Release { session, buttons: held.buttons, x: held.x, y: held.y });
-            }
-        }
         if before != control {
             self.pane.emit("browser-control", json!({"chatId": chat_id, "control": control}));
+        }
+        if control == Control::Agent {
+            if let (Some(held), Some(tab)) = (self.pane.take_held(chat_id), inner.tabs.get(chat_id)) {
+                self.pane.queue_release(Release { session: tab.session.clone(), buttons: held.buttons, x: held.x, y: held.y });
+            }
         }
     }
 
@@ -356,12 +355,25 @@ fn pump(state: &BrowserState, cdp: Cdp, mut events: mpsc::UnboundedReceiver<Even
                     if event.method != "Page.screencastFrame" {
                         let _ = pages.send(event.clone());
                     }
-                    // Before `handle`, which forgets a closed tab this still has to name.
-                    pane.route(&inner, &cdp, &event);
+                    // Before `handle`, which forgets a closed tab this still has to name; the page
+                    // is told once the tab is forgotten.
+                    let gone = pane.route(&inner, &cdp, &event);
                     handle(&cdp, &inner, &mut waiting, event);
+                    if let Some(chat) = gone {
+                        pane.gone(vec![chat]);
+                    }
                 }
                 _ = pane.wake() => pane.flush_releases(&cdp),
             }
+        }
+        // The browser is gone. Its tabs go with it, unless a newer browser has taken over.
+        let chats: Vec<String> = {
+            let mut inner = inner.lock().unwrap();
+            if inner.cdp.as_ref().is_some_and(|c| c.same(&cdp)) { inner.tabs.drain().map(|(chat, _)| chat).collect() } else { vec![] }
+        };
+        if !chats.is_empty() {
+            pane.forget_tabs();
+            pane.gone(chats);
         }
     });
 }
@@ -476,6 +488,7 @@ pub(crate) async fn restart(state: &BrowserState, installed: &Installed, profile
     if let Some(mut old) = old {
         kill_and_wait(&mut old).await;
     }
+    state.pane.forget_tabs();
     state.pane.gone(gone);
     if state.closing.load(Ordering::SeqCst) {
         return Err("OpenTerm is closing.".into());
@@ -820,5 +833,58 @@ mod tests {
         assert_eq!(state.ref_node("chat", "e1"), Some(7));
         handle(&cdp, &state.inner, &mut waiting, with_session(json!({"frame": {"id": "main"}})));
         assert_eq!(state.ref_node("chat", "e1"), None);
+    }
+
+    fn sink(state: &BrowserState) -> Arc<StdMutex<Vec<String>>> {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let log = seen.clone();
+        state.set_sink(Arc::new(move |name, payload| {
+            if name == "browser-gone" {
+                log.lock().unwrap().push(payload["chatId"].as_str().unwrap().to_string());
+            }
+        }));
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_died_tells_the_page_its_tabs_are_gone() {
+        let state = BrowserState::default();
+        let gone = sink(&state);
+        let (a, b) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(a);
+        let (cdp, events) = Cdp::new(w, r);
+        state.inner.lock().unwrap().cdp = Some(cdp.clone());
+        state.add_tab("chat", fake_tab());
+        state.pane().watch_add("chat", "w");
+        pump(&state, cdp, events);
+        drop(b);
+        for _ in 0..100 {
+            if !gone.lock().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*gone.lock().unwrap(), ["chat"]);
+        assert!(state.tab_ids("chat").is_none());
+        // the watch stays, for the tab that comes next
+        assert!(state.pane().watching("chat"));
+    }
+
+    #[tokio::test]
+    async fn an_old_browsers_pump_never_clears_a_new_browsers_tabs() {
+        let state = BrowserState::default();
+        let gone = sink(&state);
+        let (a, b) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(a);
+        let (old, events) = Cdp::new(w, r);
+        pump(&state, old, events);
+        // the state already holds a newer connection, with a tab
+        let (a2, _b2) = tokio::io::duplex(64);
+        let (r2, w2) = tokio::io::split(a2);
+        let (new, _events2) = Cdp::new(w2, r2);
+        state.inner.lock().unwrap().cdp = Some(new);
+        state.add_tab("chat", fake_tab());
+        drop(b);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(state.tab_ids("chat").is_some());
+        assert!(gone.lock().unwrap().is_empty());
     }
 }

@@ -1,14 +1,10 @@
-//! Minimal Chrome DevTools Protocol client for `--remote-debugging-pipe`.
-//! Messages are JSON objects separated by NUL bytes. They are never logged,
-//! because they can carry the user's keystrokes.
-
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -53,37 +49,66 @@ pub struct Event {
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
 
-struct Inner {
-    write: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+struct State {
     pending: StdMutex<Pending>,
     next_id: AtomicU64,
     closed: AtomicBool,
 }
 
+impl State {
+    /// Marks the pipe closed and fails every waiting call. Both steps happen
+    /// under the pending lock, so a new call cannot slip in between them.
+    fn fail_all(&self, reason: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        self.closed.store(true, Ordering::SeqCst);
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+    }
+}
+
+/// Removes a call's pending entry on every exit path, including when the
+/// caller drops the future.
+struct PendingGuard<'a> {
+    state: &'a State,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.state.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
 #[derive(Clone)]
 pub struct Cdp {
-    inner: Arc<Inner>,
+    state: Arc<State>,
+    // Frames go through one writer task, so a cancelled caller can never
+    // leave half a frame on the pipe.
+    out: mpsc::UnboundedSender<Vec<u8>>,
 }
 
 impl Cdp {
-    /// Starts the reader task. Events arrive on the returned receiver.
+    /// Starts the reader and writer tasks. Events arrive on the returned
+    /// receiver.
     pub fn new(
         write: impl AsyncWrite + Send + Unpin + 'static,
         read: impl AsyncRead + Send + Unpin + 'static,
     ) -> (Cdp, mpsc::UnboundedReceiver<Event>) {
-        let inner = Arc::new(Inner {
-            write: Mutex::new(Box::new(write)),
+        let state = Arc::new(State {
             pending: StdMutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         });
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(read_loop(inner.clone(), read, tx));
-        (Cdp { inner }, rx)
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (out, out_rx) = mpsc::unbounded_channel();
+        tokio::spawn(read_loop(state.clone(), read, events_tx));
+        tokio::spawn(write_loop(state.clone(), write, out_rx));
+        (Cdp { state, out }, events_rx)
     }
 
     pub fn closed(&self) -> bool {
-        self.inner.closed.load(Ordering::SeqCst)
+        self.state.closed.load(Ordering::SeqCst)
     }
 
     /// Sends a command and waits for its reply (30 s timeout).
@@ -93,46 +118,50 @@ impl Cdp {
         params: Value,
         session: Option<&str>,
     ) -> Result<Value, String> {
-        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = self.state.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self.inner.pending.lock().unwrap();
-            // Checked under the lock so a call cannot slip in after the
-            // reader has drained the map on EOF.
+            let mut pending = self.state.pending.lock().unwrap();
             if self.closed() {
                 return Err("browser pipe closed".into());
             }
             pending.insert(id, tx);
         }
+        let _guard = PendingGuard { state: &self.state, id };
         let mut msg = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
-        let written = {
-            let mut w = self.inner.write.lock().await;
-            match w.write_all(&frame(&msg)).await {
-                Ok(()) => w.flush().await,
-                Err(e) => Err(e),
-            }
-        };
-        if let Err(e) = written {
-            self.inner.pending.lock().unwrap().remove(&id);
-            self.inner.closed.store(true, Ordering::SeqCst);
-            return Err(format!("browser pipe write failed: {e}"));
+        if self.out.send(frame(&msg)).is_err() {
+            return Err("browser pipe closed".into());
         }
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err("browser pipe closed".into()),
-            Err(_) => {
-                self.inner.pending.lock().unwrap().remove(&id);
-                Err(format!("{method} timed out"))
-            }
+            Err(_) => Err(format!("{method} timed out")),
+        }
+    }
+}
+
+async fn write_loop(
+    state: Arc<State>,
+    mut write: impl AsyncWrite + Send + Unpin,
+    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    while let Some(bytes) = frames.recv().await {
+        let res = match write.write_all(&bytes).await {
+            Ok(()) => write.flush().await,
+            Err(e) => Err(e),
+        };
+        if res.is_err() {
+            state.fail_all("browser pipe write failed");
+            return;
         }
     }
 }
 
 async fn read_loop(
-    inner: Arc<Inner>,
+    state: Arc<State>,
     mut read: impl AsyncRead + Send + Unpin,
     events: mpsc::UnboundedSender<Event>,
 ) {
@@ -144,20 +173,15 @@ async fn read_loop(
             Ok(n) => n,
         };
         for msg in splitter.push(&chunk[..n]) {
-            dispatch(&inner, &events, msg);
+            dispatch(&state, &events, msg);
         }
     }
-    // Mark closed and fail every waiting call under one lock.
-    let mut pending = inner.pending.lock().unwrap();
-    inner.closed.store(true, Ordering::SeqCst);
-    for (_, tx) in pending.drain() {
-        let _ = tx.send(Err("browser pipe closed".into()));
-    }
+    state.fail_all("browser pipe closed");
 }
 
-fn dispatch(inner: &Inner, events: &mpsc::UnboundedSender<Event>, msg: Value) {
+fn dispatch(state: &State, events: &mpsc::UnboundedSender<Event>, msg: Value) {
     if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-        let Some(tx) = inner.pending.lock().unwrap().remove(&id) else {
+        let Some(tx) = state.pending.lock().unwrap().remove(&id) else {
             return;
         };
         let res = match msg.get("error") {
@@ -260,6 +284,83 @@ mod tests {
         drop(browser_r);
         drop(browser_w);
         assert!(cdp.call("Page.enable", json!({}), None).await.is_err());
+        assert!(cdp.closed());
+    }
+
+    fn pending_len(cdp: &Cdp) -> usize {
+        cdp.state.pending.lock().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_leaves_no_pending_entry() {
+        let (client_w, _browser_r) = duplex(4096);
+        let (_browser_w, client_r) = duplex(4096);
+        let (cdp, _events) = Cdp::new(client_w, client_r);
+        let res = tokio::time::timeout(
+            Duration::from_millis(50),
+            cdp.call("Page.enable", json!({}), None),
+        )
+        .await;
+        assert!(res.is_err(), "browser never replies, so the call is cut off");
+        assert_eq!(pending_len(&cdp), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_times_out_when_browser_never_reads() {
+        // Tiny pipe buffer and a large message: the write blocks for good.
+        let (client_w, _browser_r) = duplex(8);
+        let (_browser_w, client_r) = duplex(4096);
+        let (cdp, _events) = Cdp::new(client_w, client_r);
+        let big = json!({"data": "x".repeat(10_000)});
+        let a = cdp.call("Runtime.evaluate", big.clone(), None).await;
+        assert_eq!(a.unwrap_err(), "Runtime.evaluate timed out");
+        let b = cdp.call("Runtime.evaluate", big, None).await;
+        assert_eq!(b.unwrap_err(), "Runtime.evaluate timed out");
+        assert_eq!(pending_len(&cdp), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_get_their_own_replies() {
+        let (client_w, mut browser_r) = duplex(4096);
+        let (mut browser_w, client_r) = duplex(4096);
+        let (cdp, _events) = Cdp::new(client_w, client_r);
+        tokio::spawn(async move {
+            let first = read_frame(&mut browser_r).await;
+            let second = read_frame(&mut browser_r).await;
+            // Answer in reverse order, echoing each method name.
+            for req in [second, first] {
+                let reply = json!({"id": req["id"], "result": {"m": req["method"]}});
+                browser_w.write_all(&frame(&reply)).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        let (a, b) = tokio::join!(
+            cdp.call("A.one", json!({}), None),
+            cdp.call("B.two", json!({}), None)
+        );
+        assert_eq!(a.unwrap(), json!({"m": "A.one"}));
+        assert_eq!(b.unwrap(), json!({"m": "B.two"}));
+    }
+
+    #[tokio::test]
+    async fn write_failure_fails_other_waiting_calls() {
+        let (client_w, mut browser_r) = duplex(4096);
+        let (_browser_w, client_r) = duplex(4096);
+        let (cdp, _events) = Cdp::new(client_w, client_r);
+        let waiting = tokio::spawn({
+            let cdp = cdp.clone();
+            async move { cdp.call("A.wait", json!({}), None).await }
+        });
+        // The first frame is written fine; the browser never replies.
+        read_frame(&mut browser_r).await;
+        // The read side stays open, so only the write error can fail the wait.
+        drop(browser_r);
+        assert!(cdp.call("B.fail", json!({}), None).await.is_err());
+        let res = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("waiting call must fail promptly")
+            .unwrap();
+        assert!(res.is_err());
         assert!(cdp.closed());
     }
 }

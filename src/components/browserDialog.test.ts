@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dialogKey, dialogText, dialogs, mouseAnswer, type PageDialog } from "./browserDialog";
+import { dialogKey, dialogText, dialogs, mouseAnswer, strayPress, type PageDialog } from "./browserDialog";
 
 const d = (dialog: number, chatId = "c", text = "Sure?"): PageDialog => ({ chatId, dialog, kind: "confirm", host: "shop.example", text, cut: false, preset: "", row: 1 });
 
@@ -40,4 +40,11 @@ describe("keys in the card", () => {
 
 it("a click counts only when the card was there before the hand moved", () => {
   expect([mouseAnswer(null, 9000), mouseAnswer(1000, 1400), mouseAnswer(1000, 1500)]).toEqual([false, false, true]);
+});
+
+it("the rest of a double click on the card is no press in the page", () => {
+  // closed at 1000: what comes right after it, and a later second or third click with no first one in the page
+  expect([strayPress(1, 1000, null, 1299), strayPress(2, 1000, 400, 1450), strayPress(3, 1000, null, 1900)]).toEqual([true, true, true]);
+  // a first click after a rest, the second one of it, and a page that had no dialog
+  expect([strayPress(1, 1000, 400, 1300), strayPress(2, 1000, 1300, 1500), strayPress(2, null, null, 1500)]).toEqual([false, false, false]);
 });

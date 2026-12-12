@@ -75,6 +75,8 @@ export function DialogBox({ item }: { item: PageDialog }) {
   const onClick = (how: "ok" | "cancel" | "close") => (e: MouseEvent) => {
     if (e.detail === 0) byKey(how);
     else if (mouseAnswer(shownSince.current, Date.now())) answer(how);
+    // too early: the half second starts again, so steady clicking never answers
+    else shownSince.current = Date.now();
   };
 
   const title = t(`browser.dialog_${item.kind}`);

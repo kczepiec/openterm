@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use crate::browser_tools::{Approval, Binding};
 
 /// The server's name in the agent's MCP config; tools show up as `mcp__openterm_board__*`.
@@ -21,6 +21,8 @@ pub const NAME: &str = "openterm_board";
 pub struct BoardMcpState {
     port: Mutex<Option<u16>>,
     runs: Mutex<HashMap<String, BoardRun>>,
+    /// Told when a turn is over, after it left `runs`.
+    turns: watch::Sender<()>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>,
     /// Open approval questions by request id.
     approvals: Mutex<HashMap<String, Pending>>,
@@ -186,6 +188,7 @@ impl Drop for Access {
     fn drop(&mut self) {
         let st = self.app.state::<BoardMcpState>();
         st.runs.lock().unwrap().remove(&self.token);
+        st.turns.send_replace(());
         // questions this turn left open are answered for it: the CLI is gone
         let mut map = st.approvals.lock().unwrap();
         let chats: HashMap<String, String> = map.iter().filter(|(_, p)| p.token == self.token).map(|(r, p)| (r.clone(), p.chat_id.clone())).collect();
@@ -201,6 +204,15 @@ impl Drop for Access {
             let _ = self.app.emit("browser-handoff-closed", json!({ "request": request, "chatId": chat_id }));
         }
         st.rounds.lock().unwrap().remove(&self.token);
+    }
+}
+
+/// Resolves once the turn is over: nobody waits for its calls any more.
+async fn turn_over(runs: &Mutex<HashMap<String, BoardRun>>, turns: &watch::Sender<()>, token: &str) {
+    let mut turns = turns.subscribe();
+    while runs.lock().unwrap().contains_key(token) {
+        // the sender lives as long as the app
+        let _ = turns.changed().await;
     }
 }
 
@@ -774,15 +786,26 @@ fn browser_gate<'a>(run: &BoardRun, name: &'a str, grants: &mut Vec<Grant>, toke
 /// token can be read by the agent's shell, so an action runs only with the grant `approve` recorded.
 async fn browser_call(app: &AppHandle, run: &BoardRun, token: &str, name: &str, args: &Value) -> Value {
     let text = |t: String, is_error: bool| json!({ "content": [{ "type": "text", "text": t }], "isError": is_error });
-    let gate = browser_gate(run, name, &mut app.state::<BoardMcpState>().grants.lock().unwrap(), token, args);
-    let (tool, approval) = match gate {
-        Ok(t) => t,
-        Err(e) => return text(e, true),
-    };
-    let result = if tool == "handoff" {
-        handoff(app, run, token, args).await.map(crate::browser_tools::Output::Text)
+    let st = app.state::<BoardMcpState>();
+    let browser = app.state::<crate::browser::BrowserState>();
+    let gate = || browser_gate(run, name, &mut st.grants.lock().unwrap(), token, args);
+    let result = if name == "browser_handoff" {
+        // it does not wait for a page's dialog (the user can answer that with the browser in their hands), but tells of it
+        match gate() {
+            Ok(_) => crate::browser_tools::with_dialogs(&browser, &run.chat_id, handoff(app, run, token, args).await.map(crate::browser_tools::Output::Text)),
+            Err(e) => Err(e),
+        }
     } else {
-        crate::browser_tools::run_tool(app, &run.chat_id, tool, args, &approval).await
+        let work = async {
+            // the approval is looked up after the wait for a page's dialog: it may have run out, or gone with the chat
+            let (tool, approval) = if browser_offered(run) { crate::browser_tools::once_answered(&browser, &run.chat_id, gate).await? } else { gate()? };
+            crate::browser_tools::run_tool(app, &run.chat_id, tool, args, &approval).await
+        };
+        tokio::select! {
+            biased;
+            _ = turn_over(&st.runs, &st.turns, token) => Err("The turn ended.".into()),
+            result = work => result,
+        }
     };
     match result {
         Ok(crate::browser_tools::Output::Text(t)) => text(t, false),
@@ -981,10 +1004,21 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     // the page and the element an action is for, read before the box (no tab is made for it): what
     // cannot be done is refused before any box
     let mut context = None;
+    let st = app.state::<BoardMcpState>();
+    let stopped = || {
+        crate::approval::audit_append(app, unasked_entry(run, &tool, &input, "stopped", "The turn ended before the user was asked.".into()));
+        approve_answer("stopped", &input, None, &[])
+    };
     if let (Some(short), true) = (short, crate::approval::BROWSER_ACTIONS.contains(&tool.as_str())) {
         let browser = app.state::<crate::browser::BrowserState>();
         let cdp = crate::browser::existing_tab(&browser, &run.chat_id).map(|(cdp, _)| cdp);
-        match crate::browser_tools::approval_context(&browser, cdp.as_ref(), &run.chat_id, short, &input).await {
+        // a page's dialog holds this up until the user answers it, or the turn ends
+        let read = tokio::select! {
+            biased;
+            _ = turn_over(&st.runs, &st.turns, token) => return stopped(),
+            read = crate::browser_tools::approval_context(&browser, cdp.as_ref(), &run.chat_id, short, &input) => read,
+        };
+        match read {
             Ok(c) => context = Some(c),
             Err(e) => return refuse_unasked(app, run, &tool, &input, e),
         }
@@ -994,11 +1028,9 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     let suggest = if ask { vec![] } else { crate::approval::suggest_patterns(&tool, &input, &risk) };
     let request = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
-    let st = app.state::<BoardMcpState>();
     // the turn may have ended meanwhile: then nobody is there to answer
     if !insert_question(&st.runs, &st.approvals, token, &request, Pending { token: token.into(), chat_id: run.chat_id.clone(), tool: tool.clone(), input: input.clone(), tx }) {
-        crate::approval::audit_append(app, unasked_entry(run, &tool, &input, "stopped", "The turn ended before the user was asked.".into()));
-        return approve_answer("stopped", &input, None, &[]);
+        return stopped();
     }
     let payload = json!({
         "request": request, "agentId": run.agent_id, "chatId": run.chat_id, "tool": tool, "input": input,
@@ -1499,6 +1531,22 @@ mod tests {
         assert!(map.contains_key("r2") && map.len() == 1);
         // the wait ends: nothing will answer it
         assert!(matches!(rxs.remove(0).try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn a_call_that_waits_ends_with_its_own_turn() {
+        let runs = Mutex::new(HashMap::from([("t".to_string(), run(true)), ("u".to_string(), run(true))]));
+        let turns = watch::Sender::default();
+        let mut over = std::pin::pin!(turn_over(&runs, &turns, "t"));
+        let mut still = async || tokio::time::timeout(Duration::from_millis(30), over.as_mut()).await.is_err();
+        assert!(still().await);
+        runs.lock().unwrap().remove("u");
+        turns.send_replace(());
+        assert!(still().await, "another turn's end");
+        runs.lock().unwrap().remove("t");
+        turns.send_replace(());
+        assert!(!still().await);
+        turn_over(&runs, &turns, "t").await;
     }
 
     #[test]

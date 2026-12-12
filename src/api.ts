@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ScreenshotReport } from "./components/browserPaneState";
 
 export interface SystemStats {
   cpu: number;
@@ -63,6 +64,8 @@ export const api = {
   browserCopy: (chatId: string, cut: boolean) => invoke<"all" | "part" | "nothing" | "password">("browser_copy", { chatId, cut }),
   browserDialogAnswer: (chatId: string, dialog: number, answer: "ok" | "cancel" | "close", text?: string) => invoke<void>("browser_dialog_answer", { chatId, dialog, answer, text }),
   browserClearData: () => invoke<void>("browser_clear_data"),
+  /** Removes the browser's screenshots from the records of OpenTerm's Claude agents; without `apply` only counts them. */
+  browserScreenshotsRemove: (apply: boolean) => invoke<ScreenshotReport>("browser_screenshots_remove", { apply }),
   browserInfo: () => invoke<string | null>("browser_info"),
 };
 

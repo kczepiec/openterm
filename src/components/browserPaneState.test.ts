@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   InputQueue, Presses, clickCount, createWatchChain, initialTab, inputText, isEscapeHatch, isNoBrowser, keyInput, keyUpOf, modifiers, pasteText,
-  tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type PaneInput, type Tab, copyKey
+  tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type PaneInput, type Tab, copyKey, screenshotLines
 } from "./browserPaneState";
 
 const PAGE = { width: 1280, height: 800 };
@@ -403,5 +403,17 @@ describe("copy and cut", () => {
     q.push({ kind: "copy", cut: false });
     await new Promise((r) => setTimeout(r, 0));
     expect(sent).toEqual(["key", "copy"]);
+  });
+});
+
+describe("what removing the screenshots did", () => {
+  const none = { removed: 0, unsure: 0, busy: 0, failed: 0 };
+  it("says what was removed, and names every reason a conversation was left", () => {
+    expect(screenshotLines({ ...none, removed: 3 })).toEqual([["browser.shotsRemoved", 3]]);
+    expect(screenshotLines({ removed: 1, unsure: 2, busy: 1, failed: 4 })).toEqual([["browser.shotsRemoved", 1], ["browser.shotsUnsure", 2], ["browser.shotsBusy", 1], ["browser.shotsFailed", 4]]);
+  });
+  it("says so when there was nothing to remove", () => {
+    expect(screenshotLines(none)).toEqual([["browser.shotsNone", 0]]);
+    expect(screenshotLines({ ...none, busy: 1 })).toEqual([["browser.shotsBusy", 1]]);
   });
 });

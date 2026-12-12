@@ -523,6 +523,9 @@ case "providers_list": return [
         browserLog.push("clear_data");
         if (localStorage.getItem("openterm.mock.clearFail")) throw "Could not delete the browser data: Directory not empty";
         return null;
+      case "browser_screenshots_remove":
+        browserLog.push(`screenshots ${a.apply ? "remove" : "count"}`);
+        return JSON.parse(localStorage.getItem("openterm.mock.screenshots") ?? '{"removed":12,"unsure":0,"busy":0,"failed":0}');
       case "team_reset": mockTeamAsks.clear(); return null;
       case "team_reply": mockTeamAsks.delete(a.request as string); return null;
       case "agent_run": return a.teamRole ? mockTeamRun(a) : /\b(question|pytani)/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockAskRun(a) : /\bagent/i.test(String(a.prompt ?? "").split("\n").pop() ?? "") ? mockPlainRun(a) : null;

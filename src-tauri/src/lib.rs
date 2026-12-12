@@ -27,6 +27,7 @@ mod pty;
 mod remote;
 mod secrets;
 mod ssh;
+mod transcripts;
 mod util;
 
 use tauri::{Emitter, Manager};
@@ -179,6 +180,7 @@ pub fn run() {
             browser_pane::browser_control,
             browser_pane::browser_go,
             browser_pane::browser_clear_data,
+            transcripts::browser_screenshots_remove,
             browser_pane::browser_close,
             browser_pane::browser_info,
             browser_pane::browser_tabs,

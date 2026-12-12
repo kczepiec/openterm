@@ -54,7 +54,11 @@
 /* settings: the confirmation of deleting the profile */
 .bs-warn { flex: 1 1 260px; min-width: 0; font-size: 12.5px; line-height: 1.5; color: var(--text); }
 .bs-confirm { flex-wrap: wrap; justify-content: space-between; gap: 10px; }
-.bs-acts { display: inline-flex; gap: 8px; }
+.bs-acts { display: inline-flex; gap: 8px; margin-left: auto; }
+.bs-also { flex: 1 1 100%; display: flex; align-items: center; gap: 16px; cursor: pointer; }
+.bs-also .set-text { font-size: 13px; }
+.bs-also .set-text > span { display: block; }
+.bs-said { flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; }
 
 /* the pane that covers the thread: a line back to the answer the agent waits for */
 .bs-wait { display: flex; align-items: center; gap: 7px; width: 100%; margin-bottom: 8px; height: 32px; padding: 0 12px; border-radius: 10px; font-size: 12.5px; font-weight: 550; text-align: left; color: var(--text); background: color-mix(in srgb, var(--accent) 12%, var(--s-raised)); box-shadow: var(--sh-1); }

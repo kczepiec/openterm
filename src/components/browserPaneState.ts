@@ -340,3 +340,14 @@ export function tabReduce(s: Tab, e: TabEvent): Tab {
 
 /** True for the backend's errors "no browser installed" and "not available on this system": trying again is no use. */
 export const isNoBrowser = (err: unknown): boolean => /^(No Chromium browser found|The built-in browser is not available)/.test(String(err));
+
+/** What removing the screenshots from the conversations did (src-tauri/src/transcripts.rs). `removed`
+ *  counts screenshots; the others count conversations that were left, each for its own reason. */
+export interface ScreenshotReport { removed: number; unsure: number; busy: number; failed: number }
+
+/** The lines that tell the user what happened: a text key and its count. */
+export function screenshotLines(r: ScreenshotReport): [string, number][] {
+  const lines: [string, number][] = [["browser.shotsRemoved", r.removed], ["browser.shotsUnsure", r.unsure], ["browser.shotsBusy", r.busy], ["browser.shotsFailed", r.failed]];
+  const said = lines.filter(([, n]) => n > 0);
+  return said.length ? said : [["browser.shotsNone", 0]];
+}

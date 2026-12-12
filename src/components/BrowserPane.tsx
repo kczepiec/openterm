@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent, CompositionEvent, FormEvent, KeyboardEvent, MouseEvent, PointerEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowLeft, ArrowRight, Bot, Hand, RotateCw, Undo2, User, X } from "lucide-react";
@@ -10,6 +10,7 @@ import {
   InputQueue, PAGE, Presses, buttonName, clickCount, copyKey, createWatchChain, initialTab, inputText, isEscapeHatch, isNoBrowser, keyInput, keyUpOf,
   modifiers, pasteText, tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type CopyInput, type KeyInput, type Tab, type TabEvent,
 } from "./browserPaneState";
+import { strayPress } from "./browserDialog";
 import { DialogBox } from "./DialogBox";
 import "./BrowserPane.css";
 
@@ -33,7 +34,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   const [draft, setDraft] = useState<string | null>(null);
   const [goError, setGoError] = useState("");
   // a word about the last copy or paste, when it did not take everything
-  const [note, setNote] = useState<"" | "pasteCut" | "copyCut" | "copyPassword">("");
+  const [note, setNote] = useState<"" | "pasteCut" | "copyCut" | "copyPassword" | "copyNothing">("");
   // the page's own dialog that waits for the user: the page takes no input until it is answered
   const dialog = useBrowserUi().dialogs.find((d) => d.chatId === chatId);
 
@@ -46,7 +47,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   const queue = useMemo(() => {
     const copy = async (i: CopyInput) => {
       const done = await api.browserCopy(chatId, i.cut);
-      setNote(done === "part" ? "copyCut" : done === "password" ? "copyPassword" : "");
+      setNote(done === "part" ? "copyCut" : done === "password" ? "copyPassword" : done === "nothing" ? "copyNothing" : "");
     };
     return new InputQueue((input) => (input.kind === "copy" ? copy(input) : api.browserInput(chatId, input)));
   }, [chatId]);
@@ -127,6 +128,14 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   // the picture went away, or the page stands still at a dialog: nothing stays held
   useEffect(() => { if (!takes) releaseHeld(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [takes]);
 
+  const closedAt = useRef<number | null>(null);
+  const pressedAt = useRef<number | null>(null);
+  const dialogNo = dialog?.dialog;
+  useLayoutEffect(() => {
+    if (dialogNo === undefined) return;
+    return () => { closedAt.current = Date.now(); };
+  }, [dialogNo]);
+
   // the note goes away after a few seconds
   useEffect(() => {
     if (!note) return;
@@ -156,7 +165,8 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
     e.preventDefault();
     const button = buttonName(e.button);
     const pt = toPage(e.clientX, e.clientY, rect(), PAGE);
-    if (!button || !pt) return;
+    if (!button || !pt || strayPress(e.detail, closedAt.current, pressedAt.current, Date.now())) return;
+    pressedAt.current = Date.now();
     const h = presses.down(button, pt, clickCount(e.detail), modifiers(e));
     if (controlRef.current === "agent") {
       // take over first, then press; the pill follows the `browser-control` event

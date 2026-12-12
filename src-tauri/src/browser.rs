@@ -200,6 +200,7 @@ impl BrowserState {
         };
         if before != control {
             self.pane.emit("browser-control", json!({"chatId": chat_id, "control": control}));
+            self.pane.dialogs.poke();
         }
         if control == Control::Agent {
             if let (Some(held), Some(tab)) = (self.pane.take_held(chat_id), inner.tabs.get(chat_id)) {

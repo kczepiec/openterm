@@ -46,7 +46,8 @@ fn script(cut: Option<&str>) -> String {
     || ['name', 'id'].some((n) => ['passw', 'pwd', 'passcode'].some((w) => attr(el, n).includes(w)))
     || attr(el, 'autocomplete').split(/\s+/).some((t) => t === 'current-password' || t === 'new-password')
     || !['none', ''].includes(getComputedStyle(el).webkitTextSecurity || '');
-  const at = walk();
+  // a custom element is no reason to stop: what is selected in it is the document's, and checked below
+  const at = walk(true);
   if (!at && get(Document.prototype, 'activeElement').call(document)) return {{}};
   const doc = at ? get(Node.prototype, 'ownerDocument').call(at) : document;
   const root = at ? Node.prototype.getRootNode.call(at) : document;

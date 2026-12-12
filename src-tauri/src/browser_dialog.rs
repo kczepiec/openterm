@@ -13,7 +13,7 @@ use crate::cdp::{Cdp, Event};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tokio::sync::watch;
@@ -22,6 +22,8 @@ use tokio::sync::watch;
 const TEXT_MAX: usize = 10_000;
 /// A dialog that comes this soon after the one before it is the next "in a row".
 const IN_A_ROW: Duration = Duration::from_secs(10);
+/// How many ended dialogs of a chat are kept for the agent.
+const ENDED_MAX: usize = 5;
 /// How long the browser may take to close a dialog.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
 const GONE: &str = "This dialog is already closed.";
@@ -73,12 +75,32 @@ pub enum End {
     PageClosed,
 }
 
-/// The last dialog that ended and that the agent has not been told of.
+/// A dialog that ended and that the agent has not been told of.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ended {
     pub dialog: Waits,
     pub end: End,
-    /// How many there were since the agent was last told, this one among them.
-    pub count: u32,
+}
+
+/// What the agent is told of the dialogs that ended, in their order.
+#[derive(Debug, Default, PartialEq)]
+pub struct Untold {
+    pub ended: Vec<Ended>,
+    /// How many more there were.
+    pub dropped: u32,
+}
+
+impl Untold {
+    /// Keeps the last few. What the user chose matters more than what the page only said, so an alert
+    /// goes before a confirm or prompt.
+    fn push(&mut self, e: Ended) {
+        self.ended.push(e);
+        if self.ended.len() > ENDED_MAX {
+            let i = self.ended.iter().position(|e| e.dialog.kind == "alert").unwrap_or(0);
+            self.ended.remove(i);
+            self.dropped += 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -90,19 +112,19 @@ struct Table {
     /// Buttons and keys to let go of once the tab's dialog is closed.
     later: HashMap<String, Vec<(&'static str, Value)>>,
     // By chat: it outlives the tab.
-    ended: HashMap<String, Ended>,
+    ended: HashMap<String, Untold>,
     next_id: u64,
 }
 
 pub struct Dialogs {
     table: StdMutex<Table>,
-    /// Told of every dialog that opens.
-    opened: watch::Sender<()>,
+    /// Told of every dialog that opens or ends, and of what else ends a wait for one (see `poke`).
+    changed: watch::Sender<()>,
 }
 
 impl Default for Dialogs {
     fn default() -> Self {
-        Dialogs { table: StdMutex::default(), opened: watch::channel(()).0 }
+        Dialogs { table: StdMutex::default(), changed: watch::channel(()).0 }
     }
 }
 
@@ -120,8 +142,7 @@ impl Table {
         let end = d.answer.unwrap_or(End::Unanswered);
         // one that came and went while the user held the browser is not the agent's to read
         if d.of_agent || agent_holds {
-            let count = self.ended.get(&d.chat).map_or(0, |e| e.count) + 1;
-            self.ended.insert(d.chat.clone(), Ended { dialog: Waits { kind: d.kind, text: d.text.clone() }, end, count });
+            self.ended.entry(d.chat.clone()).or_default().push(Ended { dialog: Waits { kind: d.kind, text: d.text.clone() }, end });
         }
         Some(d)
     }
@@ -135,18 +156,33 @@ impl Dialogs {
 
     /// Resolves when a dialog of the tab waits for the user.
     pub async fn wait_open(&self, session: &str) -> Waits {
-        let mut opened = self.opened.subscribe();
+        let mut changed = self.changes();
         loop {
             if let Some(d) = self.waiting(session) {
                 return d;
             }
             // the sender lives as long as `self`
-            let _ = opened.changed().await;
+            let _ = changed.changed().await;
         }
     }
 
-    /// The dialog that ended and that the agent has not been told of yet.
-    pub fn take_ended(&self, chat: &str) -> Option<Ended> {
+    /// Wakes with every change that can end a wait for the user's answer.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// Who holds a chat's browser changed, or the chat is gone: who waits for an answer looks again.
+    pub fn poke(&self) {
+        self.changed.send_replace(());
+    }
+
+    /// The user answered the chat's last dialog by closing the page.
+    pub fn page_closed(&self, chat: &str) -> bool {
+        self.table.lock().unwrap().ended.get(chat).and_then(|u| u.ended.last()).is_some_and(|e| e.end == End::PageClosed)
+    }
+
+    /// The dialogs that ended and that the agent has not been told of yet.
+    pub fn take_ended(&self, chat: &str) -> Option<Untold> {
         self.table.lock().unwrap().ended.remove(chat)
     }
 
@@ -157,6 +193,7 @@ impl Dialogs {
 
     pub fn forget_chat(&self, chat: &str) {
         self.table.lock().unwrap().ended.remove(chat);
+        self.poke();
     }
 }
 
@@ -181,24 +218,43 @@ impl Pane {
             table.open.insert(session.to_string(), d);
             payload
         };
-        self.dialogs.opened.send_replace(());
+        self.dialogs.poke();
         self.emit("browser-dialog", payload);
     }
 
     /// A tab's dialog is closed: buttons and keys that went down before it are let go.
-    pub fn dialog_closed(&self, inner: &StdMutex<Inner>, cdp: &Cdp, session: &str) {
+    pub fn dialog_closed(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, session: &str) {
         let held_by_agent = chat_of(inner, session).is_some_and(|(chat, _)| inner.lock().unwrap().control(&chat) == Control::Agent);
         let (ended, later) = {
             let mut table = self.dialogs.table.lock().unwrap();
-            (table.end(session, held_by_agent), table.later.remove(session))
+            (table.end(session, held_by_agent), table.later.contains_key(session))
         };
-        for (method, params) in later.into_iter().flatten() {
-            drop(cdp.start(method, params, Some(session)));
+        if later {
+            self.let_go_when_free(cdp, session);
         }
         self.tell_closed(ended);
     }
 
+    /// Lets go of what waited for a dialog once the page runs again. The same script may open the next
+    /// dialog at once, and the browser drops what comes to that one: so this first waits for an answer
+    /// only a free page gives, and leaves the rest to the next dialog's end when one is open then.
+    fn let_go_when_free(self: &Arc<Self>, cdp: &Cdp, session: &str) {
+        let free = cdp.start("Runtime.evaluate", json!({"expression": "0"}), Some(session));
+        let (pane, cdp, session) = (self.clone(), cdp.clone(), session.to_string());
+        tokio::spawn(async move {
+            let _ = free.await;
+            let mut table = pane.dialogs.table.lock().unwrap();
+            if table.open.contains_key(&session) {
+                return;
+            }
+            for (method, params) in table.later.remove(&session).into_iter().flatten() {
+                drop(cdp.start(method, params, Some(&session)));
+            }
+        });
+    }
+
     fn tell_closed(&self, ended: Option<Open>) {
+        self.dialogs.poke();
         if let Some(d) = ended {
             self.emit("browser-dialog-closed", json!({"chatId": d.chat, "dialog": d.id}));
         }
@@ -216,10 +272,11 @@ impl Pane {
         self.tell_closed(ended);
     }
 
-    /// Lets go of a button or key in a tab: now, or after the dialog that is open there.
+    /// Lets go of a button or key in a tab: now, or after the dialog that is open there (and after what
+    /// already waits for that).
     pub fn let_go(&self, cdp: &Cdp, session: &str, method: &'static str, params: Value) -> Option<impl Future<Output = Result<Value, String>> + Send + use<>> {
         let mut table = self.dialogs.table.lock().unwrap();
-        if table.open.contains_key(session) {
+        if table.open.contains_key(session) || table.later.contains_key(session) {
             table.later.entry(session.to_string()).or_default().push((method, params));
             return None;
         }
@@ -420,19 +477,20 @@ mod tests {
     async fn the_agent_is_told_how_it_ended_and_nothing_of_a_dialog_between_the_user_and_the_page() {
         let (state, _) = state();
         let (cdp, _) = fake_cdp();
-        let told = || state.pane().dialogs.take_ended("chat").map(|e| (e.dialog.text, e.end, e.count));
+        let told = || state.pane().dialogs.take_ended("chat").map(|u| (u.ended.into_iter().map(|e| (e.dialog.text, e.end)).collect::<Vec<_>>(), u.dropped));
+        let one = |text: &str, end| Some((vec![(text.to_string(), end)], 0));
         for (n, (answer, end)) in [(Answer::Ok(None), End::Ok), (Answer::Cancel, End::Cancel), (Answer::ClosePage, End::PageClosed)].into_iter().enumerate() {
             open(&state, "S1", "confirm", "a");
             answer_with(&state, &cdp, "chat", n as u64 + 1, answer).await.unwrap();
             close(&state, &cdp, "S1");
-            assert_eq!(told(), Some(("a".into(), end, 1)));
+            assert_eq!(told(), one("a", end));
         }
         assert_eq!(told(), None);
         open(&state, "S1", "alert", "b");
         close(&state, &cdp, "S1");
         open(&state, "S1", "alert", "c");
         state.pane().dialog_tab_ended("S1");
-        assert_eq!(told(), Some(("c".into(), End::Unanswered, 2)));
+        assert_eq!(told(), Some((vec![("b".into(), End::Unanswered), ("c".into(), End::Unanswered)], 0)));
         // the user holds the browser: the dialog is theirs, unless it came while the agent held it
         state.set_control("chat", Control::User);
         open(&state, "S1", "alert", "private");
@@ -442,7 +500,48 @@ mod tests {
         open(&state, "S1", "alert", "d");
         state.set_control("chat", Control::User);
         close(&state, &cdp, "S1");
-        assert_eq!(told(), Some(("d".into(), End::Unanswered, 1)));
+        assert_eq!(told(), one("d", End::Unanswered));
+    }
+
+    #[test]
+    fn the_last_few_are_kept_and_an_alert_never_takes_the_place_of_a_choice() {
+        let mut untold = Untold::default();
+        let mut push = |kinds: &str| {
+            for (n, k) in kinds.chars().enumerate() {
+                let kind = if k == 'a' { "alert" } else { "confirm" };
+                untold.push(Ended { dialog: Waits { kind, text: format!("{k}{n}") }, end: End::Cancel });
+            }
+            let kept: Vec<String> = untold.ended.iter().map(|e| e.dialog.text.clone()).collect();
+            (kept.join(" "), untold.dropped)
+        };
+        assert_eq!(push("caaaa"), ("c0 a1 a2 a3 a4".into(), 0));
+        assert_eq!(push("a"), ("c0 a2 a3 a4 a0".into(), 1));
+        assert_eq!(push("cccc"), ("c0 c0 c1 c2 c3".into(), 5));
+        // only choices are left: the page's word goes, and then the oldest choice
+        assert_eq!(push("aa"), ("c0 c0 c1 c2 c3".into(), 7));
+        assert_eq!(push("C"), ("c0 c1 c2 c3 C0".into(), 8));
+    }
+
+    #[tokio::test]
+    async fn a_handoff_tells_of_the_dialog_that_waits_or_was_answered_in_it() {
+        use crate::browser_tools::{Output, with_dialogs};
+        let (state, _) = state();
+        let (cdp, _) = fake_cdp();
+        let done = || match with_dialogs(&state, "chat", Ok(Output::Text("The user is done.".into()))) { Ok(Output::Text(t)) => t, _ => panic!() };
+        open(&state, "S1", "confirm", "Delete?");
+        state.set_control("chat", Control::User);
+        assert_eq!(done(), "The user is done.");
+        // given back with the dialog still open
+        state.set_control("chat", Control::Agent);
+        let text = done();
+        assert!(text.starts_with("The page shows a confirm dialog that waits") && text.ends_with("\nThe user is done."), "{text}");
+        // answered while the user had the browser
+        state.set_control("chat", Control::User);
+        answer_with(&state, &cdp, "chat", 1, Answer::Cancel).await.unwrap();
+        close(&state, &cdp, "S1");
+        state.set_control("chat", Control::Agent);
+        assert_eq!(done(), "The user answered the page's confirm dialog with Cancel. It said: \"Delete?\"\nThe user is done.");
+        assert_eq!(done(), "The user is done.");
     }
 
     #[tokio::test]
@@ -471,10 +570,17 @@ mod tests {
         Down::new(pane, &cdp, "S1", "Never.down", json!({})).forget();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(seen.lock().unwrap().is_empty());
+        // the next dialog opens at once: they wait for its end too
         close(&state, &cdp, "S1");
-        wait_for(&seen, "Input.dispatchKeyEvent", 1).await;
-        let methods: Vec<Value> = seen.lock().unwrap().iter().map(|m| m["method"].clone()).collect();
-        assert_eq!(methods, ["Input.dispatchMouseEvent", "Input.dispatchKeyEvent"]);
+        open(&state, "S1", "alert", "y");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let inputs = || seen.lock().unwrap().iter().map(|m| m["method"].clone()).filter(|m| m != "Runtime.evaluate").collect::<Vec<Value>>();
+        assert!(inputs().is_empty(), "sent into a dialog: {:?}", inputs());
+        close(&state, &cdp, "S1");
+        // what is let go of meanwhile keeps its place
+        drop(Down::new(pane, &cdp, "S1", "Input.last", json!({})));
+        wait_for(&seen, "Input.last", 1).await;
+        assert_eq!(inputs(), ["Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.last"]);
         // with no dialog it goes at once, also when the call was cut short
         drop(Down::new(pane, &cdp, "S1", "Input.dispatchKeyEvent", json!({"type": "keyUp"})));
         wait_for(&seen, "Input.dispatchKeyEvent", 2).await;

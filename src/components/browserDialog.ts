@@ -48,3 +48,9 @@ export function dialogKey(a: { key: string; shiftKey: boolean; repeat: boolean; 
 /** A page chooses when its dialog appears, so a click already on its way (or the second of a double click)
  *  is no answer: the card must have been in view for half a second. */
 export const mouseAnswer = (shownSince: number | null, now: number): boolean => shownSince !== null && now - shownSince >= 500;
+
+/** The card goes with the first click of a double click on it, and the page lies under the hand then. So a
+ *  press right after a dialog closed is not for the page, nor is a second click (`detail`) when the page got
+ *  no first one (`pressedAt`, its last press) since. */
+export const strayPress = (detail: number, closedAt: number | null, pressedAt: number | null, now: number): boolean =>
+  closedAt !== null && (now - closedAt < 300 || (detail > 1 && (pressedAt ?? 0) < closedAt));

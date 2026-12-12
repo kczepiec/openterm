@@ -3,7 +3,7 @@ import { Check, FilePen, Globe, Pencil, Plug, ShieldAlert, ShieldCheck, ShieldQu
 import { useT } from "../i18n";
 import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
 import type { BrowserBox } from "./approvalState";
-import { ASK_TOOL, browserBox, browserHeadline, browserLines, browserVerb, enterAllows, isBrowserTool, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
+import { ASK_TOOL, browserBox, browserHeadline, browserLines, browserVerb, approvalKey, isBrowserTool, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
 import { QuestionBox } from "./QuestionBox";
 import "./ApprovalBox.css";
 
@@ -29,7 +29,7 @@ function Clamp({ className, children }: { className: string; children: string })
   return (
     <>
       <span ref={ref} className={`${className} apv-clamp${all ? " all" : ""}`}>{children}</span>
-      {(more || all) && <button type="button" className="apv-more" aria-expanded={all} onClick={() => setAll(!all)}>{t(all ? "browser.showLess" : "browser.showAll")}</button>}
+      {(more || all) && <button type="button" className="apv-clamp-more" aria-expanded={all} onClick={() => setAll(!all)}>{t(all ? "browser.showLess" : "browser.showAll")}</button>}
     </>
   );
 }
@@ -125,8 +125,11 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
     <div ref={box} className={`apv ${item.risk}`} tabIndex={-1} role="group" aria-label={head.text}
       onKeyDown={(e) => {
         if (mode !== "ask" || waitingSlot) return;
-        if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (enterAllows(item.risk, shownAt, Date.now())) allow(); }
-        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); deny(); }
+        const act = approvalKey({ key: e.key, shiftKey: e.shiftKey, onBox: e.target === e.currentTarget, risk: item.risk, shownAt, now: Date.now() });
+        if (act === "allow") { e.preventDefault(); allow(); }
+        if (act === "deny") { e.preventDefault(); e.stopPropagation(); deny(); }
+        // Enter on the box that does not allow (high risk, too soon) is still not typed into anything
+        else if (e.key === "Enter" && !e.shiftKey && e.target === e.currentTarget) e.preventDefault();
       }}>
       <div className="apv-head">
         <head.Icon size={13} /><span>{head.text}</span>

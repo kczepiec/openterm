@@ -3,12 +3,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // the store lives in agentChat.ts; the backend and its events are replaced by a recorder
 const calls: { cmd: string; args: Record<string, unknown> }[] = [];
 let failDone: string | null = null;
+let tabsReply: unknown[] = [];
 const handlers = new Map<string, (p: unknown) => void>();
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (cmd: string, args: Record<string, unknown> = {}) => {
     calls.push({ cmd, args });
     if (cmd === "browser_handoff_done" && failDone) return Promise.reject(failDone);
-    if (cmd === "browser_tabs") return Promise.resolve([]);
+    if (cmd === "browser_tabs") return Promise.resolve(tabsReply);
     return Promise.resolve(cmd === "agent_workspace" ? "" : null);
   },
 }));
@@ -30,7 +31,7 @@ const done = () => calls.filter((c) => c.cmd === "browser_handoff_done");
 let chatId = "";
 
 beforeEach(async () => {
-  calls.length = 0; failDone = null;
+  calls.length = 0; failDone = null; tabsReply = [];
   const a = store.blankAgent("Ada", "/tmp", "#fff");
   store.saveAgent(a);
   chatId = store.mainThread(a.id);
@@ -110,8 +111,21 @@ describe("the pane opens by itself", () => {
     expect(store.getBrowserUi().attention.has(chatId)).toBe(false);
   });
   it("a tab that is gone while the list loads stays gone", async () => {
-    fire("browser-page", { chatId, url: "https://a.test/", title: "A" });
+    // the list the backend answers still holds the tab; its `browser-gone` arrives before the answer is read
+    tabsReply = [{ chatId, url: "https://a.test/", title: "A", control: "agent" }];
+    store.loadBrowserTabs();
     fire("browser-gone", { chatId });
+    await new Promise((r) => setTimeout(r, 0));
     expect(store.getBrowserUi().tabs.some((t) => t.chatId === chatId)).toBe(false);
+  });
+  it("a chat shown in the drawer or the Browser view gets no mark, and loses the one it had", () => {
+    store.setScreenChat(null);
+    fire("browser-page", { chatId, url: "https://a.test/", title: "A" });
+    expect(store.getBrowserUi().attention.has(chatId)).toBe(true);
+    store.setViewingChat(chatId);
+    expect(store.getBrowserUi().attention.has(chatId)).toBe(false);
+    fire("browser-handoff", { request: "v1", chatId, reason: "x" });
+    expect(store.getBrowserUi().attention.has(chatId)).toBe(false);
+    store.setViewingChat(null);
   });
 });

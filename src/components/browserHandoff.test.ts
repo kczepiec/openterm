@@ -125,3 +125,8 @@ describe("pane width", () => {
     expect(paneWidthAfterKey("a", 500, 1200)).toBeNull();
   });
 });
+
+describe("paneLayout before the row is measured", () => {
+  it("an unmeasured row (width 0) does not cover the thread", () => expect(paneLayout(0, 480).covers).toBe(false));
+  it("a measured narrow row still covers it", () => expect(paneLayout(700, 480).covers).toBe(true));
+});

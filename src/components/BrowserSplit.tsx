@@ -49,7 +49,7 @@ export function BrowserSplit({ chatId, shown, waiting, onClose, children }: {
   widthNow.current = width;
   useEffect(() => { setPaneCovers(covers); }, [covers]);
   // the pane covers the thread: the way in is the pane
-  useEffect(() => { if (shown && covers) pane.current?.focus({ preventScroll: true }); }, [shown, covers]);
+  useEffect(() => { if (shown && covers) pane.current?.focus({ preventScroll: true }); }, [shown, covers, chatId]);
   const close = () => {
     onClose();
     // back to the thread: the message box has the focus again

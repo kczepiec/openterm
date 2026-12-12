@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Bot, User } from "lucide-react";
 import { useT } from "../i18n";
-import { loadBrowserTabs, useAgents, useBrowserUi } from "./agentChat";
+import { loadBrowserTabs, setViewingChat, useAgents, useBrowserUi } from "./agentChat";
 import { tabLabel } from "./browserHandoff";
 import { BrowserPane } from "./BrowserPane";
 import "./AgentsView.css";
@@ -20,6 +20,8 @@ export default function BrowserView({ focus }: { focus?: string | null }) {
   // an agent's tab is shown as asked, listed or not (a handoff needs no tab). One that went away shows the
   // pane's own gone state: never the user's browser, which would start it.
   const shown = sel;
+  // a chat shown here gets no mark
+  useEffect(() => { setViewingChat(shown === "user" ? null : shown); return () => setViewingChat(null); }, [shown]);
 
   return (
     <div className="view ag-view chat bv">

@@ -38,7 +38,7 @@
 .ag-state.running { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .ag-state.running svg { animation: ag-spin 1.1s linear infinite; }
 .ag-state.done { color: var(--green); background: color-mix(in srgb, var(--green) 13%, transparent); }
-.ag-state.waiting { color: #e0b357; background: color-mix(in srgb, #eab308 14%, transparent); }
+.ag-state.waiting { color: var(--warn-text); background: color-mix(in srgb, #eab308 14%, transparent); }
 .ag-state.failed { color: var(--red, #f87171); background: color-mix(in srgb, var(--red, #f87171) 13%, transparent); }
 @keyframes ag-spin { to { transform: rotate(360deg); } }
 
@@ -424,6 +424,9 @@
 .agv-sep:hover::after, .agv-sep:focus-visible::after { background: var(--track); }
 .agv-sep:focus-visible::after { background: color-mix(in srgb, var(--accent) 55%, transparent); }
 .agv-browser { flex: none; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px 14px 14px 2px; box-sizing: border-box; }
+/* covering the thread: the picture shrinks (keeping its ratio) so the bar, the picture and its caption fit; 170px is the room for those */
+.agv-browser.covers { container-type: size; }
+.agv-browser.covers .bp-stage { width: min(100%, calc((100cqh - 170px) * 1.6)); min-width: 240px; max-width: 100%; margin: 0 auto; }
 .agv-browser.covers { position: absolute; inset: 0; z-index: 3; width: auto; padding: 12px 14px; background: var(--bg-popup); }
 .agv-item-lock + .agv-item-lock { margin-left: -2px; }
 .agv-tool-dot { position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }

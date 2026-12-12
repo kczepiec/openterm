@@ -89,8 +89,10 @@ export const PANE_MIN = 360;
 export const THREAD_MIN = 420;
 const KEY_STEP = 24;
 
-/** The pane's width in a row `total` px wide. In a row too narrow for both, the pane covers the thread. */
+/** The pane's width in a row `total` px wide. In a row too narrow for both, the pane covers the thread.
+ *  A row not measured yet (0) covers nothing. */
 export function paneLayout(total: number, wanted: number): { width: number; covers: boolean } {
+  if (total <= 0) return { width: Math.max(PANE_MIN, wanted), covers: false };
   if (total < PANE_MIN + THREAD_MIN) return { width: Math.max(0, total), covers: true };
   return { width: Math.min(total - THREAD_MIN, Math.max(PANE_MIN, wanted)), covers: false };
 }

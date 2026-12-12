@@ -727,12 +727,14 @@ type BrowserUi = {
   screen: string | null;
   /** The pane would cover the thread in the window as it is now. */
   covers: boolean;
+  /** A chat shown elsewhere: a task thread in the drawer, or an agent's tab in the Browser view. */
+  viewing: string | null;
   /** The on-screen chat used the browser while the pane could not open by itself: the Globe button says so. */
   blocked: ReadonlySet<string>;
   /** Chats that used the browser (first page) or asked for a handoff while not on screen: the list says so. */
   attention: ReadonlySet<string>;
 };
-let browserUi: BrowserUi = { handoffs: [], tabs: [], open: new Set(), closed: new Set(), screen: null, covers: false, blocked: new Set(), attention: new Set() };
+let browserUi: BrowserUi = { handoffs: [], tabs: [], open: new Set(), closed: new Set(), screen: null, viewing: null, covers: false, blocked: new Set(), attention: new Set() };
 const browserSubs = new Set<() => void>();
 
 /** `agentsToo`: the change shows in the agents' views too (a waiting handoff, a mark). Nothing here is stored. */
@@ -755,6 +757,12 @@ const without = (set: ReadonlySet<string>, id: string) => { const n = new Set(se
 export function setScreenChat(id: string | null) {
   if (browserUi.screen === id) return;
   setBrowserUi({ screen: id, ...(id && browserUi.attention.has(id) ? { attention: without(browserUi.attention, id) } : {}) }, true);
+}
+
+/** A chat shown in the drawer or the Browser view: it gets no mark, and loses the one it had. */
+export function setViewingChat(id: string | null) {
+  if (browserUi.viewing === id) return;
+  setBrowserUi({ viewing: id, ...(id && browserUi.attention.has(id) ? { attention: without(browserUi.attention, id) } : {}) }, true);
 }
 
 /** The window is too narrow for the pane beside the thread: it would cover it. */
@@ -806,6 +814,8 @@ export function loadBrowserTabs() {
   }, () => {}).finally(() => { if (goneWhileLoading === gone) goneWhileLoading = null; });
 }
 
+const shownNow = (id: string) => browserUi.screen === id || browserUi.viewing === id;
+
 function browserEvents() {
   const on = <T,>(name: string, f: (p: T) => void) => listen<T>(name, ({ payload }) => f(payload));
   const tabs = (e: Parameters<typeof tabsReduce>[1]) => {
@@ -818,7 +828,7 @@ function browserEvents() {
       if (!chats.some((c) => c.id === e.chatId)) { void invoke("browser_handoff_done", { request: e.request, note: null }).catch(() => {}); return; }
       const next = handoffsReduce(browserUi.handoffs, { type: "open", ...e });
       if (next === browserUi.handoffs) return;
-      setBrowserUi({ handoffs: next, ...(browserUi.screen !== e.chatId ? { attention: new Set(browserUi.attention).add(e.chatId) } : {}) }, true);
+      setBrowserUi({ handoffs: next, ...(!shownNow(e.chatId) ? { attention: new Set(browserUi.attention).add(e.chatId) } : {}) }, true);
       // the same call for attention as an approval gets
       if (!document.hasFocus()) {
         const chat = chats.find((c) => c.id === e.chatId);
@@ -833,7 +843,7 @@ function browserEvents() {
     on<{ chatId: string; url: string; title: string }>("browser-page", (e) => {
       const first = !browserUi.tabs.some((t) => t.chatId === e.chatId);
       tabs({ type: "page", ...e });
-      const onScreen = browserUi.screen === e.chatId;
+      const onScreen = shownNow(e.chatId);
       // the agent's first browser use shows its pane, if this is the chat on screen and the pane can sit beside the thread
       if (opensPane({ chatId: e.chatId, screen: browserUi.screen, open: browserUi.open.has(e.chatId), closedByUser: browserUi.closed.has(e.chatId), covers: browserUi.covers })) {
         setBrowserUi({ open: new Set(browserUi.open).add(e.chatId) });

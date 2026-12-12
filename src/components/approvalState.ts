@@ -277,3 +277,11 @@ export function redactForStorage(chats: Chat[]): Chat[] {
 export function enterAllows(risk: string, shownAt: number, now: number): boolean {
   return risk !== "high" && now - shownAt >= 1000;
 }
+
+/** What a key does in an open approval box. Enter acts only on the box itself: a focused button (Deny,
+ *  Show all, the pencil, Always allow) does its own action. Escape denies from anywhere in the box. */
+export function approvalKey(a: { key: string; shiftKey: boolean; onBox: boolean; risk: string; shownAt: number; now: number }): "allow" | "deny" | null {
+  if (a.key === "Escape") return "deny";
+  if (a.key === "Enter" && !a.shiftKey && a.onBox && enterAllows(a.risk, a.shownAt, a.now)) return "allow";
+  return null;
+}

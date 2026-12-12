@@ -3,7 +3,7 @@ import type { Agent, ApprovalItem, Chat } from "./agentChat";
 import { patternLabel, parsePatterns, saveAllows, suggestList } from "./approvalState";
 import { browserBox, browserHeadline, browserLines, redactForStorage, storedApprovalInput, storedAddress, stripQuery } from "./approvalState";
 import agents from "../locales/agents";
-import { pageText, applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
+import { approvalKey, pageText, applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
   ({ role: "approval", request, tool: "Bash", input: { command: "git push" }, risk: "medium", reasons: [], state });
@@ -334,5 +334,26 @@ describe("pageText limit", () => {
     expect(pageText(long)).toHaveLength(300);
     expect(pageText(long, 500)).toBe(long);
     expect(pageText(long + "y", 500)).toHaveLength(500);
+  });
+});
+
+describe("approvalKey", () => {
+  const base = { key: "Enter", shiftKey: false, onBox: true, risk: "low", shownAt: 0, now: 5000 };
+  it("Enter on the box itself allows a low-risk request that has been on screen", () => expect(approvalKey(base)).toBe("allow"));
+  it("Enter on a button inside the box does nothing: the button does its own action", () => {
+    expect(approvalKey({ ...base, onBox: false })).toBeNull();
+  });
+  it("Enter does not allow a high-risk request, or one shown less than a second ago, or with Shift", () => {
+    expect(approvalKey({ ...base, risk: "high" })).toBeNull();
+    expect(approvalKey({ ...base, now: 500 })).toBeNull();
+    expect(approvalKey({ ...base, shiftKey: true })).toBeNull();
+  });
+  it("Escape denies from anywhere in the box", () => {
+    expect(approvalKey({ ...base, key: "Escape" })).toBe("deny");
+    expect(approvalKey({ ...base, key: "Escape", onBox: false })).toBe("deny");
+  });
+  it("Space and other keys do nothing here", () => {
+    expect(approvalKey({ ...base, key: " " })).toBeNull();
+    expect(approvalKey({ ...base, key: " ", onBox: false })).toBeNull();
   });
 });

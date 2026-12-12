@@ -15,7 +15,7 @@
 .apv-more { align-self: flex-start; padding: 0; font-size: 11.5px; color: var(--text-dim); background: none; }
 .apv-more:hover { color: var(--text); }
 .apv-where { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: var(--text-dim); }
-.apv-host { color: #e0b357; }
+.apv-host { color: var(--warn-text); }
 /* the page's own words (element name, address): quoted plain text, in no tone of ours */
 /* a long name wraps (a few lines, then it scrolls): its closing quote is always there to read */
 .apv-target { min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-weight: 400; color: var(--text-soft); }
@@ -26,8 +26,8 @@
 /* three whole lines, never a line cut through; the button shows the rest */
 .apv-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
 .apv-clamp.all { display: inline; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; }
-.apv-more { height: 20px; padding: 0 7px; border-radius: 6px; font-size: 11px; color: var(--text-dim); background: var(--s-sunken); }
-.apv-more:hover { color: var(--text); }
+.apv-clamp-more { height: 20px; padding: 0 7px; border-radius: 6px; font-size: 11px; color: var(--text-dim); background: var(--s-sunken); }
+.apv-clamp-more:hover { color: var(--text); }
 .apv-note { font-size: 12px; color: var(--text-dim); }
 .apv-row { display: flex; align-items: center; gap: 8px; }
 .apv-row .grow { flex: 1; }

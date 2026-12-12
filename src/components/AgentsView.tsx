@@ -9,7 +9,7 @@ import { locale, useT } from "../i18n";
 import { basename } from "../api";
 import { KINDS, useProviders } from "./Providers";
 import { AgentAvatar, ago, MODELS, MODES, Pill, ThreadView } from "./AgentsChat";
-import { autoNoticeShown, dismissAutoNotice, setPane, setScreenChat, subscribeAutoNotice, useBrowserUi } from "./agentChat";
+import { autoNoticeShown, dismissAutoNotice, setPane, setScreenChat, setViewingChat, subscribeAutoNotice, useBrowserUi } from "./agentChat";
 import { BrowserSplit } from "./BrowserSplit";
 import { waitingChats } from "./approvalState";
 import {
@@ -274,6 +274,9 @@ function TasksTab({ agent, chats, isRunning, onOpenBrowser }: ThreadProps & { on
   const tasks = all.filter((c) => !!c.archived === showArchived);
   const thread = all.find((c) => c.id === open);
   const active = all.filter((c) => isRunning(c.id)).length;
+
+  // a task thread shown here gets no browser mark
+  useEffect(() => { setViewingChat(thread?.id ?? null); return () => setViewingChat(null); }, [thread?.id]);
 
   if (thread) return (
     <>

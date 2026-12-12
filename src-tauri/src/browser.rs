@@ -9,16 +9,22 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 
 const NO_BROWSER: &str = "No Chromium browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium to use the OpenTerm browser.";
 const IN_USE: &str = "The browser profile is in use by another OpenTerm or the browser failed to start.";
 const FIRST_REPLY: Duration = Duration::from_secs(10);
+/// How long a new window may stay blank before it is closed. A link that opens a window
+/// reports its address a moment after the window appears.
+const POPUP_WAIT: Duration = Duration::from_secs(5);
+/// The page area every tab is given, in CSS pixels. The scale factor is pinned to 1, so a
+/// screenshot pixel is a CSS pixel and the agent can click what it sees.
+pub const VIEWPORT: (u32, u32) = (1280, 800);
 
 pub struct Installed {
     pub vendor: &'static str,
@@ -72,18 +78,73 @@ struct Inner {
     tabs: HashMap<String, Tab>,
 }
 
-#[derive(Default)]
 pub struct BrowserState {
-    // Never held across an await.
-    inner: StdMutex<Inner>,
+    // Never held across an await. Shared with the event pump.
+    inner: Arc<StdMutex<Inner>>,
     // Serializes starting the browser and creating tabs, so two chats asking at once
     // get one browser and one tab each.
     gate: Mutex<()>,
     // Set when OpenTerm exits: no browser may be started or kept after that.
     closing: AtomicBool,
+    // Every browser event, as the pump sees it. Whoever waits for a page event subscribes
+    // before causing it; events carry their session, so each waiter picks its own tab's.
+    pages: broadcast::Sender<Event>,
+}
+
+impl Default for BrowserState {
+    fn default() -> Self {
+        BrowserState {
+            inner: Arc::default(),
+            gate: Mutex::new(()),
+            closing: AtomicBool::new(false),
+            pages: broadcast::channel(256).0,
+        }
+    }
 }
 
 impl BrowserState {
+    /// A receiver of page events from now on.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.pages.subscribe()
+    }
+
+    pub(crate) fn control(&self, chat_id: &str) -> Option<Control> {
+        self.inner.lock().unwrap().tabs.get(chat_id).map(|t| t.control)
+    }
+
+    /// The target and session of a chat's tab.
+    pub(crate) fn tab_ids(&self, chat_id: &str) -> Option<(String, String)> {
+        self.inner.lock().unwrap().tabs.get(chat_id).map(|t| (t.target.clone(), t.session.clone()))
+    }
+
+    /// Replaces the refs of a chat's tab.
+    pub(crate) fn set_refs(&self, chat_id: &str, refs: HashMap<String, i64>) {
+        if let Some(tab) = self.inner.lock().unwrap().tabs.get_mut(chat_id) {
+            tab.refs = refs;
+        }
+    }
+
+    pub(crate) fn ref_node(&self, chat_id: &str, r: &str) -> Option<i64> {
+        self.inner.lock().unwrap().tabs.get(chat_id)?.refs.get(r).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_tab(&self, chat_id: &str, tab: Tab) {
+        self.inner.lock().unwrap().tabs.insert(chat_id.to_string(), tab);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_control(&self, chat_id: &str, control: Control) {
+        if let Some(tab) = self.inner.lock().unwrap().tabs.get_mut(chat_id) {
+            tab.control = control;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_child(&self) -> Option<Child> {
+        self.inner.lock().unwrap().child.take()
+    }
+
     /// The connection of a browser that is still running.
     fn alive(&self) -> Option<Cdp> {
         let mut inner = self.inner.lock().unwrap();
@@ -99,7 +160,7 @@ impl BrowserState {
 }
 
 /// Kills the browser and everything it started. The browser leads its own process group.
-fn kill(child: &mut Child) {
+pub(crate) fn kill(child: &mut Child) {
     if let Some(pid) = child.id() {
         unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
     }
@@ -107,7 +168,7 @@ fn kill(child: &mut Child) {
 }
 
 /// Kills the browser and waits (bounded) until it is gone, so its profile lock is released.
-async fn kill_and_wait(child: &mut Child) {
+pub(crate) async fn kill_and_wait(child: &mut Child) {
     kill(child);
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 }
@@ -204,21 +265,55 @@ pub async fn spawn(installed: &Installed, profile: &Path) -> Result<Running, Str
 /// Settings every browser gets right after it starts.
 async fn configure(cdp: &Cdp) -> Result<(), String> {
     cdp.call("Browser.setDownloadBehavior", json!({"behavior": "deny"}), None).await?;
-    // Target events let the pump close popups.
+    // Target events let the pump follow popups and notice closed tabs.
     cdp.call("Target.setDiscoverTargets", json!({"discover": true}), None).await?;
     Ok(())
 }
 
+/// What to do with a window opened by one of our tabs, from its current address.
+#[derive(Debug, PartialEq)]
+enum Popup {
+    /// Load the address in the opener's tab.
+    Open,
+    /// The address is not known yet.
+    Wait,
+    /// Not a web address: nothing to show.
+    Close,
+}
+
+fn popup_action(url: &str) -> Popup {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Popup::Open
+    } else if lower.is_empty() || lower == "about:blank" {
+        Popup::Wait
+    } else {
+        Popup::Close
+    }
+}
+
 /// Reacts to browser events until the browser goes away.
-fn pump(cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>) {
+fn pump(state: &BrowserState, cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>) {
+    let inner = state.inner.clone();
+    let pages = state.pages.clone();
     tokio::spawn(async move {
+        // Windows of ours that have not shown an address yet: window target -> opener target.
+        let mut waiting: HashMap<String, String> = HashMap::new();
         while let Some(event) = events.recv().await {
-            handle(&cdp, event);
+            let _ = pages.send(event.clone());
+            handle(&cdp, &inner, &mut waiting, event);
         }
     });
 }
 
-fn handle(cdp: &Cdp, event: Event) {
+fn close_target(cdp: &Cdp, target: String) {
+    let cdp = cdp.clone();
+    tokio::spawn(async move {
+        let _ = cdp.call("Target.closeTarget", json!({"targetId": target}), None).await;
+    });
+}
+
+fn handle(cdp: &Cdp, inner: &StdMutex<Inner>, waiting: &mut HashMap<String, String>, event: Event) {
     match event.method.as_str() {
         // Pages never wait on a dialog: it is dismissed.
         "Page.javascriptDialogOpening" => {
@@ -227,16 +322,65 @@ fn handle(cdp: &Cdp, event: Event) {
                 let _ = cdp.call("Page.handleJavaScriptDialog", json!({"accept": false}), event.session.as_deref()).await;
             });
         }
-        // A page opened by another page was not created by us and nobody manages it.
-        "Target.targetCreated" => {
+        "Target.targetCreated" | "Target.targetInfoChanged" => {
             let info = &event.params["targetInfo"];
-            if info["type"] == "page" && info["openerId"].as_str().is_some_and(|s| !s.is_empty()) {
-                if let Some(id) = info["targetId"].as_str().map(String::from) {
-                    let cdp = cdp.clone();
+            let (Some("page"), Some(id)) = (info["type"].as_str(), info["targetId"].as_str()) else { return };
+            let url = info["url"].as_str().unwrap_or("");
+            let opener = if event.method == "Target.targetCreated" {
+                match info["openerId"].as_str() {
+                    Some(o) if !o.is_empty() => o.to_string(),
+                    _ => return,
+                }
+            } else {
+                match waiting.get(id) {
+                    Some(o) => o.clone(),
+                    None => return,
+                }
+            };
+            // A window opened by one of our tabs shows its page in that tab. Any other window
+            // was not created by us and nobody manages it.
+            let session = inner.lock().unwrap().tabs.values().find(|t| t.target == opener).map(|t| t.session.clone());
+            let Some(session) = session else {
+                waiting.remove(id);
+                close_target(cdp, id.to_string());
+                return;
+            };
+            match popup_action(url) {
+                Popup::Open => {
+                    waiting.remove(id);
+                    let (cdp, id, url) = (cdp.clone(), id.to_string(), url.to_string());
                     tokio::spawn(async move {
+                        let _ = cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await;
                         let _ = cdp.call("Target.closeTarget", json!({"targetId": id}), None).await;
                     });
                 }
+                Popup::Wait => {
+                    // Only the first sighting starts the timer.
+                    if waiting.insert(id.to_string(), opener).is_none() {
+                        let (cdp, id) = (cdp.clone(), id.to_string());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(POPUP_WAIT).await;
+                            let _ = cdp.call("Target.closeTarget", json!({"targetId": id}), None).await;
+                        });
+                    }
+                }
+                Popup::Close => {
+                    waiting.remove(id);
+                    close_target(cdp, id.to_string());
+                }
+            }
+        }
+        // A tab that was closed or crashed is forgotten, so the next request makes a new one.
+        "Target.targetDestroyed" | "Target.targetCrashed" => {
+            let Some(id) = event.params["targetId"].as_str() else { return };
+            waiting.remove(id);
+            let removed = {
+                let mut inner = inner.lock().unwrap();
+                let chat = inner.tabs.iter().find(|(_, t)| t.target == id).map(|(c, _)| c.clone());
+                chat.and_then(|c| inner.tabs.remove(&c)).is_some()
+            };
+            if removed && event.method == "Target.targetCrashed" {
+                close_target(cdp, id.to_string());
             }
         }
         // File choosers are intercepted and never answered, so no file is picked.
@@ -247,7 +391,7 @@ fn handle(cdp: &Cdp, event: Event) {
 /// Returns the running browser, replacing it when there is none or it died or lost its
 /// pipe. The old process is killed and gone before the new one starts, because it holds the
 /// profile lock. Call with the gate held.
-async fn restart(state: &BrowserState, installed: &Installed, profile: &Path) -> Result<Cdp, String> {
+pub(crate) async fn restart(state: &BrowserState, installed: &Installed, profile: &Path) -> Result<Cdp, String> {
     if let Some(cdp) = state.alive() {
         return Ok(cdp);
     }
@@ -269,7 +413,7 @@ async fn restart(state: &BrowserState, installed: &Installed, profile: &Path) ->
         kill_and_wait(&mut running.child).await;
         return Err(e);
     }
-    pump(running.cdp.clone(), running.events);
+    pump(state, running.cdp.clone(), running.events);
     let mut inner = state.inner.lock().unwrap();
     if state.closing.load(Ordering::SeqCst) {
         drop(inner);
@@ -313,6 +457,9 @@ async fn attach(cdp: &Cdp, target: &str) -> Result<String, String> {
     let attached: Value = cdp.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await?;
     let session = attached["sessionId"].as_str().ok_or("no session id")?.to_string();
     cdp.call("Page.enable", json!({}), Some(&session)).await?;
+    // A fixed page area at scale factor 1, so screenshot pixels and click points agree.
+    let metrics = json!({"width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false});
+    cdp.call("Emulation.setDeviceMetricsOverride", metrics, Some(&session)).await?;
     cdp.call("Page.setInterceptFileChooserDialog", json!({"enabled": true}), Some(&session)).await?;
     Ok(session)
 }
@@ -320,10 +467,26 @@ async fn attach(cdp: &Cdp, target: &str) -> Result<String, String> {
 /// The tab of a chat, created on first use, and the session to drive it with.
 pub async fn tab(app: &AppHandle, chat_id: &str) -> Result<(Cdp, String), String> {
     let state = app.state::<BrowserState>();
+    // A tab of a running browser is returned without the gate, so a slow start of another
+    // chat's tab does not hold this one back.
+    if let Some(found) = existing_tab(&state, chat_id) {
+        return Ok(found);
+    }
     let _gate = state.gate.lock().await;
     let cdp = start_locked(app, &state).await?;
-    if let Some(tab) = state.inner.lock().unwrap().tabs.get(chat_id) {
-        return Ok((cdp, tab.session.clone()));
+    tab_on(&state, cdp, chat_id).await
+}
+
+fn existing_tab(state: &BrowserState, chat_id: &str) -> Option<(Cdp, String)> {
+    let cdp = state.alive()?;
+    let session = state.inner.lock().unwrap().tabs.get(chat_id)?.session.clone();
+    Some((cdp, session))
+}
+
+/// The chat's tab on a running browser, created when missing. Call with the gate held.
+pub(crate) async fn tab_on(state: &BrowserState, cdp: Cdp, chat_id: &str) -> Result<(Cdp, String), String> {
+    if let Some(session) = state.inner.lock().unwrap().tabs.get(chat_id).map(|t| t.session.clone()) {
+        return Ok((cdp, session));
     }
     let tab = open_tab(&cdp).await?;
     let session = tab.session.clone();
@@ -413,7 +576,7 @@ mod tests {
         std::fs::create_dir_all(&profile).unwrap();
         let mut running = spawn(&installed, &profile).await.unwrap();
         configure(&running.cdp).await.unwrap();
-        pump(running.cdp.clone(), running.events);
+        pump(&BrowserState::default(), running.cdp.clone(), running.events);
         let cdp = running.cdp.clone();
 
         let tab = open_tab(&cdp).await.unwrap();
@@ -423,7 +586,7 @@ mod tests {
         // A popup is closed, our own tab stays.
         cdp.call("Runtime.evaluate", json!({"expression": "window.open('about:blank'); 0", "userGesture": true}), Some(&tab.session)).await.unwrap();
         let mut ours_only = false;
-        for _ in 0..40 {
+        for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let targets = cdp.call("Target.getTargets", json!({}), None).await.unwrap();
             let popups = targets["targetInfos"].as_array().unwrap().iter().filter(|t| t["type"] == "page" && t["openerId"].as_str().is_some_and(|s| !s.is_empty())).count();
@@ -516,5 +679,37 @@ mod tests {
         assert!(restart(&state, &installed, &profile).await.is_err());
         assert!(state.inner.lock().unwrap().child.is_none());
         let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn popup_action_by_address() {
+        assert_eq!(popup_action("https://a.com/x"), Popup::Open);
+        assert_eq!(popup_action("HTTP://a.com"), Popup::Open);
+        assert_eq!(popup_action(""), Popup::Wait);
+        assert_eq!(popup_action("about:blank"), Popup::Wait);
+        for other in ["file:///etc/passwd", "chrome://settings", "javascript:alert(1)", "data:text/html,x", "blob:https://a.com/x"] {
+            assert_eq!(popup_action(other), Popup::Close, "{other}");
+        }
+    }
+
+    fn event(method: &str, params: Value) -> Event {
+        Event { method: method.into(), params, session: None }
+    }
+
+    #[tokio::test]
+    async fn closed_and_crashed_tabs_leave_the_map() {
+        let state = BrowserState::default();
+        let (a, b) = tokio::io::duplex(64);
+        drop(b);
+        let (r, w) = tokio::io::split(a);
+        let (cdp, _events) = Cdp::new(w, r);
+        let mut waiting = HashMap::new();
+        for method in ["Target.targetDestroyed", "Target.targetCrashed"] {
+            state.add_tab("chat", fake_tab());
+            state.add_tab("other", Tab { target: "t2".into(), ..fake_tab() });
+            handle(&cdp, &state.inner, &mut waiting, event(method, json!({"targetId": "t"})));
+            assert!(state.tab_ids("chat").is_none(), "{method}");
+            assert!(state.tab_ids("other").is_some(), "{method}");
+        }
     }
 }

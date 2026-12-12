@@ -1,7 +1,9 @@
 mod cdp;
-// Nothing calls the browser module until Task 4 wires the agent tools; Task 4 removes this allow.
+// Nothing calls the browser modules until Task 4 wires the agent tools; Task 4 removes these allows.
 #[allow(dead_code)]
 mod browser;
+#[allow(dead_code)]
+mod browser_tools;
 mod agent_tasks;
 mod skills;
 mod agent_mcp;

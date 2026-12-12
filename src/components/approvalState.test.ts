@@ -338,16 +338,17 @@ describe("pageText limit", () => {
 });
 
 describe("approvalKey", () => {
-  const base = { key: "Enter", shiftKey: false, onBox: true, risk: "low", shownAt: 0, now: 5000 };
-  it("Enter on the box itself allows a low-risk request that has been on screen", () => expect(approvalKey(base)).toBe("allow"));
+  const base = { key: "Enter", shiftKey: false, repeat: false, onBox: true, risk: "low", visibleSince: 0 as number | null, now: 5000 };
+  it("Enter on the box itself allows a low-risk request that has been visible for a second", () => expect(approvalKey(base)).toBe("allow"));
   it("Enter on a button inside the box does nothing: the button does its own action", () => {
     expect(approvalKey({ ...base, onBox: false })).toBeNull();
   });
-  it("Enter does not allow a high-risk request, or one shown less than a second ago, or with Shift", () => {
+  it("Enter does not allow a high-risk request, one visible less than a second, or with Shift", () => {
     expect(approvalKey({ ...base, risk: "high" })).toBeNull();
     expect(approvalKey({ ...base, now: 500 })).toBeNull();
     expect(approvalKey({ ...base, shiftKey: true })).toBeNull();
   });
+  it("a held Enter (auto-repeat) does nothing", () => expect(approvalKey({ ...base, repeat: true })).toBeNull());
   it("Escape denies from anywhere in the box", () => {
     expect(approvalKey({ ...base, key: "Escape" })).toBe("deny");
     expect(approvalKey({ ...base, key: "Escape", onBox: false })).toBe("deny");
@@ -355,5 +356,9 @@ describe("approvalKey", () => {
   it("Space and other keys do nothing here", () => {
     expect(approvalKey({ ...base, key: " " })).toBeNull();
     expect(approvalKey({ ...base, key: " ", onBox: false })).toBeNull();
+  });
+  it("a box that is not visible (visibleSince null) answers to no key, Escape included", () => {
+    expect(approvalKey({ ...base, visibleSince: null })).toBeNull();
+    expect(approvalKey({ ...base, visibleSince: null, key: "Escape" })).toBeNull();
   });
 });

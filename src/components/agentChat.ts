@@ -847,7 +847,7 @@ function browserEvents() {
       // the agent's first browser use shows its pane, if this is the chat on screen and the pane can sit beside the thread
       if (opensPane({ chatId: e.chatId, screen: browserUi.screen, open: browserUi.open.has(e.chatId), closedByUser: browserUi.closed.has(e.chatId), covers: browserUi.covers })) {
         setBrowserUi({ open: new Set(browserUi.open).add(e.chatId) });
-      } else if (first && onScreen && browserUi.covers && !browserUi.open.has(e.chatId) && !browserUi.closed.has(e.chatId)) {
+      } else if (first && browserUi.screen === e.chatId && browserUi.covers && !browserUi.open.has(e.chatId) && !browserUi.closed.has(e.chatId)) {
         setBrowserUi({ blocked: new Set(browserUi.blocked).add(e.chatId) });
       } else if (first && !onScreen) {
         // a chat that is not on screen: only a mark in the list

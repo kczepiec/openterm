@@ -222,7 +222,7 @@ export default function AgentsView({ projects, onOpenTerminal, onOpenProviders, 
                 <button className="icon-btn sm ghost" title={t("agents.close")} aria-label={t("agents.close")} onClick={() => setTab(null)}><X size={15} /></button>
               </header>
               <div className="agv-drawer-body">
-                {shown === "tasks" && <TasksTab agent={agent} chats={chats} isRunning={isRunning} onOpenBrowser={onOpenBrowser} />}
+                {shown === "tasks" && <TasksTab agent={agent} chats={chats} isRunning={isRunning} onOpenBrowser={onOpenBrowser} drawerOpen={!!tab} />}
                 {shown === "routines" && <RoutinesTab agent={agent} />}
                 {shown === "memory" && <MemoryTab key={agent.id} agent={agent} />}
                 {shown === "connectors" && <ConnectorsTab agent={agent} agents={agents} />}
@@ -262,7 +262,7 @@ function ChatTab({ agent, chats, isRunning, onOpenBrowser }: ThreadProps & { onO
   } />;
 }
 
-function TasksTab({ agent, chats, isRunning, onOpenBrowser }: ThreadProps & { onOpenBrowser: (chatId: string) => void }) {
+function TasksTab({ agent, chats, isRunning, onOpenBrowser, drawerOpen }: ThreadProps & { onOpenBrowser: (chatId: string) => void; drawerOpen: boolean }) {
   const t = useT();
   const [text, setText] = useState("");
   const [open, setOpen] = useState<string | null>(null);
@@ -275,8 +275,8 @@ function TasksTab({ agent, chats, isRunning, onOpenBrowser }: ThreadProps & { on
   const thread = all.find((c) => c.id === open);
   const active = all.filter((c) => isRunning(c.id)).length;
 
-  // a task thread shown here gets no browser mark
-  useEffect(() => { setViewingChat(thread?.id ?? null); return () => setViewingChat(null); }, [thread?.id]);
+  // a task thread shown here gets no browser mark: shown means the drawer is open (a closed one keeps its content mounted)
+  useEffect(() => { setViewingChat(drawerOpen ? thread?.id ?? null : null); return () => setViewingChat(null); }, [thread?.id, drawerOpen]);
 
   if (thread) return (
     <>

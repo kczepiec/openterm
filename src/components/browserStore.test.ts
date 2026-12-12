@@ -102,6 +102,22 @@ describe("the pane opens by itself", () => {
     fire("browser-page", { chatId, url: "https://a.test/3", title: "A" });
     expect(store.getBrowserUi().open.has(chatId)).toBe(false);
   });
+  it("a task thread whose drawer is closed (viewing cleared) gets the mark again", () => {
+    store.setScreenChat(null);
+    store.setViewingChat(chatId);
+    store.setViewingChat(null);
+    fire("browser-page", { chatId, url: "https://a.test/", title: "A" });
+    expect(store.getBrowserUi().attention.has(chatId)).toBe(true);
+  });
+  it("the Globe's blocked mark is for the chat on screen, not for one shown in the drawer or the Browser view", () => {
+    store.setScreenChat(null);
+    store.setPaneCovers(true);
+    store.setViewingChat(chatId);
+    fire("browser-page", { chatId, url: "https://a.test/", title: "A" });
+    expect(store.getBrowserUi().blocked.has(chatId)).toBe(false);
+    store.setViewingChat(null);
+    store.setPaneCovers(false);
+  });
   it("another chat only gets the mark, cleared when it is shown", () => {
     store.setScreenChat(null);
     fire("browser-page", { chatId, url: "https://a.test/", title: "A" });

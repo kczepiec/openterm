@@ -4,6 +4,7 @@ import { useT } from "../i18n";
 import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
 import type { BrowserBox } from "./approvalState";
 import { ASK_TOOL, browserBox, browserHeadline, browserLines, browserVerb, approvalKey, isBrowserTool, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
+import { boxShown } from "./boxVisible";
 import { QuestionBox } from "./QuestionBox";
 import "./ApprovalBox.css";
 
@@ -93,12 +94,35 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
   const page = isBrowserTool(item.tool) ? browserBox(item.tool, item.browser) : null;
   const head = title(item, t, page);
 
-  const [shownAt] = useState(() => Date.now());
-  // never pull focus out of a field the user is typing in
+  // when the box became visible (null: it is not); the second before Enter allows counts from here
+  const visibleSince = useRef<number | null>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const look = () => {
+      const now = box.current ? boxShown(box.current) : false;
+      if (now && visibleSince.current === null) visibleSince.current = Date.now();
+      if (!now) visibleSince.current = null;
+      setVisible(now);
+    };
+    look();
+    const i = window.setInterval(look, 200);
+    return () => window.clearInterval(i);
+  }, [open]);
+  // the box takes the focus when it becomes visible, never out of a field the user is typing in
   useEffect(() => {
     const busy = document.activeElement?.matches("input, textarea, [contenteditable=true]");
-    if (open && !busy) box.current?.focus({ preventScroll: true });
-  }, [open]);
+    if (open && visible && !busy) box.current?.focus({ preventScroll: true });
+  }, [open, visible]);
+  // leaving the reason or edit field: back to the box, with a fresh second
+  const back = useRef(false);
+  useEffect(() => {
+    if (mode !== "ask") { back.current = true; return; }
+    if (!back.current) return;
+    back.current = false;
+    if (visibleSince.current !== null) visibleSince.current = Date.now();
+    box.current?.focus({ preventScroll: true });
+  }, [mode]);
 
   if (!open) {
     const done = {
@@ -125,7 +149,11 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
     <div ref={box} className={`apv ${item.risk}`} tabIndex={-1} role="group" aria-label={head.text}
       onKeyDown={(e) => {
         if (mode !== "ask" || waitingSlot) return;
-        const act = approvalKey({ key: e.key, shiftKey: e.shiftKey, onBox: e.target === e.currentTarget, risk: item.risk, shownAt, now: Date.now() });
+        // looked at now, not at the last poll: a box that was covered a moment ago starts a fresh second
+        const shown = box.current ? boxShown(box.current) : false;
+        if (shown && visibleSince.current === null) visibleSince.current = Date.now();
+        if (!shown) visibleSince.current = null;
+        const act = approvalKey({ key: e.key, shiftKey: e.shiftKey, repeat: e.repeat, onBox: e.target === e.currentTarget, risk: item.risk, visibleSince: visibleSince.current, now: Date.now() });
         if (act === "allow") { e.preventDefault(); allow(); }
         if (act === "deny") { e.preventDefault(); e.stopPropagation(); deny(); }
         // Enter on the box that does not allow (high risk, too soon) is still not typed into anything
@@ -155,14 +183,14 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
         : mode === "always" ? (
           <div className="apv-row">
             <input className="apv-input mono" value={pattern} spellCheck={false} autoFocus onChange={(e) => setPattern(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && editedOk) always(edited); if (e.key === "Escape") { e.stopPropagation(); setMode("ask"); } }} />
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.repeat && editedOk) always(edited); if (e.key === "Escape") { e.stopPropagation(); setMode("ask"); } }} />
             <button className="btn sm ghost" onClick={() => setMode("ask")}>{t("agents.apvBack")}</button>
             <button className="btn sm primary" disabled={!editedOk} onClick={() => always(edited)}>{t("agents.apvSave")}</button>
           </div>
         ) : mode === "deny" ? (
           <div className="apv-row">
             <input className="apv-input" value={reason} placeholder={t("agents.apvReasonPh")} autoFocus onChange={(e) => setReason(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter") deny(); if (e.key === "Escape") { e.stopPropagation(); setMode("ask"); } }} />
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.repeat) deny(); if (e.key === "Escape") { e.stopPropagation(); setMode("ask"); } }} />
             <button className="btn sm ghost" onClick={() => setMode("ask")}>{t("agents.apvBack")}</button>
             <button className="btn sm danger" onClick={deny}>{t("agents.apvDeny")}</button>
           </div>

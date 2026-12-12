@@ -91,7 +91,7 @@ export function BrowserSplit({ chatId, shown, waiting, onClose, children }: {
               aria-valuemin={PANE_MIN} aria-valuemax={Math.max(PANE_MIN, total - SEP - THREAD_MIN)} aria-valuenow={Math.round(width)}
               onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerCancel} onKeyDown={onKeyDown} />
           )}
-          <aside ref={pane} tabIndex={-1} className={`agv-browser${covers ? " covers" : ""}`} style={covers ? undefined : { width }} aria-label={t("browser.title")}>
+          <aside ref={pane} tabIndex={-1} className={`agv-browser${covers ? " covers" : ""}${covers && waiting ? " waits" : ""}`} style={covers ? undefined : { width }} aria-label={t("browser.title")}>
             {covers && waiting && <button className="bs-wait" onClick={close}><ArrowLeft size={13} />{t("browser.waitingForYou")}</button>}
             <BrowserPane chatId={chatId} onClose={close} />
           </aside>

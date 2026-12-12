@@ -278,10 +278,12 @@ export function enterAllows(risk: string, shownAt: number, now: number): boolean
   return risk !== "high" && now - shownAt >= 1000;
 }
 
-/** What a key does in an open approval box. Enter acts only on the box itself: a focused button (Deny,
- *  Show all, the pencil, Always allow) does its own action. Escape denies from anywhere in the box. */
-export function approvalKey(a: { key: string; shiftKey: boolean; onBox: boolean; risk: string; shownAt: number; now: number }): "allow" | "deny" | null {
+/** What a key does in an open approval box. Nothing acts while the box is not visible (`visibleSince` is
+ *  null: see boxVisible.ts). Enter acts only on the box itself (a focused button does its own action), not
+ *  when held down, and only once the box has been visible for a second. Escape denies from anywhere in it. */
+export function approvalKey(a: { key: string; shiftKey: boolean; repeat: boolean; onBox: boolean; risk: string; visibleSince: number | null; now: number }): "allow" | "deny" | null {
+  if (a.visibleSince === null) return null;
   if (a.key === "Escape") return "deny";
-  if (a.key === "Enter" && !a.shiftKey && a.onBox && enterAllows(a.risk, a.shownAt, a.now)) return "allow";
+  if (a.key === "Enter" && !a.shiftKey && !a.repeat && a.onBox && enterAllows(a.risk, a.visibleSince, a.now)) return "allow";
   return null;
 }

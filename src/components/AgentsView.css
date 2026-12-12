@@ -424,9 +424,10 @@
 .agv-sep:hover::after, .agv-sep:focus-visible::after { background: var(--track); }
 .agv-sep:focus-visible::after { background: color-mix(in srgb, var(--accent) 55%, transparent); }
 .agv-browser { flex: none; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px 14px 14px 2px; box-sizing: border-box; }
-/* covering the thread: the picture shrinks (keeping its ratio) so the bar, the picture and its caption fit; 170px is the room for those */
+/* covering the thread: the picture shrinks (keeping its ratio) so the bar, the picture and its caption fit; 130px is the room for those, 170px with the waiting line */
 .agv-browser.covers { container-type: size; }
-.agv-browser.covers .bp-stage { width: min(100%, calc((100cqh - 170px) * 1.6)); min-width: 240px; max-width: 100%; margin: 0 auto; }
+.agv-browser.covers .bp-stage { width: min(100%, calc((100cqh - 130px) * 1.6)); min-width: 240px; max-width: 100%; margin: 0 auto; }
+.agv-browser.covers.waits .bp-stage { width: min(100%, calc((100cqh - 170px) * 1.6)); }
 .agv-browser.covers { position: absolute; inset: 0; z-index: 3; width: auto; padding: 12px 14px; background: var(--bg-popup); }
 .agv-item-lock + .agv-item-lock { margin-left: -2px; }
 .agv-tool-dot { position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }

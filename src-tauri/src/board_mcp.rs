@@ -1500,7 +1500,7 @@ mod tests {
     #[test]
     fn a_grant_holds_what_the_page_was_when_the_user_was_asked() {
         let (input, t0) = (json!({ "ref": "e1" }), Instant::now());
-        let b = Binding { loader_id: "L1".into(), node: Some(7), label: None };
+        let b = Binding { loader_id: "L1".into(), node: Some(7), label: None, control: None };
         let mut g = vec![];
         add_grant(&mut g, "t", CLICK, &input, Some(b.clone()), t0);
         assert_eq!(take_grant(&mut g, "t", CLICK, &input, t0), Some(Approval::Bound(b)));
@@ -1544,7 +1544,7 @@ mod tests {
         add_grant(&mut g, "t", "mcp__openterm_board__browser_navigate", &decoy, None, t0);
         assert!(browser_gate(&on, "browser_navigate", &mut g, "t", &decoy).unwrap_err().contains("text"));
         // the grant's page goes with the call
-        let b = Binding { loader_id: "L1".into(), node: Some(7), label: None };
+        let b = Binding { loader_id: "L1".into(), node: Some(7), label: None, control: None };
         add_grant(&mut g, "t", CLICK, &input, Some(b.clone()), t0);
         assert_eq!(browser_gate(&on, "browser_click", &mut g, "t", &input), Ok(("click", Approval::Bound(b))));
         assert!(browser_gate(&on, "browser_click", &mut g, "t", &input).is_err());

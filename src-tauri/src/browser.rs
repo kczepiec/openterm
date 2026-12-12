@@ -1,8 +1,9 @@
 //! The built-in browser: an installed Chromium-family browser run headless and driven over
 //! `--remote-debugging-pipe`. One browser process serves every chat; each chat gets one tab.
 
+use crate::browser_pane::{Pane, Release, USER_CHAT};
 use crate::cdp::{Cdp, Event};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
@@ -25,6 +26,8 @@ const POPUP_WAIT: Duration = Duration::from_secs(5);
 /// The page area every tab is given, in CSS pixels. The scale factor is pinned to 1, so a
 /// screenshot pixel is a CSS pixel and the agent can click what it sees.
 pub const VIEWPORT: (u32, u32) = (1280, 800);
+/// The folder under the app data folder that holds the browser's profiles, one per vendor.
+pub const PROFILE_DIR: &str = "browser-profile";
 
 pub struct Installed {
     pub vendor: &'static str,
@@ -58,7 +61,8 @@ pub fn launch_args(profile: &Path) -> Vec<String> {
     ]
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Control {
     Agent,
     User,
@@ -71,10 +75,10 @@ pub struct Tab {
 }
 
 #[derive(Default)]
-struct Inner {
-    child: Option<Child>,
-    cdp: Option<Cdp>,
-    tabs: HashMap<String, Tab>,
+pub(crate) struct Inner {
+    pub(crate) child: Option<Child>,
+    pub(crate) cdp: Option<Cdp>,
+    pub(crate) tabs: HashMap<String, Tab>,
     // Who holds each chat's browser. Kept per chat, not per tab, so a tab that is made again
     // after a crash, a restart or cleared data stays with whoever held it. Missing means the
     // agent; only the user's hold is stored.
@@ -83,15 +87,17 @@ struct Inner {
 
 pub struct BrowserState {
     // Never held across an await. Shared with the event pump.
-    inner: Arc<StdMutex<Inner>>,
+    pub(crate) inner: Arc<StdMutex<Inner>>,
     // Serializes starting the browser and creating tabs, so two chats asking at once
     // get one browser and one tab each.
-    gate: Mutex<()>,
+    pub(crate) gate: Mutex<()>,
     // Set when OpenTerm exits: no browser may be started or kept after that.
     closing: AtomicBool,
     // Every browser event, as the pump sees it. Whoever waits for a page event subscribes
     // before causing it; events carry their session, so each waiter picks its own tab's.
     pages: broadcast::Sender<Event>,
+    // What the pane shows: watchers, the live picture, the user's held buttons, the events it gets.
+    pane: Arc<Pane>,
 }
 
 impl Default for BrowserState {
@@ -101,6 +107,7 @@ impl Default for BrowserState {
             gate: Mutex::new(()),
             closing: AtomicBool::new(false),
             pages: broadcast::channel(256).0,
+            pane: Arc::default(),
         }
     }
 }
@@ -111,17 +118,47 @@ impl BrowserState {
         self.pages.subscribe()
     }
 
-    /// Who holds the chat's browser; the agent unless the user took it.
+    pub(crate) fn pane(&self) -> &Arc<Pane> {
+        &self.pane
+    }
+
+    /// Where the pane's events go: the page, in the app; a list, in a test.
+    pub(crate) fn set_sink(&self, sink: crate::browser_pane::Sink) {
+        self.pane.set_sink(sink);
+    }
+
+    /// Who holds the chat's browser; the agent unless the user took it. The user's own tab is
+    /// always the user's.
     pub(crate) fn control(&self, chat_id: &str) -> Control {
+        if chat_id == USER_CHAT {
+            return Control::User;
+        }
         self.inner.lock().unwrap().controls.get(chat_id).copied().unwrap_or(Control::Agent)
     }
 
+    /// Changes who holds the chat's browser and tells the page. Mouse buttons the user still
+    /// holds are let go when the agent takes over, so a drag cannot stay stuck.
     pub(crate) fn set_control(&self, chat_id: &str, control: Control) {
-        let mut inner = self.inner.lock().unwrap();
-        match control {
-            Control::User => inner.controls.insert(chat_id.to_string(), control),
-            Control::Agent => inner.controls.remove(chat_id),
+        if chat_id == USER_CHAT {
+            return;
+        }
+        let (before, session) = {
+            let mut inner = self.inner.lock().unwrap();
+            let before = inner.controls.get(chat_id).copied().unwrap_or(Control::Agent);
+            match control {
+                Control::User => inner.controls.insert(chat_id.to_string(), control),
+                Control::Agent => inner.controls.remove(chat_id),
+            };
+            (before, inner.tabs.get(chat_id).map(|t| t.session.clone()))
         };
+        if control == Control::Agent {
+            if let (Some(held), Some(session)) = (self.pane.take_held(chat_id), session) {
+                self.pane.queue_release(Release { session, buttons: held.buttons, x: held.x, y: held.y });
+            }
+        }
+        if before != control {
+            self.pane.emit("browser-control", json!({"chatId": chat_id, "control": control}));
+        }
     }
 
     /// The target and session of a chat's tab.
@@ -180,7 +217,6 @@ pub(crate) async fn kill_and_wait(child: &mut Child) {
 
 /// Hands the chat's browser to the agent or the user. It outlives the tab: a new tab of the
 /// chat starts with the same holder.
-#[allow(dead_code)]
 pub fn set_control(app: &AppHandle, chat_id: &str, control: Control) {
     app.state::<BrowserState>().set_control(chat_id, control);
 }
@@ -308,12 +344,24 @@ fn popup_action(url: &str) -> Popup {
 fn pump(state: &BrowserState, cdp: Cdp, mut events: mpsc::UnboundedReceiver<Event>) {
     let inner = state.inner.clone();
     let pages = state.pages.clone();
+    let pane = state.pane.clone();
     tokio::spawn(async move {
         // Windows of ours that have not shown an address yet: window target -> opener target.
         let mut waiting: HashMap<String, String> = HashMap::new();
-        while let Some(event) = events.recv().await {
-            let _ = pages.send(event.clone());
-            handle(&cdp, &inner, &mut waiting, event);
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    let Some(event) = event else { break };
+                    // Pictures are many and big, and nobody waits for one.
+                    if event.method != "Page.screencastFrame" {
+                        let _ = pages.send(event.clone());
+                    }
+                    // Before `handle`, which forgets a closed tab this still has to name.
+                    pane.route(&inner, &cdp, &event);
+                    handle(&cdp, &inner, &mut waiting, event);
+                }
+                _ = pane.wake() => pane.flush_releases(&cdp),
+            }
         }
     });
 }
@@ -418,16 +466,17 @@ pub(crate) async fn restart(state: &BrowserState, installed: &Installed, profile
     if let Some(cdp) = state.alive() {
         return Ok(cdp);
     }
-    let old = {
+    let (old, gone) = {
         let mut inner = state.inner.lock().unwrap();
         inner.cdp = None;
         // Tabs of the old browser are gone with it.
-        inner.tabs.clear();
-        inner.child.take()
+        let gone: Vec<String> = inner.tabs.drain().map(|(chat, _)| chat).collect();
+        (inner.child.take(), gone)
     };
     if let Some(mut old) = old {
         kill_and_wait(&mut old).await;
     }
+    state.pane.gone(gone);
     if state.closing.load(Ordering::SeqCst) {
         return Err("OpenTerm is closing.".into());
     }
@@ -448,13 +497,18 @@ pub(crate) async fn restart(state: &BrowserState, installed: &Installed, profile
     Ok(running.cdp)
 }
 
+/// The folder of all the browser's profiles.
+pub fn profile_root(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join(PROFILE_DIR))
+}
+
 async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, String> {
     if let Some(cdp) = state.alive() {
         return Ok(cdp);
     }
     let home = dirs::home_dir().unwrap_or_default();
     let installed = find_browser(&home, |p| p.exists()).ok_or(NO_BROWSER)?;
-    let profile = app.path().app_data_dir().map_err(|e| e.to_string())?.join("browser-profile").join(installed.vendor);
+    let profile = profile_root(app)?.join(installed.vendor);
     std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
     restart(state, &installed, &profile).await
 }
@@ -504,7 +558,7 @@ pub async fn tab(app: &AppHandle, chat_id: &str) -> Result<(Cdp, String), String
     tab_on(&state, cdp, chat_id).await
 }
 
-fn existing_tab(state: &BrowserState, chat_id: &str) -> Option<(Cdp, String)> {
+pub(crate) fn existing_tab(state: &BrowserState, chat_id: &str) -> Option<(Cdp, String)> {
     let cdp = state.alive()?;
     let session = state.inner.lock().unwrap().tabs.get(chat_id)?.session.clone();
     Some((cdp, session))
@@ -526,6 +580,7 @@ pub(crate) async fn tab_on(state: &BrowserState, cdp: Cdp, chat_id: &str) -> Res
         }
         return Err("The browser tab closed while it was being opened. Try again.".into());
     }
+    crate::browser_pane::tab_created(state, &cdp, chat_id, &session).await;
     Ok((cdp, session))
 }
 

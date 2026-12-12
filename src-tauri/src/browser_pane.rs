@@ -1,0 +1,1325 @@
+//! The browser pane's side of the browser: the live picture, the user's own mouse and keyboard,
+//! who holds the browser, and the commands the page calls. The user's keystrokes go from
+//! `browser_input` straight to the browser and nowhere else: not to a log, not into an error,
+//! not to disk. So `UserInput` has no `Debug`, and every error here is fixed text.
+
+use crate::browser::{self, BrowserState, Control, Inner, VIEWPORT};
+use crate::browser_tools::check_url;
+use crate::cdp::{Cdp, Event};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager};
+use tokio::sync::Notify;
+
+/// The chat id of the user's own tab (the full-size view): always in the user's hands, and no
+/// agent may use it.
+pub const USER_CHAT: &str = "user";
+
+/// At most about 15 pictures a second: the next one is only asked for this long after the last.
+const FRAME_GAP: Duration = Duration::from_millis(66);
+/// Longest text one `Text` input may carry, in characters.
+const TEXT_MAX: usize = 10_000;
+/// Longest `key`, `code` and key `text`, in characters.
+const KEY_MAX: usize = 64;
+const KEY_TEXT_MAX: usize = 32;
+/// Largest wheel step on one axis.
+const WHEEL_MAX: f64 = 10_000.0;
+const NOT_YOURS: &str = "The agent holds the browser. Take it over first.";
+const NO_PAGE: &str = "No browser page is open.";
+const BAD_INPUT: &str = "That input is not valid.";
+const NOT_TAKEN: &str = "The browser did not take the input.";
+
+const ALT: u32 = 1;
+const CTRL: u32 = 2;
+const META: u32 = 4;
+const SHIFT: u32 = 8;
+
+/// Where events for the page go.
+pub type Sink = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+/// Buttons of the user's mouse that are down, and where the pointer last was.
+pub struct Held {
+    pub buttons: Vec<&'static str>,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Buttons to let go of in a tab: the user held them when the agent took over.
+pub struct Release {
+    pub session: String,
+    pub buttons: Vec<&'static str>,
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct Pane {
+    sink: StdMutex<Sink>,
+    // Who watches each chat's picture. Kept per chat, not per tab: it survives a replaced tab.
+    watchers: StdMutex<HashMap<String, u32>>,
+    // When each tab's next picture may be acknowledged.
+    next_ack: StdMutex<HashMap<String, Instant>>,
+    held: StdMutex<HashMap<String, Held>>,
+    releases: StdMutex<Vec<Release>>,
+    wake: Notify,
+}
+
+impl Default for Pane {
+    fn default() -> Self {
+        Pane {
+            sink: StdMutex::new(Arc::new(|_, _| {})),
+            watchers: StdMutex::default(),
+            next_ack: StdMutex::default(),
+            held: StdMutex::default(),
+            releases: StdMutex::default(),
+            wake: Notify::new(),
+        }
+    }
+}
+
+impl Pane {
+    pub fn set_sink(&self, sink: Sink) {
+        *self.sink.lock().unwrap() = sink;
+    }
+
+    pub fn emit(&self, name: &str, payload: Value) {
+        let sink = self.sink.lock().unwrap().clone();
+        sink(name, payload);
+    }
+
+    /// Tells the page these chats lost their tab.
+    pub fn gone(&self, chats: Vec<String>) {
+        for chat in chats {
+            self.emit("browser-gone", json!({"chatId": chat}));
+        }
+    }
+
+    pub fn watch_add(&self, chat: &str) -> u32 {
+        let mut w = self.watchers.lock().unwrap();
+        let n = w.entry(chat.to_string()).or_insert(0);
+        *n += 1;
+        *n
+    }
+
+    /// One watcher fewer, never below none.
+    pub fn watch_remove(&self, chat: &str) -> u32 {
+        let mut w = self.watchers.lock().unwrap();
+        let n = w.get(chat).copied().unwrap_or(0).saturating_sub(1);
+        if n == 0 {
+            w.remove(chat);
+        } else {
+            w.insert(chat.to_string(), n);
+        }
+        n
+    }
+
+    pub fn watching(&self, chat: &str) -> bool {
+        self.watchers.lock().unwrap().contains_key(chat)
+    }
+
+    /// How long to wait before acknowledging a picture of this tab, so that no more than about
+    /// 15 are asked for in a second. The browser sends the next one only after the ack.
+    pub fn ack_delay(&self, session: &str, now: Instant) -> Duration {
+        let mut next = self.next_ack.lock().unwrap();
+        let slot = match next.get(session) {
+            Some(&at) if at > now => at,
+            _ => now,
+        };
+        next.insert(session.to_string(), slot + FRAME_GAP);
+        slot - now
+    }
+
+    /// Notes what a mouse event did to the buttons the user holds.
+    pub fn track_mouse(&self, chat: &str, kind: &str, button: &str, x: f64, y: f64) {
+        let name: &'static str = match button {
+            "left" => "left",
+            "middle" => "middle",
+            "right" => "right",
+            _ => "",
+        };
+        let mut held = self.held.lock().unwrap();
+        match kind {
+            "mousePressed" if !name.is_empty() => {
+                let h = held.entry(chat.to_string()).or_insert(Held { buttons: vec![], x, y });
+                if !h.buttons.contains(&name) {
+                    h.buttons.push(name);
+                }
+                (h.x, h.y) = (x, y);
+            }
+            "mouseReleased" => {
+                if let Some(h) = held.get_mut(chat) {
+                    h.buttons.retain(|b| *b != name);
+                    (h.x, h.y) = (x, y);
+                    if h.buttons.is_empty() {
+                        held.remove(chat);
+                    }
+                }
+            }
+            _ => {
+                if let Some(h) = held.get_mut(chat) {
+                    (h.x, h.y) = (x, y);
+                }
+            }
+        }
+    }
+
+    pub fn take_held(&self, chat: &str) -> Option<Held> {
+        self.held.lock().unwrap().remove(chat)
+    }
+
+    pub fn queue_release(&self, release: Release) {
+        self.releases.lock().unwrap().push(release);
+        self.wake.notify_one();
+    }
+
+    pub fn take_releases(&self) -> Vec<Release> {
+        std::mem::take(&mut *self.releases.lock().unwrap())
+    }
+
+    /// Resolves when a release was queued.
+    pub async fn wake(&self) {
+        self.wake.notified().await;
+    }
+
+    /// Lets go of every queued button, in the tab it was held in.
+    pub fn flush_releases(&self, cdp: &Cdp) {
+        for r in self.take_releases() {
+            for button in r.buttons {
+                let (cdp, session) = (cdp.clone(), r.session.clone());
+                let params = json!({"type": "mouseReleased", "x": r.x, "y": r.y, "button": button, "buttons": 0, "clickCount": 1});
+                tokio::spawn(async move {
+                    let _ = cdp.call("Input.dispatchMouseEvent", params, Some(&session)).await;
+                });
+            }
+        }
+    }
+
+    /// Acts on a browser event for the pane: pictures, page changes, tabs that went away. Called
+    /// before the pump forgets a closed tab.
+    pub fn route(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event) {
+        match event.method.as_str() {
+            "Page.screencastFrame" => self.frame(inner, cdp, event),
+            "Page.frameNavigated" if event.params["frame"]["parentId"].is_null() => self.page_changed(inner, cdp, event),
+            "Page.loadEventFired" => self.page_changed(inner, cdp, event),
+            "Target.targetDestroyed" | "Target.targetCrashed" => {
+                let Some(id) = event.params["targetId"].as_str() else { return };
+                let found = inner.lock().unwrap().tabs.iter().find(|(_, t)| t.target == id).map(|(c, t)| (c.clone(), t.session.clone()));
+                if let Some((chat, session)) = found {
+                    self.next_ack.lock().unwrap().remove(&session);
+                    self.held.lock().unwrap().remove(&chat);
+                    self.gone(vec![chat]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn frame(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event) {
+        let Some(session) = event.session.clone() else { return };
+        let chat = chat_of(inner, &session).map(|(chat, _)| chat);
+        if let Some(chat) = chat.filter(|c| self.watching(c)) {
+            let meta = &event.params["metadata"];
+            self.emit("browser-frame", json!({"chatId": chat, "data": event.params["data"], "width": meta["deviceWidth"], "height": meta["deviceHeight"]}));
+        }
+        // Always acknowledged, also when nobody watches any more: the browser sends no
+        // further picture before it is. Late, so the pictures come at a steady pace.
+        let delay = self.ack_delay(&session, Instant::now());
+        let (cdp, ack) = (cdp.clone(), event.params["sessionId"].clone());
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let _ = cdp.call("Page.screencastFrameAck", json!({"sessionId": ack}), Some(&session)).await;
+        });
+    }
+
+    fn page_changed(self: &Arc<Self>, inner: &StdMutex<Inner>, cdp: &Cdp, event: &Event) {
+        let Some((chat, target)) = event.session.as_deref().and_then(|s| chat_of(inner, s)) else { return };
+        let (pane, cdp) = (self.clone(), cdp.clone());
+        tokio::spawn(async move {
+            let Ok(info) = cdp.call("Target.getTargetInfo", json!({"targetId": target}), None).await else { return };
+            let info = &info["targetInfo"];
+            pane.emit("browser-page", json!({"chatId": chat, "url": info["url"].as_str().unwrap_or(""), "title": info["title"].as_str().unwrap_or("")}));
+        });
+    }
+}
+
+/// The chat and target of a tab, by its session.
+fn chat_of(inner: &StdMutex<Inner>, session: &str) -> Option<(String, String)> {
+    inner.lock().unwrap().tabs.iter().find(|(_, t)| t.session == session).map(|(c, t)| (c.clone(), t.target.clone()))
+}
+
+/// The user's mouse and keyboard, as the page sends them. No `Debug`: a derived one would
+/// print the keystrokes.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UserInput {
+    Mouse {
+        #[serde(rename = "type")]
+        type_: String,
+        x: f64,
+        y: f64,
+        button: String,
+        click_count: u32,
+        modifiers: u32,
+    },
+    Wheel { x: f64, y: f64, dx: f64, dy: f64 },
+    Key {
+        #[serde(rename = "type")]
+        type_: String,
+        key: String,
+        code: String,
+        text: Option<String>,
+        modifiers: u32,
+    },
+    Text { text: String },
+}
+
+/// Reads an input. The error is fixed text: serde's own would quote what was typed.
+pub fn parse_input(v: Value) -> Result<UserInput, String> {
+    serde_json::from_value(v).map_err(|_| BAD_INPUT.to_string())
+}
+
+/// Whether the user's input may reach the page: only while the user holds the browser.
+pub fn input_allowed(control: Control) -> bool {
+    control == Control::User
+}
+
+fn point(v: f64, size: u32) -> Result<f64, String> {
+    if v.is_finite() { Ok(v.clamp(0.0, f64::from(size - 1))) } else { Err(BAD_INPUT.into()) }
+}
+
+fn button_bit(button: &str) -> Option<u32> {
+    match button {
+        "left" => Some(1),
+        "right" => Some(2),
+        "middle" => Some(4),
+        "none" => Some(0),
+        _ => None,
+    }
+}
+
+/// The editing commands macOS gives a shortcut. A headless browser has no menu that does it,
+/// so the key event carries them. Shift+Meta+Z is redo; a letter alone types.
+pub fn editing_commands(key: &str, modifiers: u32) -> Vec<&'static str> {
+    let shift = modifiers & SHIFT != 0;
+    let select = |plain: &'static str, extend: &'static str| vec![if shift { extend } else { plain }];
+    match (modifiers & (ALT | CTRL | META), key.to_ascii_lowercase().as_str()) {
+        (META, "a") if !shift => vec!["selectAll"],
+        (META, "z") => vec![if shift { "redo" } else { "undo" }],
+        (META, "arrowleft") => select("moveToBeginningOfLine", "moveToBeginningOfLineAndModifySelection"),
+        (META, "arrowright") => select("moveToEndOfLine", "moveToEndOfLineAndModifySelection"),
+        (META, "arrowup") => select("moveToBeginningOfDocument", "moveToBeginningOfDocumentAndModifySelection"),
+        (META, "arrowdown") => select("moveToEndOfDocument", "moveToEndOfDocumentAndModifySelection"),
+        (ALT, "arrowleft") => select("moveWordLeft", "moveWordLeftAndModifySelection"),
+        (ALT, "arrowright") => select("moveWordRight", "moveWordRightAndModifySelection"),
+        _ => vec![],
+    }
+}
+
+/// The legacy key code of a key; 0 when it has none.
+fn virtual_key(key: &str) -> u32 {
+    if key == " " { 32 } else { crate::browser_tools::virtual_key(key) }
+}
+
+/// Checks one input and turns it into the browser command that carries it; none for empty text.
+/// Coordinates are clamped into the page, and nothing in an error repeats the input.
+pub fn plan(input: &UserInput) -> Result<Option<(&'static str, Value)>, String> {
+    match input {
+        UserInput::Mouse { type_, x, y, button, click_count, modifiers } => {
+            let kind = ["mouseMoved", "mousePressed", "mouseReleased"].into_iter().find(|k| k == type_).ok_or(BAD_INPUT)?;
+            let bit = button_bit(button).ok_or(BAD_INPUT)?;
+            let moved = kind == "mouseMoved";
+            if !(moved && *click_count <= 3 || (1..=3).contains(click_count)) {
+                return Err(BAD_INPUT.into());
+            }
+            let buttons = if kind == "mouseReleased" { 0 } else { bit };
+            let params = json!({
+                "type": kind, "x": point(*x, VIEWPORT.0)?, "y": point(*y, VIEWPORT.1)?, "button": button,
+                "clickCount": if moved { 0 } else { *click_count }, "modifiers": modifiers & 15, "buttons": buttons,
+            });
+            Ok(Some(("Input.dispatchMouseEvent", params)))
+        }
+        UserInput::Wheel { x, y, dx, dy } => {
+            if !dx.is_finite() || !dy.is_finite() {
+                return Err(BAD_INPUT.into());
+            }
+            let params = json!({"type": "mouseWheel", "x": point(*x, VIEWPORT.0)?, "y": point(*y, VIEWPORT.1)?, "deltaX": dx.clamp(-WHEEL_MAX, WHEEL_MAX), "deltaY": dy.clamp(-WHEEL_MAX, WHEEL_MAX)});
+            Ok(Some(("Input.dispatchMouseEvent", params)))
+        }
+        UserInput::Key { type_, key, code, text, modifiers } => {
+            let down = match type_.as_str() {
+                "keyDown" => true,
+                "keyUp" => false,
+                _ => return Err(BAD_INPUT.into()),
+            };
+            let long = |s: &str, max: usize| s.chars().count() > max;
+            if key.is_empty() || long(key, KEY_MAX) || long(code, KEY_MAX) || text.as_deref().is_some_and(|t| long(t, KEY_TEXT_MAX)) {
+                return Err(BAD_INPUT.into());
+            }
+            let modifiers = modifiers & 15;
+            let mut params = json!({"type": "keyUp", "modifiers": modifiers, "key": key, "code": code, "windowsVirtualKeyCode": virtual_key(key)});
+            if down {
+                // A shortcut types nothing; Enter types a carriage return, whatever the page said.
+                let typed = match text.as_deref() {
+                    _ if key == "Enter" => Some("\r"),
+                    Some(t) if modifiers & (CTRL | META) == 0 && !t.is_empty() && !t.chars().any(char::is_control) => Some(t),
+                    _ => None,
+                };
+                params["type"] = json!(if typed.is_some() { "keyDown" } else { "rawKeyDown" });
+                if let Some(t) = typed {
+                    params["text"] = json!(t);
+                }
+                let commands = editing_commands(key, modifiers);
+                if !commands.is_empty() {
+                    params["commands"] = json!(commands);
+                }
+            }
+            Ok(Some(("Input.dispatchKeyEvent", params)))
+        }
+        UserInput::Text { text } => {
+            if text.chars().count() > TEXT_MAX {
+                return Err(BAD_INPUT.into());
+            }
+            Ok((!text.is_empty()).then(|| ("Input.insertText", json!({"text": text}))))
+        }
+    }
+}
+
+/// Sends the user's input to the chat's tab, only while the user holds the browser.
+pub async fn input_with(state: &BrowserState, cdp: &Cdp, chat: &str, input: UserInput) -> Result<(), String> {
+    if !input_allowed(state.control(chat)) {
+        return Err(NOT_YOURS.into());
+    }
+    let (_, session) = state.tab_ids(chat).ok_or(NO_PAGE)?;
+    let Some((method, params)) = plan(&input)? else { return Ok(()) };
+    // The error of the browser is not passed on: it could quote the input.
+    cdp.call(method, params.clone(), Some(&session)).await.map_err(|_| NOT_TAKEN.to_string())?;
+    if let UserInput::Mouse { type_, button, .. } = &input {
+        let pane = state.pane();
+        pane.track_mouse(chat, type_, button, params["x"].as_f64().unwrap_or(0.0), params["y"].as_f64().unwrap_or(0.0));
+        // The agent took over while the event was on its way: nothing is left held.
+        if !input_allowed(state.control(chat)) {
+            if let Some(held) = pane.take_held(chat) {
+                pane.queue_release(Release { session, buttons: held.buttons, x: held.x, y: held.y });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn start_screencast(cdp: &Cdp, session: &str) {
+    let params = json!({"format": "jpeg", "quality": 70, "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1, "everyNthFrame": 1});
+    let _ = cdp.call("Page.startScreencast", params, Some(session)).await;
+}
+
+/// A tab was made for a chat: the page learns of it, and the picture starts if someone watches.
+pub async fn tab_created(state: &BrowserState, cdp: &Cdp, chat: &str, session: &str) {
+    state.pane().emit("browser-page", json!({"chatId": chat, "url": "about:blank", "title": ""}));
+    if state.pane().watching(chat) {
+        start_screencast(cdp, session).await;
+    }
+}
+
+/// One more watcher of the chat's picture, or one fewer. The picture runs while anyone watches.
+pub async fn watch_with(state: &BrowserState, cdp: &Cdp, chat: &str, on: bool) {
+    let pane = state.pane();
+    let now = if on { pane.watch_add(chat) } else { pane.watch_remove(chat) };
+    let Some((_, session)) = state.tab_ids(chat) else { return };
+    if on && now == 1 {
+        start_screencast(cdp, &session).await;
+    } else if !on && now == 0 {
+        let _ = cdp.call("Page.stopScreencast", json!({}), Some(&session)).await;
+    }
+}
+
+/// What the user asks of the page's history and address.
+pub enum Go {
+    Back,
+    Forward,
+    Reload,
+    Url(String),
+}
+
+pub fn go_command(action: &str, url: Option<&str>) -> Result<Go, String> {
+    match action {
+        "back" => Ok(Go::Back),
+        "forward" => Ok(Go::Forward),
+        "reload" => Ok(Go::Reload),
+        "url" => Ok(Go::Url(check_url(url.ok_or("Give a web address to open.")?)?)),
+        _ => Err("Unknown browser action.".into()),
+    }
+}
+
+pub async fn go_with(state: &BrowserState, cdp: &Cdp, chat: &str, go: Go) -> Result<(), String> {
+    if !input_allowed(state.control(chat)) {
+        return Err(NOT_YOURS.into());
+    }
+    let (_, session) = state.tab_ids(chat).ok_or(NO_PAGE)?;
+    let call = |method: &'static str, params: Value| cdp.call(method, params, Some(&session));
+    match go {
+        Go::Reload => {
+            call("Page.reload", json!({})).await?;
+        }
+        Go::Url(url) => {
+            let reply = call("Page.navigate", json!({"url": url})).await?;
+            if let Some(error) = reply["errorText"].as_str() {
+                return Err(format!("Could not load {url}: {error}"));
+            }
+        }
+        Go::Back | Go::Forward => {
+            let history = call("Page.getNavigationHistory", json!({})).await?;
+            let entries = history["entries"].as_array().cloned().unwrap_or_default();
+            let at = history["currentIndex"].as_i64().unwrap_or(-1);
+            let to = if matches!(go, Go::Back) { at - 1 } else { at + 1 };
+            let entry = usize::try_from(to).ok().and_then(|i| entries.get(i)).and_then(|e| e["id"].as_i64());
+            let id = entry.ok_or(if matches!(go, Go::Back) { "No page to go back to." } else { "No page to go forward to." })?;
+            call("Page.navigateToHistoryEntry", json!({"entryId": id})).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the browser's profile folder. A link in its place is removed itself, never followed.
+fn remove_profile(root: &Path) -> Result<(), String> {
+    let result = match root.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(root),
+        Ok(_) => std::fs::remove_file(root),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    result.map_err(|e| format!("Could not delete the browser data: {e}"))
+}
+
+/// Stops the browser, deletes its profile folder `root` and forgets every tab. Who holds which
+/// chat stays; each chat is told its tab is gone.
+pub async fn clear_data_with(state: &BrowserState, root: &Path) -> Result<(), String> {
+    let _gate = state.gate.lock().await;
+    let (child, chats) = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.cdp = None;
+        let chats: Vec<String> = inner.tabs.drain().map(|(chat, _)| chat).collect();
+        (inner.child.take(), chats)
+    };
+    if let Some(mut child) = child {
+        browser::kill_and_wait(&mut child).await;
+    }
+    let result = remove_profile(root);
+    state.pane().gone(chats);
+    result
+}
+
+/// Changes who holds a chat's browser, as the page asks. The user's own tab never changes hands.
+pub fn set_control_checked(state: &BrowserState, chat: &str, control: Control) -> Result<(), String> {
+    if chat == USER_CHAT {
+        return Err("The user's own browser always stays with the user.".into());
+    }
+    state.set_control(chat, control);
+    Ok(())
+}
+
+/// The vendor of the browser that would be used.
+pub fn vendor_of(home: &Path, exists: impl Fn(&Path) -> bool) -> Option<String> {
+    browser::find_browser(home, exists).map(|i| i.vendor.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabInfo {
+    pub url: String,
+    pub title: String,
+    pub control: Control,
+    pub width: u32,
+    pub height: u32,
+}
+
+async fn tab_info(state: &BrowserState, cdp: &Cdp, chat: &str) -> Result<TabInfo, String> {
+    let (target, _) = state.tab_ids(chat).ok_or(NO_PAGE)?;
+    let info = cdp.call("Target.getTargetInfo", json!({"targetId": target}), None).await?;
+    let text = |k: &str| info["targetInfo"][k].as_str().unwrap_or("").to_string();
+    Ok(TabInfo { url: text("url"), title: text("title"), control: state.control(chat), width: VIEWPORT.0, height: VIEWPORT.1 })
+}
+
+/// The chat's tab and the connection to its browser, when it is open. Makes neither.
+fn open_tab(state: &BrowserState, chat: &str) -> Result<(Cdp, String), String> {
+    browser::existing_tab(state, chat).ok_or_else(|| NO_PAGE.to_string())
+}
+
+/// Starts the browser and the chat's tab, and returns the tab's state. The user's own tab is
+/// `chat_id` "user".
+#[tauri::command]
+pub async fn browser_open(app: AppHandle, chat_id: String) -> Result<TabInfo, String> {
+    let (cdp, _) = browser::tab(&app, &chat_id).await?;
+    tab_info(&app.state::<BrowserState>(), &cdp, &chat_id).await
+}
+
+/// One more watcher (`on`) of the chat's picture, or one fewer.
+#[tauri::command]
+pub async fn browser_watch(app: AppHandle, chat_id: String, on: bool) -> Result<(), String> {
+    let state = app.state::<BrowserState>();
+    match open_tab(&state, &chat_id) {
+        Ok((cdp, _)) => watch_with(&state, &cdp, &chat_id, on).await,
+        // No tab yet: the count is kept, and the picture starts with the tab.
+        Err(_) => {
+            if on { state.pane().watch_add(&chat_id) } else { state.pane().watch_remove(&chat_id) };
+        }
+    }
+    Ok(())
+}
+
+/// The user's mouse or keyboard. The input is taken as raw JSON, so that a malformed one
+/// cannot come back in an error.
+#[tauri::command]
+pub async fn browser_input(app: AppHandle, chat_id: String, input: Value) -> Result<(), String> {
+    let input = parse_input(input)?;
+    let state = app.state::<BrowserState>();
+    let (cdp, _) = open_tab(&state, &chat_id)?;
+    input_with(&state, &cdp, &chat_id, input).await
+}
+
+/// Gives the chat's browser to the user or back to the agent. Giving it back also ends the
+/// agent's wait for the user, if it is in one: the user is done.
+#[tauri::command]
+pub fn browser_control(app: AppHandle, chat_id: String, control: Control) -> Result<(), String> {
+    if chat_id == USER_CHAT {
+        return set_control_checked(&app.state::<BrowserState>(), &chat_id, control);
+    }
+    if control == Control::Agent {
+        crate::board_mcp::finish_chat_handoffs(&app, &chat_id);
+    }
+    browser::set_control(&app, &chat_id, control);
+    Ok(())
+}
+
+/// Back, forward, reload or a new address, for the user only.
+#[tauri::command]
+pub async fn browser_go(app: AppHandle, chat_id: String, action: String, url: Option<String>) -> Result<(), String> {
+    let go = go_command(&action, url.as_deref())?;
+    let state = app.state::<BrowserState>();
+    let (cdp, _) = open_tab(&state, &chat_id)?;
+    go_with(&state, &cdp, &chat_id, go).await
+}
+
+/// Stops the browser and deletes everything it saved: cookies, logins, history.
+#[tauri::command]
+pub async fn browser_clear_data(app: AppHandle) -> Result<(), String> {
+    clear_data_with(&app.state::<BrowserState>(), &browser::profile_root(&app)?).await
+}
+
+/// The vendor of the browser that would be used, without starting anything.
+#[tauri::command]
+pub fn browser_info() -> Option<String> {
+    vendor_of(&dirs::home_dir().unwrap_or_default(), |p| p.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::{BrowserState, Control, Tab};
+    use crate::cdp::{Cdp, Event};
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn mouse(kind: &str, x: f64, y: f64, button: &str, click_count: u32) -> UserInput {
+        UserInput::Mouse { type_: kind.into(), x, y, button: button.into(), click_count, modifiers: 0 }
+    }
+
+    fn key(kind: &str, key: &str, code: &str, text: Option<&str>, modifiers: u32) -> UserInput {
+        UserInput::Key { type_: kind.into(), key: key.into(), code: code.into(), text: text.map(String::from), modifiers }
+    }
+
+    type Events = Arc<StdMutex<Vec<(String, Value)>>>;
+
+    /// Makes the state's events collectable.
+    fn collect(state: &BrowserState) -> Events {
+        let events = Events::default();
+        let sink = events.clone();
+        state.set_sink(Arc::new(move |name, payload| sink.lock().unwrap().push((name.to_string(), payload))));
+        events
+    }
+
+    fn named(events: &Events, name: &str) -> Vec<Value> {
+        events.lock().unwrap().iter().filter(|(n, _)| n == name).map(|(_, v)| v.clone()).collect()
+    }
+
+    fn tab(target: &str, session: &str) -> Tab {
+        Tab { target: target.into(), session: session.into(), refs: HashMap::new() }
+    }
+
+    /// A browser that records every request and answers it with a page address and title.
+    fn fake_cdp() -> (Cdp, Arc<StdMutex<Vec<Value>>>) {
+        let (client_w, mut browser_r) = tokio::io::duplex(1 << 20);
+        let (mut browser_w, client_r) = tokio::io::duplex(1 << 20);
+        let (cdp, _events) = Cdp::new(client_w, client_r);
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            while let Ok(b) = browser_r.read_u8().await {
+                if b != 0 {
+                    buf.push(b);
+                    continue;
+                }
+                let msg: Value = serde_json::from_slice(&buf).unwrap();
+                buf.clear();
+                let reply = json!({"id": msg["id"], "result": {"targetInfo": {"url": "https://example.com/", "title": "Example"}}});
+                log.lock().unwrap().push(msg);
+                let _ = browser_w.write_all(&crate::cdp::frame(&reply)).await;
+            }
+        });
+        (cdp, seen)
+    }
+
+    async fn wait_for(seen: &Arc<StdMutex<Vec<Value>>>, method: &str, count: usize) -> Vec<Value> {
+        for _ in 0..200 {
+            let found: Vec<Value> = seen.lock().unwrap().iter().filter(|m| m["method"] == method).cloned().collect();
+            if found.len() >= count {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{method} was not sent {count} times");
+    }
+
+    fn frame_event(session: &str) -> Event {
+        Event {
+            method: "Page.screencastFrame".into(),
+            params: json!({"data": "AAAA", "metadata": {"deviceWidth": 1280, "deviceHeight": 800}, "sessionId": 7}),
+            session: Some(session.into()),
+        }
+    }
+
+    // --- pure helpers ---
+
+    #[test]
+    fn user_input_refused_for_agent_control() {
+        assert!(!input_allowed(Control::Agent));
+        assert!(input_allowed(Control::User));
+    }
+
+    #[test]
+    fn user_input_deserializes() {
+        let v = json!({"kind":"mouse","type":"mousePressed","x":1,"y":2,"button":"left","clickCount":1,"modifiers":0});
+        let Ok(UserInput::Mouse { type_, x, y, button, click_count, modifiers }) = parse_input(v) else { panic!("not a mouse input") };
+        assert_eq!((type_.as_str(), x, y, button.as_str(), click_count, modifiers), ("mousePressed", 1.0, 2.0, "left", 1, 0));
+        let v = json!({"kind":"wheel","x":1,"y":2,"dx":3,"dy":-4});
+        assert!(matches!(parse_input(v), Ok(UserInput::Wheel { dx, dy, .. }) if dx == 3.0 && dy == -4.0));
+        let v = json!({"kind":"key","type":"keyDown","key":"a","code":"KeyA","text":"a","modifiers":0});
+        assert!(matches!(parse_input(v), Ok(UserInput::Key { .. })));
+        let v = json!({"kind":"key","type":"keyUp","key":"a","code":"KeyA","modifiers":0});
+        assert!(matches!(parse_input(v), Ok(UserInput::Key { text: None, .. })));
+        assert!(matches!(parse_input(json!({"kind":"text","text":"hi"})), Ok(UserInput::Text { .. })));
+    }
+
+    #[test]
+    fn a_malformed_input_error_never_repeats_what_was_typed() {
+        for bad in [
+            json!({"kind":"key","type":"keyDown","key":"hunter2secret","code":5,"modifiers":0}),
+            json!({"kind":"hunter2secret"}),
+            json!({"kind":"text","text":["hunter2secret"]}),
+            json!({"kind":"mouse","type":"mousePressed","x":"hunter2secret","y":1,"button":"left","clickCount":1,"modifiers":0}),
+            json!("hunter2secret"),
+        ] {
+            let Err(e) = parse_input(bad) else { panic!("accepted") };
+            assert!(!e.contains("hunter2secret"), "{e}");
+        }
+    }
+
+    #[test]
+    fn go_url_checks_scheme() {
+        assert!(go_command("url", Some("file:///x")).is_err());
+        assert!(go_command("url", Some("javascript:alert(1)")).is_err());
+        assert!(go_command("url", None).is_err());
+        assert!(matches!(go_command("url", Some("example.com")), Ok(Go::Url(u)) if u == "https://example.com"));
+        assert!(matches!(go_command("back", None), Ok(Go::Back)));
+        assert!(matches!(go_command("forward", Some("ignored")), Ok(Go::Forward)));
+        assert!(matches!(go_command("reload", None), Ok(Go::Reload)));
+        assert!(go_command("sideways", None).is_err());
+    }
+
+    #[test]
+    fn mouse_is_clamped_checked_and_mapped() {
+        let (method, p) = plan(&mouse("mousePressed", 5000.0, -3.0, "left", 2)).unwrap().unwrap();
+        assert_eq!(method, "Input.dispatchMouseEvent");
+        assert_eq!((p["type"].as_str(), p["x"].as_f64(), p["y"].as_f64(), p["clickCount"].as_u64(), p["button"].as_str()), (Some("mousePressed"), Some(1279.0), Some(0.0), Some(2), Some("left")));
+        assert_eq!(p["buttons"], 1);
+        // A move while a button is held reports it, a release reports none.
+        assert_eq!(plan(&mouse("mouseMoved", 1.0, 1.0, "left", 0)).unwrap().unwrap().1["buttons"], 1);
+        assert_eq!(plan(&mouse("mouseReleased", 1.0, 1.0, "left", 1)).unwrap().unwrap().1["buttons"], 0);
+        assert_eq!(plan(&mouse("mouseMoved", 1.0, 1.0, "none", 0)).unwrap().unwrap().1["buttons"], 0);
+        for button in ["left", "middle", "right", "none"] {
+            assert!(plan(&mouse("mouseMoved", 1.0, 1.0, button, 0)).is_ok(), "{button}");
+        }
+        for bad in [
+            mouse("mouseMoved", f64::NAN, 1.0, "left", 0),
+            mouse("mouseMoved", 1.0, f64::INFINITY, "left", 0),
+            mouse("mouseMoved", 1.0, 1.0, "back", 0),
+            mouse("mousePressed", 1.0, 1.0, "left", 0),
+            mouse("mousePressed", 1.0, 1.0, "left", 4),
+            mouse("mouseReleased", 1.0, 1.0, "left", 0),
+            mouse("mouseDragged", 1.0, 1.0, "left", 1),
+        ] {
+            assert!(plan(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn wheel_is_finite_and_clamped() {
+        let w = |dx: f64, dy: f64| UserInput::Wheel { x: 10.0, y: 2000.0, dx, dy };
+        let (_, p) = plan(&w(1.0, 99999.0)).unwrap().unwrap();
+        assert_eq!((p["type"].as_str(), p["y"].as_f64(), p["deltaX"].as_f64(), p["deltaY"].as_f64()), (Some("mouseWheel"), Some(799.0), Some(1.0), Some(10_000.0)));
+        assert!(plan(&w(f64::NAN, 1.0)).is_err());
+    }
+
+    #[test]
+    fn text_is_capped_at_ten_thousand_characters() {
+        let t = |n: usize| UserInput::Text { text: "é".repeat(n) };
+        let (method, p) = plan(&t(10_000)).unwrap().unwrap();
+        assert_eq!((method, p["text"].as_str().unwrap().chars().count()), ("Input.insertText", 10_000));
+        let Err(e) = plan(&t(10_001)) else { panic!("accepted") };
+        assert!(!e.contains('é'));
+        assert!(plan(&t(0)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_printable_key_is_sent_with_its_text() {
+        let (method, down) = plan(&key("keyDown", "a", "KeyA", Some("a"), 0)).unwrap().unwrap();
+        assert_eq!(method, "Input.dispatchKeyEvent");
+        assert_eq!((down["type"].as_str(), down["text"].as_str(), down["key"].as_str(), down["code"].as_str(), down["windowsVirtualKeyCode"].as_u64()), (Some("keyDown"), Some("a"), Some("a"), Some("KeyA"), Some(65)));
+        // Enter types a carriage return, whatever the page said.
+        let enter = plan(&key("keyDown", "Enter", "Enter", None, 0)).unwrap().unwrap().1;
+        assert_eq!((enter["type"].as_str(), enter["text"].as_str(), enter["windowsVirtualKeyCode"].as_u64()), (Some("keyDown"), Some("\r"), Some(13)));
+        // A key with no text is a raw key; the release never carries text.
+        let tab = plan(&key("keyDown", "Tab", "Tab", None, 0)).unwrap().unwrap().1;
+        assert_eq!(tab["type"], "rawKeyDown");
+        assert!(tab.get("text").is_none());
+        let up = plan(&key("keyUp", "a", "KeyA", Some("a"), 0)).unwrap().unwrap().1;
+        assert_eq!(up["type"], "keyUp");
+        assert!(up.get("text").is_none());
+        // A character that is a control character is no text.
+        assert!(plan(&key("keyDown", "x", "KeyX", Some("\u{7}"), 0)).unwrap().unwrap().1.get("text").is_none());
+        let space = plan(&key("keyDown", " ", "Space", Some(" "), 0)).unwrap().unwrap().1;
+        assert_eq!((space["text"].as_str(), space["windowsVirtualKeyCode"].as_u64()), (Some(" "), Some(32)));
+    }
+
+    #[test]
+    fn a_shortcut_types_nothing_and_carries_the_editing_command() {
+        let meta_a = plan(&key("keyDown", "a", "KeyA", Some("a"), 4)).unwrap().unwrap().1;
+        assert!(meta_a.get("text").is_none());
+        assert_eq!(meta_a["type"], "rawKeyDown");
+        assert_eq!(meta_a["commands"], json!(["selectAll"]));
+        let redo = plan(&key("keyDown", "Z", "KeyZ", None, 4 | 8)).unwrap().unwrap().1;
+        assert_eq!(redo["commands"], json!(["redo"]));
+        let up = plan(&key("keyUp", "a", "KeyA", None, 4)).unwrap().unwrap().1;
+        assert!(up.get("commands").is_none());
+    }
+
+    #[test]
+    fn editing_commands_by_shortcut() {
+        const META: u32 = 4;
+        const SHIFT: u32 = 8;
+        const ALT: u32 = 1;
+        assert_eq!(editing_commands("a", META), ["selectAll"]);
+        assert_eq!(editing_commands("A", META), ["selectAll"]);
+        assert_eq!(editing_commands("z", META), ["undo"]);
+        assert_eq!(editing_commands("z", META | SHIFT), ["redo"]);
+        assert_eq!(editing_commands("Z", META | SHIFT), ["redo"]);
+        assert_eq!(editing_commands("ArrowLeft", META), ["moveToBeginningOfLine"]);
+        assert_eq!(editing_commands("ArrowRight", META | SHIFT), ["moveToEndOfLineAndModifySelection"]);
+        assert_eq!(editing_commands("ArrowLeft", ALT), ["moveWordLeft"]);
+        // A letter alone, or with Shift, is typing; Ctrl+A is no mac shortcut.
+        assert!(editing_commands("a", 0).is_empty());
+        assert!(editing_commands("a", SHIFT).is_empty());
+        assert!(editing_commands("a", 2).is_empty());
+    }
+
+    #[test]
+    fn key_input_is_checked() {
+        assert!(plan(&key("keyPress", "a", "KeyA", None, 0)).is_err());
+        assert!(plan(&key("keyDown", "", "KeyA", None, 0)).is_err());
+        assert!(plan(&key("keyDown", &"k".repeat(65), "KeyA", None, 0)).is_err());
+        assert!(plan(&key("keyDown", "a", &"c".repeat(65), None, 0)).is_err());
+        assert!(plan(&key("keyDown", "a", "KeyA", Some(&"t".repeat(33)), 0)).is_err());
+        // Modifier bits beyond Alt, Ctrl, Meta and Shift are dropped.
+        assert_eq!(plan(&key("keyDown", "a", "KeyA", Some("a"), 0xFF)).unwrap().unwrap().1["modifiers"], 15);
+    }
+
+    #[test]
+    fn frame_gap_is_about_fifteen_a_second() {
+        let pane = Pane::default();
+        let t0 = Instant::now();
+        assert_eq!(pane.ack_delay("s", t0), Duration::ZERO);
+        let second = pane.ack_delay("s", t0);
+        assert!(second > Duration::from_millis(60) && second <= Duration::from_millis(70), "{second:?}");
+        assert!(pane.ack_delay("s", t0 + Duration::from_secs(1)).is_zero());
+        // Each tab has its own pace.
+        assert!(pane.ack_delay("other", t0).is_zero());
+    }
+
+    // --- control ---
+
+    #[test]
+    fn set_control_emits_on_every_change_only() {
+        let state = BrowserState::default();
+        let events = collect(&state);
+        state.set_control("chat", Control::User);
+        state.set_control("chat", Control::User);
+        state.set_control("chat", Control::Agent);
+        state.set_control("chat", Control::Agent);
+        assert_eq!(named(&events, "browser-control"), vec![json!({"chatId": "chat", "control": "user"}), json!({"chatId": "chat", "control": "agent"})]);
+    }
+
+    #[test]
+    fn the_users_own_tab_is_always_the_users() {
+        let state = BrowserState::default();
+        let events = collect(&state);
+        assert_eq!(state.control(USER_CHAT), Control::User);
+        state.set_control(USER_CHAT, Control::Agent);
+        assert_eq!(state.control(USER_CHAT), Control::User);
+        assert!(events.lock().unwrap().is_empty());
+        assert!(set_control_checked(&state, USER_CHAT, Control::Agent).is_err());
+        assert!(set_control_checked(&state, "chat", Control::User).is_ok());
+    }
+
+    #[test]
+    fn buttons_held_when_the_agent_takes_over_are_released() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        state.set_control("chat", Control::User);
+        state.pane().track_mouse("chat", "mousePressed", "left", 3.0, 4.0);
+        state.pane().track_mouse("chat", "mousePressed", "right", 5.0, 6.0);
+        state.pane().track_mouse("chat", "mouseReleased", "right", 5.0, 6.0);
+        // Nothing is released while the user holds the browser.
+        assert!(state.pane().take_releases().is_empty());
+        state.set_control("chat", Control::Agent);
+        let r = state.pane().take_releases();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].session.as_str(), r[0].buttons.clone(), r[0].x, r[0].y), ("s", vec!["left"], 5.0, 6.0));
+        // Once only; a user who held nothing leaves nothing.
+        state.set_control("chat", Control::User);
+        state.set_control("chat", Control::Agent);
+        assert!(state.pane().take_releases().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queued_releases_reach_the_browser() {
+        let (cdp, seen) = fake_cdp();
+        let pane = Arc::new(Pane::default());
+        pane.queue_release(Release { session: "s".into(), buttons: vec!["left", "middle"], x: 3.0, y: 4.0 });
+        pane.flush_releases(&cdp);
+        let sent = wait_for(&seen, "Input.dispatchMouseEvent", 2).await;
+        assert!(sent.iter().all(|m| m["params"]["type"] == "mouseReleased" && m["params"]["x"] == 3.0 && m["sessionId"] == "s"));
+        let buttons: Vec<_> = sent.iter().map(|m| m["params"]["button"].as_str().unwrap().to_string()).collect();
+        assert_eq!(buttons, ["left", "middle"]);
+    }
+
+    // --- screencast and page events ---
+
+    #[tokio::test]
+    async fn a_watched_frame_is_emitted_and_acked() {
+        let state = BrowserState::default();
+        let events = collect(&state);
+        state.add_tab("chat", tab("t", "s"));
+        state.pane().watch_add("chat");
+        let (cdp, seen) = fake_cdp();
+        state.pane().route(&state.inner, &cdp, &frame_event("s"));
+        assert_eq!(named(&events, "browser-frame"), vec![json!({"chatId": "chat", "data": "AAAA", "width": 1280, "height": 800})]);
+        let acks = wait_for(&seen, "Page.screencastFrameAck", 1).await;
+        assert_eq!((acks[0]["params"]["sessionId"].clone(), acks[0]["sessionId"].clone()), (json!(7), json!("s")));
+    }
+
+    #[tokio::test]
+    async fn a_frame_nobody_watches_is_acked_and_dropped() {
+        let state = BrowserState::default();
+        let events = collect(&state);
+        state.add_tab("chat", tab("t", "s"));
+        let (cdp, seen) = fake_cdp();
+        state.pane().route(&state.inner, &cdp, &frame_event("s"));
+        wait_for(&seen, "Page.screencastFrameAck", 1).await;
+        assert!(named(&events, "browser-frame").is_empty());
+    }
+
+    #[tokio::test]
+    async fn acks_are_spaced_so_frames_cannot_pile_up() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        let (cdp, seen) = fake_cdp();
+        let started = Instant::now();
+        for _ in 0..4 {
+            state.pane().route(&state.inner, &cdp, &frame_event("s"));
+        }
+        wait_for(&seen, "Page.screencastFrameAck", 4).await;
+        // Four acks one after the other take at least three gaps.
+        assert!(started.elapsed() >= Duration::from_millis(190), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn watching_is_counted_per_chat() {
+        let pane = Pane::default();
+        assert!(!pane.watching("a"));
+        assert_eq!(pane.watch_add("a"), 1);
+        assert_eq!(pane.watch_add("a"), 2);
+        assert_eq!(pane.watch_add("b"), 1);
+        assert_eq!(pane.watch_remove("a"), 1);
+        assert!(pane.watching("a"));
+        assert_eq!(pane.watch_remove("a"), 0);
+        assert!(!pane.watching("a") && pane.watching("b"));
+        // An extra "off" never goes below none.
+        assert_eq!(pane.watch_remove("a"), 0);
+        assert_eq!(pane.watch_add("a"), 1);
+    }
+
+    #[tokio::test]
+    async fn the_last_watcher_leaving_stops_the_screencast() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        let (cdp, seen) = fake_cdp();
+        watch_with(&state, &cdp, "chat", true).await;
+        watch_with(&state, &cdp, "chat", true).await;
+        wait_for(&seen, "Page.startScreencast", 1).await;
+        watch_with(&state, &cdp, "chat", false).await;
+        assert!(seen.lock().unwrap().iter().all(|m| m["method"] != "Page.stopScreencast"));
+        watch_with(&state, &cdp, "chat", false).await;
+        let stop = wait_for(&seen, "Page.stopScreencast", 1).await;
+        assert_eq!(stop[0]["sessionId"], "s");
+        let start = seen.lock().unwrap().iter().find(|m| m["method"] == "Page.startScreencast").cloned().unwrap();
+        assert_eq!(start["params"], json!({"format": "jpeg", "quality": 70, "maxWidth": 1280, "maxHeight": 800, "everyNthFrame": 1}));
+    }
+
+    #[tokio::test]
+    async fn watching_survives_a_replaced_tab() {
+        let state = BrowserState::default();
+        let events = collect(&state);
+        state.add_tab("chat", tab("t", "s"));
+        let (cdp, seen) = fake_cdp();
+        watch_with(&state, &cdp, "chat", true).await;
+        // The tab crashes: the page is told, the watch stays.
+        state.pane().route(&state.inner, &cdp, &Event { method: "Target.targetCrashed".into(), params: json!({"targetId": "t"}), session: None });
+        assert_eq!(named(&events, "browser-gone"), vec![json!({"chatId": "chat"})]);
+        assert!(state.pane().watching("chat"));
+        // A new tab of the chat starts the picture without a new watch.
+        state.add_tab("chat", tab("t2", "s2"));
+        crate::browser_pane::tab_created(&state, &cdp, "chat", "s2").await;
+        let starts = wait_for(&seen, "Page.startScreencast", 2).await;
+        assert_eq!(starts[1]["sessionId"], "s2");
+        assert_eq!(named(&events, "browser-page").last().unwrap(), &json!({"chatId": "chat", "url": "about:blank", "title": ""}));
+    }
+
+    #[tokio::test]
+    async fn a_tab_made_for_nobody_starts_no_picture() {
+        let state = BrowserState::default();
+        let (cdp, seen) = fake_cdp();
+        state.add_tab("chat", tab("t", "s"));
+        tab_created(&state, &cdp, "chat", "s").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(seen.lock().unwrap().iter().all(|m| m["method"] != "Page.startScreencast"));
+    }
+
+    #[tokio::test]
+    async fn page_events_name_the_chat() {
+        let state = BrowserState::default();
+        let events = collect(&state);
+        state.add_tab("chat", tab("t", "s"));
+        let (cdp, _seen) = fake_cdp();
+        let ev = |method: &str, params: Value, session: &str| Event { method: method.into(), params, session: Some(session.into()) };
+        state.pane().route(&state.inner, &cdp, &ev("Page.frameNavigated", json!({"frame": {"id": "main"}}), "s"));
+        state.pane().route(&state.inner, &cdp, &ev("Page.loadEventFired", json!({}), "s"));
+        // A frame inside the page, and another tab's page, say nothing.
+        state.pane().route(&state.inner, &cdp, &ev("Page.frameNavigated", json!({"frame": {"id": "f", "parentId": "main"}}), "s"));
+        state.pane().route(&state.inner, &cdp, &ev("Page.loadEventFired", json!({}), "unknown"));
+        for _ in 0..200 {
+            if named(&events, "browser-page").len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let expected = json!({"chatId": "chat", "url": "https://example.com/", "title": "Example"});
+        assert_eq!(named(&events, "browser-page"), vec![expected.clone(), expected]);
+    }
+
+    // --- input path ---
+
+    #[tokio::test]
+    async fn input_goes_nowhere_unless_the_user_holds_the_browser() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        let Err(e) = input_with(&state, &fake_cdp().0, "chat", key("keyDown", "hunter2", "KeyH", Some("h"), 0)).await else { panic!("accepted") };
+        assert!(!e.contains("hunter2"));
+        let (cdp, seen) = fake_cdp();
+        assert!(input_with(&state, &cdp, "chat", key("keyDown", "a", "KeyA", Some("a"), 0)).await.is_err());
+        state.set_control("chat", Control::User);
+        input_with(&state, &cdp, "chat", key("keyDown", "a", "KeyA", Some("a"), 0)).await.unwrap();
+        let sent = wait_for(&seen, "Input.dispatchKeyEvent", 1).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["sessionId"], "s");
+    }
+
+    #[tokio::test]
+    async fn a_button_still_down_is_released_when_control_moved_meanwhile() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        state.set_control("chat", Control::User);
+        let (cdp, _seen) = fake_cdp();
+        input_with(&state, &cdp, "chat", mouse("mousePressed", 3.0, 4.0, "left", 1)).await.unwrap();
+        state.set_control("chat", Control::Agent);
+        assert_eq!(state.pane().take_releases().len(), 1);
+    }
+
+    // --- clearing the data ---
+
+    #[tokio::test]
+    async fn clearing_data_removes_the_folder_but_never_follows_a_link() {
+        let base = std::env::temp_dir().join(format!("openterm-pane-test-{}", uuid::Uuid::new_v4()));
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "x").unwrap();
+        let state = BrowserState::default();
+        let events = collect(&state);
+        state.add_tab("a", tab("t", "s"));
+        state.add_tab("b", tab("t2", "s2"));
+        state.set_control("a", Control::User);
+
+        // A real folder goes with its content.
+        let root: PathBuf = base.join("browser-profile");
+        std::fs::create_dir_all(root.join("chrome/Default")).unwrap();
+        std::fs::write(root.join("chrome/Default/Cookies"), "x").unwrap();
+        clear_data_with(&state, &root).await.unwrap();
+        assert!(!root.exists());
+        // Tabs are forgotten and each is announced; control stays.
+        assert!(state.tab_ids("a").is_none() && state.tab_ids("b").is_none());
+        let mut gone: Vec<String> = named(&events, "browser-gone").iter().map(|v| v["chatId"].as_str().unwrap().to_string()).collect();
+        gone.sort();
+        assert_eq!(gone, ["a", "b"]);
+        assert_eq!(state.control("a"), Control::User);
+
+        // A link in its place is removed itself, not what it points to.
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        clear_data_with(&state, &root).await.unwrap();
+        assert!(root.symlink_metadata().is_err());
+        assert!(outside.join("keep.txt").exists());
+
+        // Nothing there is not an error.
+        clear_data_with(&state, &root).await.unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- real browser (ignored: needs an installed browser; temp profile, kills only its own) ---
+
+    /// Kills the browser this test started and removes its temp folders, also when a test fails.
+    struct Guard {
+        pid: Option<u32>,
+        dirs: Vec<PathBuf>,
+    }
+
+    impl Guard {
+        fn follow(&mut self, state: &BrowserState) {
+            self.pid = state.inner.lock().unwrap().child.as_ref().and_then(|c| c.id());
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.pid {
+                unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+            }
+            for dir in &self.dirs {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    struct Live {
+        state: BrowserState,
+        guard: Guard,
+        cdp: Cdp,
+        session: String,
+        events: Events,
+    }
+
+    fn installed() -> crate::browser::Installed {
+        crate::browser::find_browser(&dirs::home_dir().unwrap(), |p| p.exists()).expect("no browser installed")
+    }
+
+    async fn boot() -> Live {
+        let base = std::env::temp_dir().join(format!("openterm-pane-test-{}", uuid::Uuid::new_v4()));
+        let profile = base.join("browser-profile").join("chrome");
+        std::fs::create_dir_all(&profile).unwrap();
+        let state = BrowserState::default();
+        let events = collect(&state);
+        let mut guard = Guard { pid: None, dirs: vec![base] };
+        let cdp = crate::browser::restart(&state, &installed(), &profile).await.unwrap();
+        guard.follow(&state);
+        let (cdp, session) = crate::browser::tab_on(&state, cdp, "chat").await.unwrap();
+        Live { state, guard, cdp, session, events }
+    }
+
+    impl Live {
+        async fn eval(&self, expression: &str) -> Value {
+            let r = self.cdp.call("Runtime.evaluate", json!({"expression": expression, "returnByValue": true, "userGesture": true}), Some(&self.session)).await.unwrap();
+            r["result"]["value"].clone()
+        }
+
+        async fn load(&self, html: &str) {
+            let mut url = String::from("data:text/html,");
+            for b in html.bytes() {
+                if b.is_ascii_alphanumeric() { url.push(b as char) } else { url.push_str(&format!("%{b:02X}")) }
+            }
+            let mut rx = self.state.subscribe();
+            self.cdp.call("Page.navigate", json!({"url": url}), Some(&self.session)).await.unwrap();
+            let wait = async {
+                while let Ok(ev) = rx.recv().await {
+                    if ev.method == "Page.loadEventFired" {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), wait).await.expect("page did not load");
+        }
+
+        async fn input(&self, input: UserInput) -> Result<(), String> {
+            input_with(&self.state, &self.cdp, "chat", input).await
+        }
+
+        /// Types text the way a keyboard does: a key down with its text, then up.
+        async fn type_keys(&self, text: &str) {
+            for c in text.chars() {
+                let code = if c.is_ascii_digit() { format!("Digit{c}") } else { format!("Key{}", c.to_ascii_uppercase()) };
+                let s = c.to_string();
+                self.input(key("keyDown", &s, &code, Some(&s), 0)).await.unwrap();
+                self.input(key("keyUp", &s, &code, None, 0)).await.unwrap();
+            }
+        }
+
+        fn frames(&self) -> usize {
+            named(&self.events, "browser-frame").len()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_frames_arrive_while_watched_and_stop_after_the_last_watcher_leaves() {
+        let live = boot().await;
+        live.load("<body><script>setInterval(() => { document.body.style.background = '#' + (Math.random() * 0xffffff | 0).toString(16).padStart(6, '0') }, 16)</script>").await;
+        // The page and the thread pane both watch.
+        watch_with(&live.state, &live.cdp, "chat", true).await;
+        watch_with(&live.state, &live.cdp, "chat", true).await;
+        for _ in 0..200 {
+            if live.frames() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(live.frames() >= 3, "no pictures arrived");
+        let first = named(&live.events, "browser-frame")[0].clone();
+        assert_eq!(first["chatId"], "chat");
+        assert!(first["data"].as_str().is_some_and(|d| d.len() > 100));
+        assert!(first["width"].as_f64().unwrap() > 0.0 && first["height"].as_f64().unwrap() > 0.0, "{}", first["width"]);
+        // About 15 a second, not the 60 the page changes at.
+        let before = live.frames();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let rate = (live.frames() - before) as f64 / 2.0;
+        assert!(rate > 3.0 && rate < 20.0, "{rate} pictures a second");
+        // One watcher leaves: the picture goes on.
+        watch_with(&live.state, &live.cdp, "chat", false).await;
+        let before = live.frames();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(live.frames() > before);
+        // The last one leaves: it stops.
+        watch_with(&live.state, &live.cdp, "chat", false).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let settled = live.frames();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(live.frames(), settled, "pictures kept coming");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_keys_reach_a_password_field_only_after_the_user_took_control() {
+        let live = boot().await;
+        live.load("<input id=pw type=password><input id=t>").await;
+        live.eval("document.getElementById('pw').focus()").await;
+        // The agent holds the browser: nothing goes in.
+        let Err(refused) = live.input(key("keyDown", "h", "KeyH", Some("h"), 0)).await else { panic!("accepted") };
+        assert_eq!(refused, NOT_YOURS);
+        assert_eq!(live.eval("document.getElementById('pw').value").await, "");
+        // The user took it: the keys land in the field, as typed.
+        live.state.set_control("chat", Control::User);
+        live.type_keys("hunter2").await;
+        assert_eq!(live.eval("document.getElementById('pw').value").await, "hunter2");
+        // And nothing of it is in an event the page was sent, or in the events we emitted.
+        for (name, payload) in live.events.lock().unwrap().iter() {
+            assert!(!payload.to_string().contains("hunter2"), "{name}");
+        }
+        // Back to the agent: refused again.
+        live.state.set_control("chat", Control::Agent);
+        assert!(live.input(key("keyDown", "x", "KeyX", Some("x"), 0)).await.is_err());
+        assert_eq!(live.eval("document.getElementById('pw').value").await, "hunter2");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_select_all_then_typing_replaces_the_text() {
+        let live = boot().await;
+        live.load("<input id=t value='old text'>").await;
+        live.eval("const t = document.getElementById('t'); t.focus(); t.setSelectionRange(3, 3)").await;
+        live.state.set_control("chat", Control::User);
+        // The user's Meta+A, then typing.
+        live.input(key("keyDown", "a", "KeyA", Some("a"), 4)).await.unwrap();
+        live.input(key("keyUp", "a", "KeyA", None, 4)).await.unwrap();
+        assert_eq!(live.eval("[t.selectionStart, t.selectionEnd]").await, json!([0, 8]));
+        live.type_keys("new").await;
+        assert_eq!(live.eval("t.value").await, "new");
+        // Meta+Left goes to the start of the line, Meta+Z undoes the typing.
+        live.input(key("keyDown", "ArrowLeft", "ArrowLeft", None, 4)).await.unwrap();
+        live.input(key("keyUp", "ArrowLeft", "ArrowLeft", None, 4)).await.unwrap();
+        assert_eq!(live.eval("t.selectionStart").await, 0);
+        live.input(key("keyDown", "z", "KeyZ", None, 4)).await.unwrap();
+        live.input(key("keyUp", "z", "KeyZ", None, 4)).await.unwrap();
+        assert_ne!(live.eval("t.value").await, "new");
+        // The agent's own key tool has the same shortcut.
+        live.state.set_control("chat", Control::Agent);
+        live.eval("t.value = 'again'; t.focus(); t.setSelectionRange(0, 0)").await;
+        crate::browser_tools::run_tool_on(&live.state, &live.cdp, "chat", "key", &json!({"keys": "Meta+a"})).await.ok().unwrap();
+        assert_eq!(live.eval("[t.selectionStart, t.selectionEnd]").await, json!([0, 5]));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_clearing_the_data_removes_the_profile_and_a_new_browser_starts() {
+        let mut live = boot().await;
+        live.state.set_control("chat", Control::User);
+        live.load("<title>t</title>x").await;
+        let base = live.guard.dirs[0].clone();
+        let root = base.join("browser-profile");
+        assert!(root.join("chrome").exists());
+        clear_data_with(&live.state, &root).await.unwrap();
+        assert!(!root.exists());
+        assert!(live.state.tab_ids("chat").is_none());
+        assert_eq!(named(&live.events, "browser-gone"), vec![json!({"chatId": "chat"})]);
+        assert_eq!(live.state.control("chat"), Control::User);
+        // A new browser starts on a new, empty profile.
+        let profile = root.join("chrome");
+        std::fs::create_dir_all(&profile).unwrap();
+        let cdp = crate::browser::restart(&live.state, &installed(), &profile).await.unwrap();
+        live.guard.follow(&live.state);
+        cdp.call("Browser.getVersion", json!({}), None).await.unwrap();
+        let (_, session) = crate::browser::tab_on(&live.state, cdp, "chat").await.unwrap();
+        assert!(!session.is_empty());
+        assert_eq!(live.state.control("chat"), Control::User);
+    }
+
+
+    #[test]
+    fn browser_info_names_only_the_vendor() {
+        assert_eq!(vendor_of(Path::new("/Users/me"), |p| p.ends_with("Brave Browser")).as_deref(), Some("brave"));
+        assert_eq!(vendor_of(Path::new("/Users/me"), |_| false), None);
+    }
+}

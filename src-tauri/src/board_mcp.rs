@@ -142,9 +142,9 @@ pub struct BoardRun {
 }
 
 /// Whether the browser tools are offered to this turn: Claude, an agent's own chat turn (a group
-/// thread shares one tab among members, so it gets none).
+/// thread shares one tab among members, so it gets none). The user's own tab is no chat's.
 pub fn browser_offered(run: &BoardRun) -> bool {
-    run.claude && !run.group && !run.agent_id.is_empty()
+    run.claude && !run.group && !run.agent_id.is_empty() && run.chat_id != crate::browser_pane::USER_CHAT
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -415,6 +415,21 @@ pub fn browser_handoff_done(app: AppHandle, request: String, note: Option<String
     }
 }
 
+/// The user gave the browser back: every open handoff of the chat ends as Done, with no note, so
+/// the agent never waits for a user who is no longer there. Returns the request ids.
+fn finish_handoffs_of(map: &mut HashMap<String, PendingHandoff>, state: &crate::browser::BrowserState, chat_id: &str) -> Vec<String> {
+    let requests: Vec<String> = map.iter().filter(|(_, h)| h.chat_id == chat_id).map(|(r, _)| r.clone()).collect();
+    requests.into_iter().filter(|r| finish_handoff(map, state, r, String::new()).is_some()).collect()
+}
+
+/// `finish_handoffs_of` for the app: the cards of those handoffs close.
+pub fn finish_chat_handoffs(app: &AppHandle, chat_id: &str) {
+    let closed = finish_handoffs_of(&mut app.state::<BoardMcpState>().handoffs.lock().unwrap(), &app.state::<crate::browser::BrowserState>(), chat_id);
+    for request in closed {
+        let _ = app.emit("browser-handoff-closed", json!({ "request": request, "chatId": chat_id }));
+    }
+}
+
 /// Opens a handoff of a turn: the browser goes to the user. Returns the wait for their note and who
 /// held the browser before. One open handoff per turn.
 fn open_handoff(map: &mut HashMap<String, PendingHandoff>, state: &crate::browser::BrowserState, token: &str, chat_id: &str, request: &str) -> Result<(oneshot::Receiver<String>, crate::browser::Control), String> {
@@ -627,23 +642,34 @@ fn is_invisible(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}' | '\u{2028}' | '\u{2029}' | '\u{E0000}'..='\u{E007F}')
 }
 
-/// Checks the input of one of the six actions against that tool's own fields: only those fields,
-/// of the right type and length, with no control or bidi characters (`text` may hold newlines and
-/// tabs). The approval box shows exactly these fields, so nothing the grant covers is hidden.
-fn check_browser_input(tool: &str, input: &Value) -> Result<(), String> {
-    #[derive(Clone, Copy)]
-    enum Kind { Text(usize, bool), Num }
-    let short = tool.strip_prefix(&format!("mcp__{NAME}__browser_")).unwrap_or(tool);
-    // field, kind, required
-    let fields: &[(&str, Kind, bool)] = match short {
+#[derive(Clone, Copy)]
+enum Kind {
+    /// Longest length in UTF-16 units, and whether newlines and tabs are allowed.
+    Text(usize, bool),
+    Num,
+}
+
+/// The fields of a browser tool (by its name without `browser_`): name, kind, required.
+fn browser_fields(short: &str) -> Option<&'static [(&'static str, Kind, bool)]> {
+    Some(match short {
         "navigate" => &[("url", Kind::Text(ACTION_TEXT_MAX, false), true)],
         "click" => &[("ref", Kind::Text(50, false), false), ("x", Kind::Num, false), ("y", Kind::Num, false)],
         "type" => &[("text", Kind::Text(ACTION_TEXT_MAX, true), true), ("ref", Kind::Text(50, false), false)],
         "key" => &[("keys", Kind::Text(100, false), true)],
         "scroll" => &[("dx", Kind::Num, false), ("dy", Kind::Num, false)],
-        "back" => &[],
-        _ => return Err(format!("{tool} is not a browser action.")),
-    };
+        "back" | "snapshot" | "screenshot" => &[],
+        "handoff" => &[("reason", Kind::Text(ACTION_TEXT_MAX, true), false)],
+        _ => return None,
+    })
+}
+
+/// Checks the input of a browser tool (the six actions, and the two reads and the handoff, which ask
+/// nothing but are shown and kept) against that tool's own fields: only those fields,
+/// of the right type and length, with no control or bidi characters (`text` may hold newlines and
+/// tabs). The approval box shows exactly these fields, so nothing the grant covers is hidden.
+fn check_browser_input(tool: &str, input: &Value) -> Result<(), String> {
+    let short = tool.strip_prefix(&format!("mcp__{NAME}__browser_")).unwrap_or(tool);
+    let Some(fields) = browser_fields(short) else { return Err(format!("{tool} is not a browser tool.")) };
     let Some(map) = input.as_object() else { return Err(format!("The input of browser_{short} must be an object.")) };
     if let Some(extra) = map.keys().find(|k| !fields.iter().any(|(f, _, _)| f == k)) {
         return Err(format!("browser_{short} has no field \"{}\".", extra.chars().take(40).collect::<String>()));
@@ -766,10 +792,27 @@ async fn handoff(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
 }
 
 /// The input as the audit log keeps it: cut, and without what the agent typed into a page. The
-/// approval box shows the whole input.
+/// approval box shows the whole input. For a browser tool only its own fields are kept (an input
+/// that is no object, a field it has not and any value that is more than a number or text is
+/// redacted), so a refused input cannot store typed text under another name.
 fn audit_input(tool: &str, input: &Value) -> Value {
-    let mut v = crate::approval::trim_input(input);
     let key = |t: &str| format!("mcp__{NAME}__browser_{t}");
+    let fields = tool.strip_prefix(&key("")).filter(|t| BROWSER_TOOLS.contains(t)).and_then(browser_fields);
+    let mut v = match fields {
+        None => crate::approval::trim_input(input),
+        Some(fields) => match input.as_object() {
+            None => return json!("[redacted]"),
+            Some(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| {
+                        let own = fields.iter().any(|(f, _, _)| f == k);
+                        let plain = matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null);
+                        (k.clone(), if own && plain { crate::approval::trim_input(v) } else { json!("[redacted]") })
+                    })
+                    .collect(),
+            ),
+        },
+    };
     if tool == key("type") {
         if let Some(t) = input.get("text") {
             v["text"] = match t.as_str() {
@@ -793,8 +836,8 @@ fn audit_input(tool: &str, input: &Value) -> Value {
 async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> String {
     let tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let input = args.get("input").cloned().unwrap_or(json!({}));
-    // an action the box could not show whole is refused before the user is asked
-    if crate::approval::BROWSER_ACTIONS.contains(&tool.as_str()) {
+    // a browser tool the box could not show whole is refused before the user is asked
+    if tool.strip_prefix(&format!("mcp__{NAME}__browser_")).is_some_and(|t| BROWSER_TOOLS.contains(&t)) {
         if let Err(e) = check_browser_input(&tool, &input) {
             // every answer is logged: a refusal too, as denied, with the same redaction
             crate::approval::audit_append(app, crate::approval::AuditEntry {
@@ -1398,7 +1441,7 @@ mod tests {
         assert_eq!(audit_input("Bash", &json!({ "text": "x" })), json!({ "text": "x" }));
         // whatever the type of `text`, and keys that are no named key or shortcut
         let t = "mcp__openterm_board__browser_type";
-        assert_eq!(audit_input(t, &json!({ "text": ["pw"], "extra": 1 })), json!({ "text": "[redacted]", "extra": 1 }));
+        assert_eq!(audit_input(t, &json!({ "text": ["pw"], "extra": 1 })), json!({ "text": "[redacted]", "extra": "[redacted]" }));
         let k = "mcp__openterm_board__browser_key";
         assert_eq!(audit_input(k, &json!({ "keys": "pw!" })), json!({ "keys": "[key]" }));
         assert_eq!(audit_input(k, &json!({ "keys": 5 })), json!({ "keys": "[key]" }));
@@ -1452,6 +1495,72 @@ mod tests {
             bad("key", json!({ "keys": format!("a{c}") }));
             ok("type", json!({ "text": format!("a{c}b") }));
         }
+    }
+
+    #[test]
+    fn a_refused_input_is_logged_with_only_the_tools_own_fields() {
+        let n = "mcp__openterm_board__browser_navigate";
+        // another field's value, whatever it is, is not kept; nor is a value of the tool's own that is no text or number
+        assert_eq!(audit_input(n, &json!({ "url": "a.com", "pw": "hunter2", "o": { "k": "hunter2" } })), json!({ "url": "a.com", "pw": "[redacted]", "o": "[redacted]" }));
+        assert_eq!(audit_input(n, &json!({ "url": ["hunter2"] })), json!({ "url": "[redacted]" }));
+        // typed text under a wrong field name
+        let t = "mcp__openterm_board__browser_type";
+        assert_eq!(audit_input(t, &json!({ "texts": "hunter2", "text": "ab" })), json!({ "texts": "[redacted]", "text": "[2 characters]" }));
+        // an input that is no object is redacted whole, whatever it holds
+        for bad in [json!("hunter2"), json!(["hunter2"]), json!(7), Value::Null] {
+            assert_eq!(audit_input(t, &bad), json!("[redacted]"));
+        }
+        // reads and the handoff are browser tools too
+        for tool in ["snapshot", "screenshot", "handoff"] {
+            assert_eq!(audit_input(&format!("mcp__openterm_board__browser_{tool}"), &json!("hunter2")), json!("[redacted]"), "{tool}");
+        }
+        assert_eq!(audit_input("mcp__openterm_board__browser_handoff", &json!({ "reason": "log in", "x": "hunter2" })), json!({ "reason": "log in", "x": "[redacted]" }));
+        // other tools are logged as before
+        assert_eq!(audit_input("Bash", &json!({ "command": "ls", "o": { "k": 1 } })), json!({ "command": "ls", "o": { "k": 1 } }));
+        assert_eq!(audit_input("mcp__other__browser_type", &json!({ "text": "x", "o": 1 })), json!({ "text": "x", "o": 1 }));
+    }
+
+    #[test]
+    fn the_reads_and_the_handoff_take_no_extra_or_long_input() {
+        let ok = |t: &str, i: Value| assert_eq!(check_browser_input(&format!("mcp__openterm_board__browser_{t}"), &i), Ok(()), "{t} {i}");
+        let bad = |t: &str, i: Value| assert!(check_browser_input(&format!("mcp__openterm_board__browser_{t}"), &i).is_err(), "{t} {i}");
+        ok("snapshot", json!({}));
+        ok("screenshot", json!({}));
+        ok("handoff", json!({ "reason": "Type the password" }));
+        ok("handoff", json!({ "reason": "line\nbreak" }));
+        ok("handoff", json!({}));
+        bad("snapshot", json!({ "x": "y".repeat(100_000) }));
+        bad("screenshot", json!({ "a": 1 }));
+        bad("snapshot", json!("text"));
+        bad("handoff", json!({ "reason": "x".repeat(2_001) }));
+        bad("handoff", json!({ "reason": "a", "note": "b" }));
+        bad("handoff", json!({ "reason": 5 }));
+        bad("handoff", json!({ "reason": "a\u{202e}b" }));
+        assert!(check_browser_input("mcp__openterm_board__browser_nothing", &json!({})).is_err());
+    }
+
+    #[test]
+    fn the_users_own_tab_gets_no_browser_tools() {
+        let on = BoardRun { claude: true, chat_id: "chat".into(), ..run(false) };
+        assert!(browser_offered(&on));
+        assert!(!browser_offered(&BoardRun { chat_id: crate::browser_pane::USER_CHAT.into(), ..on }));
+    }
+
+    #[test]
+    fn giving_the_browser_back_finishes_that_chats_handoffs_as_done() {
+        use crate::browser::{BrowserState, Control};
+        let state = BrowserState::default();
+        let mut map = HashMap::new();
+        let (mut rx1, _) = open_handoff(&mut map, &state, "t1", "chat", "r1").unwrap();
+        let (mut rx2, _) = open_handoff(&mut map, &state, "t2", "other", "r2").unwrap();
+        assert_eq!(finish_handoffs_of(&mut map, &state, "chat"), vec!["r1".to_string()]);
+        // done, with no note; the browser is the agent's again; the other chat's handoff stays
+        assert_eq!(rx1.try_recv().unwrap(), "");
+        assert_eq!(done_text(""), "The user is done.");
+        assert_eq!(state.control("chat"), Control::Agent);
+        assert!(map.contains_key("r2") && rx2.try_recv().is_err());
+        assert_eq!(state.control("other"), Control::User);
+        assert!(finish_handoffs_of(&mut map, &state, "chat").is_empty());
     }
 
     #[test]

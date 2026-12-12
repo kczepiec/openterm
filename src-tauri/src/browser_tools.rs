@@ -258,6 +258,11 @@ fn parse_keys(keys: &str) -> Result<KeySpec, String> {
     Ok(spec)
 }
 
+/// The legacy key code of one key (a name such as `Enter`, or one character); 0 when it has none.
+pub(crate) fn virtual_key(key: &str) -> u32 {
+    parse_keys(key).map(|k| k.vk).unwrap_or(0)
+}
+
 /// True when pressing `keys` types a character (a key alone or with Shift).
 pub fn printable(keys: &str) -> bool {
     parse_keys(keys).is_ok_and(|k| k.prints && k.modifiers & (CTRL | ALT | META) == 0)
@@ -662,6 +667,11 @@ impl Ctx<'_> {
         let mut down = json!({"type": if k.text.is_some() { "keyDown" } else { "rawKeyDown" }, "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk});
         if let Some(text) = &k.text {
             down["text"] = json!(text);
+        }
+        // A headless browser has no menu to run a shortcut such as Meta+A, so the event names it.
+        let commands = crate::browser_pane::editing_commands(&k.key, u32::from(k.modifiers));
+        if !commands.is_empty() {
+            down["commands"] = json!(commands);
         }
         self.input("Input.dispatchKeyEvent", down).await?;
         let up = json!({"type": "keyUp", "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk});

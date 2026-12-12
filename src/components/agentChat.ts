@@ -59,6 +59,10 @@ export type FlowItem = { role: "flow"; runId: string; stages: FlowStage[]; statu
 /** An Agent node's CLI conversation in a thread, resumed on the next message. */
 export type NodeSession = { account: string; kind: Kind; id: string };
 
+/** What a browser question is for, as the backend read it before asking (browser_tools.rs `Context`):
+ *  the page, the element as `role "name"`, and for an Open the address as it will really be opened. */
+export type BrowserContext = { url?: string; title?: string; target?: string; opens?: { url: string; host: string } };
+
 /** An agent asks to run something not on its allow list (board_mcp.rs `approve`). */
 export type ApprovalItem = {
   role: "approval";
@@ -74,6 +78,8 @@ export type ApprovalItem = {
   /** The patterns saved with "Always allow". */
   saved?: string[];
   cwd?: string;
+  /** Browser actions: which page and element the question is for (board_mcp.rs `approve`). */
+  browser?: BrowserContext;
   state: "pending" | "allowed" | "always" | "denied" | "answered" | "stopped";
   reason?: string;
   /** An AskUserQuestion's answers, by question text. */
@@ -664,6 +670,7 @@ export function removeAllow(owner: { agentId?: string; chatId?: string }, patter
 type ApprovalEvent = {
   request: string; agentId: string; chatId: string; tool: string; input: Record<string, unknown>;
   risk: { level: ApprovalItem["risk"]; reasons: string[]; host?: string | null }; suggest?: string[] | null; cwd?: string | null;
+  browser?: BrowserContext | null;
 };
 
 /** Shows agents' questions in their threads. App starts it once. */
@@ -676,7 +683,7 @@ export function startApprovals() {
       push(e.chatId, {
         // a question is kept whole: its texts are the keys of the answers
         role: "approval", request: e.request, tool: e.tool, input: storedApprovalInput(e.tool, e.input ?? {}), risk: e.risk.level, reasons: e.risk.reasons,
-        host: e.risk.host ?? undefined, suggest: e.suggest?.length ? e.suggest : undefined, cwd: e.cwd ?? undefined, state: "pending",
+        host: e.risk.host ?? undefined, suggest: e.suggest?.length ? e.suggest : undefined, cwd: e.cwd ?? undefined, browser: e.browser ?? undefined, state: "pending",
       });
       if (!document.hasFocus()) {
         const who = agents.find((a) => a.id === e.agentId)?.name ?? tr("agents.approvalChat");

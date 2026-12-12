@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ApprovalItem, Chat } from "./agentChat";
 import { patternLabel, parsePatterns, saveAllows, suggestList } from "./approvalState";
-import { browserLines, redactForStorage, storedApprovalInput } from "./approvalState";
+import { browserBox, browserLines, redactForStorage, storedApprovalInput } from "./approvalState";
 import { applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
@@ -183,5 +183,62 @@ describe("browser approvals", () => {
     expect(browserLines({ text })[0].endsWith('hidden"')).toBe(true);
     // other tools are still cut
     expect((storedApprovalInput("Write", { content: "x".repeat(5_000) }).content as string).length).toBeLessThan(2_100);
+  });
+});
+
+const tool = (name: string) => `mcp__openterm_board__browser_${name}`;
+
+describe("what a browser approval is for", () => {
+  const page = { url: "https://shop.example/cart?token=abc#top", title: "Cart" };
+
+  it("says what happens, to what, and on which page, for each of the six actions", () => {
+    const at = { host: "shop.example", url: page.url };
+    expect(browserBox(tool("click"), { ...page, target: 'button "Pay"' })).toEqual({ verb: "click", target: 'button "Pay"', ...at });
+    expect(browserBox(tool("type"), { ...page, target: 'textbox "Search"' })).toEqual({ verb: "type", target: 'textbox "Search"', ...at });
+    expect(browserBox(tool("key"), { ...page, target: 'textbox "Search"' })).toEqual({ verb: "key", target: 'textbox "Search"', ...at });
+    expect(browserBox(tool("scroll"), page)).toEqual({ verb: "scroll", ...at });
+    expect(browserBox(tool("back"), page)).toEqual({ verb: "back", ...at });
+  });
+
+  it("shows where an Open really goes, with its host on its own", () => {
+    const box = browserBox(tool("navigate"), { ...page, opens: { url: "https://example.com", host: "example.com" } });
+    expect(box).toEqual({ verb: "navigate", target: '"https://example.com"', host: "example.com" });
+    // the page it leaves is not what the user is asked about
+    expect(box.url).toBeUndefined();
+  });
+
+  it("still says what happens when there is no context", () => {
+    expect(browserBox(tool("click"), undefined)).toEqual({ verb: "click" });
+    expect(browserBox(tool("click"), null)).toEqual({ verb: "click" });
+    expect(browserBox(tool("navigate"), {})).toEqual({ verb: "navigate" });
+    expect(browserBox(tool("scroll"), { url: "not a url", title: "" })).toEqual({ verb: "scroll", url: "not a url" });
+  });
+
+  it("shows the page's own text as plain text: one line, escapes for what cannot be seen", () => {
+    const box = browserBox(tool("click"), { url: "https://a.example/\u202e", target: 'link "Say \\"hi\\"\nnow\u202eevil\u200b"' });
+    expect(box.target).toBe('link "Say \\"hi\\" now\\u202eevil\\u200b"');
+    expect(box.target).not.toMatch(/[\n\u202e\u200b]/);
+    expect(box.url).toBe("https://a.example/\\u202e");
+    expect(browserBox(tool("click"), { target: "x".repeat(1000) }).target).toHaveLength(300);
+  });
+
+  it("keeps the address without its query and fragment, and not the title, in storage", () => {
+    const open = approval(tool("click"), { ref: "e1" });
+    open.browser = { ...page, target: 'button "Pay"' };
+    const nav = approval(tool("navigate"), { url: "https://a.example/x?k=1" }, "allowed");
+    nav.browser = { ...page, opens: { url: "https://a.example/x?k=1#f", host: "a.example" } };
+    const stored = redactForStorage([chat("c", [open, nav])])[0].items as ApprovalItem[];
+    expect(stored[0].browser).toEqual({ url: "https://shop.example/cart", target: 'button "Pay"' });
+    expect(stored[1].browser).toEqual({ url: "https://shop.example/cart", opens: { url: "https://a.example/x", host: "a.example" } });
+    expect(JSON.stringify(stored)).not.toContain("token=abc");
+    expect(JSON.stringify(stored)).not.toContain("Cart");
+    // the open question keeps what the box shows
+    expect(open.browser.url).toBe(page.url);
+  });
+
+  it("stores the typed text nowhere, the page context included", () => {
+    const typed = approval(tool("type"), { text: "hunter2", ref: "e1" });
+    typed.browser = { ...page, target: 'textbox "Name"' };
+    expect(JSON.stringify(redactForStorage([chat("c", [typed])]))).not.toContain("hunter2");
   });
 });

@@ -2,7 +2,7 @@
 //! keys, scroll and go back. Page content is data: it is shown to the agent but never
 //! mixed with instructions of ours, and agents never type into password fields.
 
-use crate::browser::{self, BrowserState, Control};
+use crate::browser::{self, BrowserState, Control, RefInfo};
 use crate::cdp::Cdp;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -15,6 +15,8 @@ pub const TOOL_MAX_CHARS: usize = 20_000;
 
 const TAKEN_OVER: &str = "The user has taken over the browser. Wait for them or call browser_handoff.";
 const PASSWORD: &str = "This is a password field. Call browser_handoff so the user types it.";
+/// What an agent reads when the page is not the one the user approved an action for.
+pub const CHANGED: &str = "The page changed after the user approved this. Call browser_snapshot and ask again.";
 const TAB_GONE: &str = "The browser tab was closed. Try again.";
 const NO_FIELD: &str = "No text field has the focus.";
 const CHECK_FAILED: &str = "Could not check which field has the focus, so nothing was typed.";
@@ -25,6 +27,10 @@ const BACK_WAIT: Duration = Duration::from_secs(5);
 /// Time for a click or scroll to take effect before the page is read again.
 const SETTLE: Duration = Duration::from_millis(300);
 const NAME_MAX: usize = 200;
+/// How long reading the page for an approval box may take; without an answer there is no context.
+const CONTEXT_WAIT: Duration = Duration::from_secs(2);
+/// The longest page text (address, title, element) an approval carries.
+const SHOWN_MAX: usize = 300;
 const KEY_NAMES: &str = "Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space, or one character, with optional Ctrl+, Alt+, Shift+, Meta+ before it";
 const INTERACTIVE: [&str; 12] = ["button", "link", "textbox", "checkbox", "radio", "combobox", "menuitem", "tab", "option", "searchbox", "switch", "slider"];
 
@@ -137,12 +143,12 @@ fn inside_field(node: &Value, by_id: &HashMap<&str, &Value>) -> bool {
 /// Turns the accessibility tree into lines like `[e12] button "Sign in"`. `refs` is replaced
 /// by the refs of these lines. Names and roles only: field values are never listed.
 #[cfg(test)]
-pub fn snapshot_text(nodes: &[Value], refs: &mut HashMap<String, i64>) -> String {
+pub fn snapshot_text(nodes: &[Value], refs: &mut HashMap<String, RefInfo>) -> String {
     snapshot_lines(nodes, refs, TOOL_MAX_CHARS)
 }
 
 /// `snapshot_text` with a limit on the length of the lines.
-fn snapshot_lines(nodes: &[Value], refs: &mut HashMap<String, i64>, limit: usize) -> String {
+fn snapshot_lines(nodes: &[Value], refs: &mut HashMap<String, RefInfo>, limit: usize) -> String {
     refs.clear();
     let by_id: HashMap<&str, &Value> = nodes.iter().filter_map(|n| Some((n["nodeId"].as_str()?, n))).collect();
     let mut out = String::new();
@@ -172,7 +178,8 @@ fn snapshot_lines(nodes: &[Value], refs: &mut HashMap<String, i64>, limit: usize
             out.push('\n');
         }
         out.push_str(&line);
-        refs.insert(id, backend);
+        // the role and name as the line shows them, kept for the approval box
+        refs.insert(id, RefInfo { node: backend, role: role.to_string(), name: one_line(node["name"]["value"].as_str().unwrap_or("")) });
     }
     out
 }
@@ -324,6 +331,130 @@ fn unknown_ref(r: &str) -> String {
     format!("Unknown ref {r}: call browser_snapshot again.")
 }
 
+/// The page an approval was given for: the document (`loaderId`; a move inside the document, as
+/// `pushState` does, keeps it), and for a ref the node behind the ref.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Binding {
+    pub loader_id: String,
+    pub node: Option<i64>,
+}
+
+impl Binding {
+    /// Whether the page now (this document, and `node` for a call that acts on one) is the page approved.
+    pub fn holds(&self, loader: &str, node: Option<i64>) -> bool {
+        !self.loader_id.is_empty() && self.loader_id == loader && self.node.map_or(true, |n| Some(n) == node)
+    }
+}
+
+/// What the user's yes gives a browser call, as `browser_gate` takes it from the grant.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Approval {
+    /// A read, or the handoff: no approval was needed.
+    NotNeeded,
+    /// The user was asked with no page to read (no tab then): only `navigate` may use it.
+    NoPage,
+    Bound(Binding),
+}
+
+/// Where a `navigate` will really go, and its host on its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opens {
+    pub url: String,
+    pub host: String,
+}
+
+/// What the approval box says an action is for, and what the grant holds the page to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Context {
+    pub url: Option<String>,
+    pub title: Option<String>,
+    /// The element, as `role "name"` (or its tag): from the ref, the point, or the focus.
+    pub target: Option<String>,
+    pub opens: Option<Opens>,
+    /// None without a page to read: then the grant serves `navigate` only.
+    pub binding: Option<Binding>,
+}
+
+impl Context {
+    /// The `browser` of the `approval-request` event. The address is whole: the box shows it.
+    pub fn event(&self) -> Value {
+        let mut v = json!({});
+        for (key, text) in [("url", &self.url), ("title", &self.title), ("target", &self.target)] {
+            if let Some(text) = text {
+                v[key] = json!(text);
+            }
+        }
+        if let Some(o) = &self.opens {
+            v["opens"] = json!({"url": o.url, "host": o.host});
+        }
+        v
+    }
+
+    /// What the audit log keeps: the page address without its query and fragment (they can carry
+    /// tokens), and the element as shown. None without a page.
+    pub fn kept(&self) -> Option<(String, Option<String>)> {
+        self.url.as_ref().map(|u| (strip_query(u), self.target.clone()))
+    }
+}
+
+/// An address without its query and fragment.
+pub fn strip_query(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or("").to_string()
+}
+
+/// Page text for a person to read: on one line, without control, direction or invisible
+/// characters, and at most `SHOWN_MAX` characters.
+pub(crate) fn shown(text: &str) -> String {
+    let hidden = |c: &char| crate::board_mcp::is_bidi(*c) || (crate::board_mcp::is_invisible(*c) && !matches!(c, '\u{2028}' | '\u{2029}'));
+    let spaced: String = text.chars().filter(|c| !hidden(c)).map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
+    let joined = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= SHOWN_MAX {
+        return joined;
+    }
+    let mut out: String = joined.chars().take(SHOWN_MAX - 1).collect();
+    out.push('…');
+    out
+}
+
+/// An element as one line: `role "name"`, or the role or tag alone when it has no name.
+fn element_label(label: &str, name: &str) -> String {
+    if name.trim().is_empty() { label.to_string() } else { format!("{label} {}", quoted(name)) }
+}
+
+/// The host (with its port) of an address that `check_url` accepted: not the user part before `@`.
+fn host_of(url: &str) -> String {
+    let authority = url.split_once("://").map(|(_, r)| r).unwrap_or(url).split(['/', '?', '#']).next().unwrap_or("");
+    authority.rsplit('@').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// What an approval box for one of the six actions needs, read before the user is asked and
+/// without starting a browser or making a tab. `Err` is a reason to refuse before any box: the
+/// user holds the browser, the ref is unknown, or the address cannot be opened. Without a tab, or
+/// when the page does not answer within two seconds, there is no page context (and no binding).
+pub async fn approval_context(state: &BrowserState, cdp: Option<&Cdp>, chat: &str, tool: &str, args: &Value) -> Result<Context, String> {
+    if state.control(chat) == Control::User {
+        return Err(TAKEN_OVER.into());
+    }
+    let info = match ref_arg(args)? {
+        Some(r) => Some(state.ref_info(chat, r).ok_or_else(|| unknown_ref(r))?),
+        None => None,
+    };
+    let mut out = Context::default();
+    if tool == "navigate" {
+        let url = check_url(str_arg(args, "url")?)?;
+        out.opens = Some(Opens { host: host_of(&url), url: shown(&url) });
+    }
+    let (Some(cdp), Some((target, session))) = (cdp, state.tab_ids(chat)) else { return Ok(out) };
+    let ctx = Ctx { state, cdp, chat, target, session, bound: None, ref_name: None };
+    if let Ok(Some((url, title, target, binding))) = tokio::time::timeout(CONTEXT_WAIT, ctx.read_context(tool, args, info.as_ref())).await {
+        out.url = Some(url);
+        out.title = Some(title);
+        out.target = target;
+        out.binding = Some(binding);
+    }
+    Ok(out)
+}
+
 /// Finds the deepest focused element: through open shadow roots and same-origin frames.
 /// Returns that element, or null when it cannot look further (a frame of another origin, a
 /// custom element without a readable shadow root). Runs in an isolated world, so a page
@@ -412,6 +543,10 @@ struct Ctx<'a> {
     chat: &'a str,
     target: String,
     session: String,
+    /// The page the user approved this call for, when the call is bound to one.
+    bound: Option<&'a Binding>,
+    /// The `ref` this call names.
+    ref_name: Option<String>,
 }
 
 impl Ctx<'_> {
@@ -472,6 +607,65 @@ impl Ctx<'_> {
         let m = self.call("Page.getLayoutMetrics", json!({})).await?;
         let (w, h) = (m["cssLayoutViewport"]["clientWidth"].as_f64(), m["cssLayoutViewport"]["clientHeight"].as_f64());
         Ok((w.unwrap_or(browser::VIEWPORT.0 as f64), h.unwrap_or(browser::VIEWPORT.1 as f64)))
+    }
+
+    /// The role and name of an element (`by` is `{"backendNodeId": n}` or `{"objectId": id}`) as one
+    /// line, or its tag when it has no role of its own. Best effort.
+    async fn element_text(&self, by: Value) -> Option<String> {
+        let mut params = by.clone();
+        params["fetchRelatives"] = json!(false);
+        let ax = self.call("Accessibility.getPartialAXTree", params).await.ok()?;
+        let node = ax["nodes"].get(0);
+        let role = node.and_then(|n| n["role"]["value"].as_str()).unwrap_or("");
+        let name = node.and_then(|n| n["name"]["value"].as_str()).unwrap_or("");
+        let label = if matches!(role, "" | "generic" | "none" | "ignored") { self.describe(by).await.ok()?.0 } else { role.to_string() };
+        (!label.is_empty()).then(|| shown(&element_label(&label, name)))
+    }
+
+    /// The element at a point of the page.
+    async fn element_at(&self, x: f64, y: f64) -> Option<String> {
+        let at = self.call("DOM.getNodeForLocation", json!({"x": x.floor() as i64, "y": y.floor() as i64})).await.ok()?;
+        self.element_text(json!({"backendNodeId": at["backendNodeId"].as_i64()?})).await
+    }
+
+    /// The element that has the focus: where text and keys would go.
+    async fn focused_element(&self) -> Option<String> {
+        let tree = self.call("Page.getFrameTree", json!({})).await.ok()?;
+        let frame = tree["frameTree"]["frame"]["id"].as_str()?.to_string();
+        let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "openterm-guard"})).await.ok()?;
+        let found = self.call("Runtime.evaluate", json!({"expression": FOCUS_WALK, "contextId": world["executionContextId"], "returnByValue": false})).await.ok()?;
+        self.element_text(json!({"objectId": found["result"]["objectId"].as_str()?})).await
+    }
+
+    /// The page, and the element an action is for, as the box shows them, and what the grant will
+    /// hold the page to. None when the document changed while it was read.
+    async fn read_context(&self, tool: &str, args: &Value, info: Option<&RefInfo>) -> Option<(String, String, Option<String>, Binding)> {
+        let before = self.loader_id().await.ok().filter(|l| !l.is_empty())?;
+        let page = self.cdp.call("Target.getTargetInfo", json!({"targetId": self.target}), None).await.ok()?;
+        let target = match (tool, info) {
+            (_, Some(i)) => Some(shown(&element_label(&i.role, &i.name))),
+            ("click", None) => match (num_arg(args, "x"), num_arg(args, "y")) {
+                (Ok(Some(x)), Ok(Some(y))) => self.element_at(x, y).await,
+                _ => None,
+            },
+            ("type" | "key", None) => self.focused_element().await,
+            _ => None,
+        };
+        if self.loader_id().await.ok()? != before {
+            return None;
+        }
+        let text = |k: &str| shown(page["targetInfo"][k].as_str().unwrap_or(""));
+        Some((text("url"), text("title"), target, Binding { loader_id: before, node: info.map(|i| i.node) }))
+    }
+
+    /// Stops unless the page is still the one the user approved this call for: the same document,
+    /// and for a ref the same node (`node` is the one the call acts on). Called right before the
+    /// call's first effect on the page, as late as the tools allow: the page can change after the
+    /// user was asked, and until the action runs.
+    async fn still_approved(&self, node: Option<i64>) -> Result<(), String> {
+        let Some(b) = self.bound else { return Ok(()) };
+        let loader = self.loader_id().await.map_err(|_| CHANGED.to_string())?;
+        if b.holds(&loader, node) { Ok(()) } else { Err(CHANGED.into()) }
     }
 
     fn backend(&self, r: &str) -> Result<i64, String> {
@@ -602,9 +796,11 @@ impl Ctx<'_> {
 
     async fn click(&self, args: &Value) -> Result<Output, String> {
         let (width, height) = self.viewport().await?;
+        let mut acting_on = None;
         let (x, y) = match ref_arg(args)? {
             Some(r) => {
                 let backend = self.backend(r)?;
+                acting_on = Some(backend);
                 let by = json!({"backendNodeId": backend});
                 self.call("DOM.describeNode", by.clone()).await.map_err(|_| unknown_ref(r))?;
                 let not_visible = |_| format!("{r} is not visible, so it cannot be clicked.");
@@ -623,6 +819,7 @@ impl Ctx<'_> {
                 _ => return Err("Give a ref, or both x and y.".into()),
             },
         };
+        self.still_approved(acting_on).await?;
         self.input("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y})).await?;
         let button = |kind: &str| json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1});
         self.input("Input.dispatchMouseEvent", button("mousePressed")).await?;
@@ -634,12 +831,16 @@ impl Ctx<'_> {
 
     async fn type_text(&self, args: &Value) -> Result<Output, String> {
         let text = str_arg(args, "text")?;
+        let mut acting_on = None;
         if let Some(r) = ref_arg(args)? {
-            let by = json!({"backendNodeId": self.backend(r)?});
+            let backend = self.backend(r)?;
+            acting_on = Some(backend);
+            let by = json!({"backendNodeId": backend});
             if self.node_is_password(by.clone()).await.map_err(|_| unknown_ref(r))? {
                 return Err(PASSWORD.into());
             }
             self.agent_may_act()?;
+            self.still_approved(acting_on).await?;
             self.call("DOM.focus", by).await.map_err(|_| format!("{r} cannot take the focus."))?;
         }
         // Whatever has the focus now, however it got it: a page script can move the focus.
@@ -650,6 +851,7 @@ impl Ctx<'_> {
             Focus::CaretInField | Focus::Other => return Err(NO_FIELD.into()),
             Focus::Editable => {}
         }
+        self.still_approved(acting_on).await?;
         self.input("Input.insertText", json!({"text": text})).await?;
         Ok(Output::Text(format!("Typed {} characters.", text.chars().count())))
     }
@@ -673,6 +875,7 @@ impl Ctx<'_> {
         if !commands.is_empty() {
             down["commands"] = json!(commands);
         }
+        self.still_approved(None).await?;
         self.input("Input.dispatchKeyEvent", down).await?;
         let up = json!({"type": "keyUp", "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk});
         // Once down, the key is always released.
@@ -683,6 +886,7 @@ impl Ctx<'_> {
     async fn scroll(&self, args: &Value) -> Result<Output, String> {
         let (dx, dy) = (num_arg(args, "dx")?.unwrap_or(0.0), num_arg(args, "dy")?.unwrap_or(0.0));
         let (width, height) = self.viewport().await?;
+        self.still_approved(None).await?;
         self.input("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": width / 2.0, "y": height / 2.0, "deltaX": dx, "deltaY": dy})).await?;
         tokio::time::sleep(SETTLE).await;
         let m = self.call("Page.getLayoutMetrics", json!({})).await?;
@@ -696,6 +900,7 @@ impl Ctx<'_> {
         let previous = history["currentIndex"].as_u64().and_then(|i| i.checked_sub(1)).and_then(|i| entries.get(i as usize));
         let id = previous.and_then(|e| e["id"].as_i64()).ok_or("No page to go back to.")?;
         self.agent_may_act()?;
+        self.still_approved(None).await?;
         let rx = self.state.subscribe();
         self.call("Page.navigateToHistoryEntry", json!({"entryId": id})).await?;
         self.wait_for(rx, |ev| ev.method == "Page.loadEventFired" || ev.method == "Page.navigatedWithinDocument", BACK_WAIT).await;
@@ -703,22 +908,38 @@ impl Ctx<'_> {
     }
 }
 
-/// Runs one tool for a chat. `name` is the tool without the `browser_` prefix.
-pub async fn run_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> Result<Output, String> {
+/// Runs one tool for a chat. `name` is the tool without the `browser_` prefix. `approval` is what
+/// `browser_gate` took from the user's yes.
+pub async fn run_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value, approval: &Approval) -> Result<Output, String> {
     let state = app.state::<BrowserState>();
     // Before a tab is made or a browser started for an agent the user has shut out.
     if state.control(chat_id) == Control::User {
         return Err(TAKEN_OVER.into());
     }
+    // An approval for a page needs that page: no browser is started for one that is gone.
+    if name != "navigate" && matches!(approval, Approval::Bound(_) | Approval::NoPage) && state.tab_ids(chat_id).is_none() {
+        return Err(CHANGED.into());
+    }
     let (cdp, _) = browser::tab(app, chat_id).await?;
-    run_tool_on(&state, &cdp, chat_id, name, args).await
+    run_tool_on(&state, &cdp, chat_id, name, args, approval).await
 }
 
 /// `run_tool` for a browser that is already running.
-pub(crate) async fn run_tool_on(state: &BrowserState, cdp: &Cdp, chat_id: &str, name: &str, args: &Value) -> Result<Output, String> {
+pub(crate) async fn run_tool_on(state: &BrowserState, cdp: &Cdp, chat_id: &str, name: &str, args: &Value, approval: &Approval) -> Result<Output, String> {
     let (target, session) = state.tab_ids(chat_id).ok_or(TAB_GONE)?;
-    let ctx = Ctx { state, cdp, chat: chat_id, target, session };
+    // `navigate` is not bound to a document: it leaves it. An action approved without a page (no
+    // tab then) is for no page that exists now.
+    let bound = match approval {
+        _ if name == "navigate" => None,
+        Approval::NotNeeded => None,
+        Approval::NoPage => return Err(CHANGED.into()),
+        Approval::Bound(b) => Some(b),
+    };
+    let ref_name = args["ref"].as_str().map(str::to_string);
+    let ctx = Ctx { state, cdp, chat: chat_id, target, session, bound, ref_name };
     ctx.agent_may_act()?;
+    // An early refusal, before the tool does anything; each tool checks again before its first effect.
+    ctx.still_approved(ctx.ref_name.as_deref().and_then(|r| state.ref_node(chat_id, r))).await?;
     match name {
         "navigate" => ctx.navigate(args).await,
         "snapshot" => ctx.snapshot().await,
@@ -822,8 +1043,8 @@ mod tests {
         let text = snapshot_text(&nodes, &mut refs);
         assert_eq!(text, "[e1] button \"Go\"\n[e2] textbox");
         assert_eq!(refs.len(), 2);
-        assert_eq!(refs["e1"], 10);
-        assert_eq!(refs["e2"], 12);
+        assert_eq!(refs["e1"], browser::RefInfo { node: 10, role: "button".into(), name: "Go".into() });
+        assert_eq!(refs["e2"], browser::RefInfo { node: 12, role: "textbox".into(), name: String::new() });
     }
 
     #[test]
@@ -951,13 +1172,331 @@ mod tests {
         state.set_control("chat", Control::User);
         let cdp = dead_cdp().await;
         for name in ["navigate", "snapshot", "screenshot", "click", "type", "key", "scroll", "back"] {
-            let err = run_tool_on(&state, &cdp, "chat", name, &json!({"url": "example.com", "text": "x", "keys": "a", "x": 1, "y": 1})).await.err();
+            let err = run_tool_on(&state, &cdp, "chat", name, &json!({"url": "example.com", "text": "x", "keys": "a", "x": 1, "y": 1}), &Approval::NotNeeded).await.err();
             assert_eq!(err.as_deref(), Some(TAKEN_OVER), "{name}");
         }
         // No tab: nothing to act on.
-        assert_eq!(run_tool_on(&state, &cdp, "other", "snapshot", &json!({})).await.err().as_deref(), Some(TAB_GONE));
+        assert_eq!(run_tool_on(&state, &cdp, "other", "snapshot", &json!({}), &Approval::NotNeeded).await.err().as_deref(), Some(TAB_GONE));
         state.set_control("chat", Control::Agent);
-        assert!(run_tool_on(&state, &cdp, "chat", "nope", &json!({})).await.err().unwrap().contains("Unknown browser tool"));
+        assert!(run_tool_on(&state, &cdp, "chat", "nope", &json!({}), &Approval::NotNeeded).await.err().unwrap().contains("Unknown browser tool"));
+    }
+
+    // ----- What an approval is for: the page, the element, and holding only for them -----
+
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    /// What the fake browser says about its page. A test can change it between calls, or have
+    /// the page change while a given call is answered (`switch`: method, loader it then has).
+    struct Fake {
+        loader: String,
+        url: String,
+        title: String,
+        switch: Option<(&'static str, String)>,
+    }
+
+    type Seen = Arc<StdMutex<Vec<Value>>>;
+
+    fn page(loader: &str) -> Arc<StdMutex<Fake>> {
+        Arc::new(StdMutex::new(Fake { loader: loader.into(), url: "https://shop.example/cart?token=abc#top".into(), title: "Cart".into(), switch: None }))
+    }
+
+    /// A browser that records every request and answers the ones an approval or a tool makes. A
+    /// `hang` request is never answered.
+    fn fake_page(page: &Arc<StdMutex<Fake>>, hang: &'static str) -> (Cdp, Seen) {
+        let (client_w, mut browser_r) = tokio::io::duplex(1 << 20);
+        let (mut browser_w, client_r) = tokio::io::duplex(1 << 20);
+        let (cdp, _events) = Cdp::new(client_w, client_r);
+        let seen = Seen::default();
+        let (log, page) = (seen.clone(), page.clone());
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            while let Ok(b) = browser_r.read_u8().await {
+                if b != 0 {
+                    buf.push(b);
+                    continue;
+                }
+                let msg: Value = serde_json::from_slice(&buf).unwrap();
+                buf.clear();
+                let method = msg["method"].as_str().unwrap_or("").to_string();
+                log.lock().unwrap().push(msg.clone());
+                if method == hang {
+                    continue;
+                }
+                let result = {
+                let mut p = page.lock().unwrap();
+                let result = match method.as_str() {
+                    "Target.getTargetInfo" => json!({"targetInfo": {"url": p.url, "title": p.title}}),
+                    "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "main", "loaderId": p.loader}}}),
+                    "Page.getLayoutMetrics" => json!({"cssLayoutViewport": {"clientWidth": 1280, "clientHeight": 800}, "cssVisualViewport": {"pageY": 0}, "cssContentSize": {"height": 800}}),
+                    "DOM.getBoxModel" => json!({"model": {"content": [10, 10, 110, 10, 110, 40, 10, 40]}}),
+                    "DOM.getNodeForLocation" => json!({"backendNodeId": 5}),
+                    "Page.createIsolatedWorld" => json!({"executionContextId": 1}),
+                    "Runtime.evaluate" => json!({"result": {"objectId": "focused"}}),
+                    "DOM.describeNode" => json!({"node": {"localName": "input", "nodeName": "INPUT", "attributes": ["type", "text"]}}),
+                    "Accessibility.getPartialAXTree" if msg["params"]["objectId"] == "focused" => json!({"nodes": [{"role": {"value": "textbox"}, "name": {"value": "Search"}}]}),
+                    "Accessibility.getPartialAXTree" => json!({"nodes": [{"role": {"value": "link"}, "name": {"value": "Docs"}}]}),
+                    "Page.getNavigationHistory" => json!({"currentIndex": 1, "entries": [{"id": 10}, {"id": 11}]}),
+                    _ => json!({}),
+                };
+                if let Some((on, loader)) = p.switch.clone() {
+                    if on == method {
+                        p.loader = loader;
+                    }
+                }
+                result
+                };
+                let _ = browser_w.write_all(&crate::cdp::frame(&json!({"id": msg["id"], "result": result}))).await;
+            }
+        });
+        (cdp, seen)
+    }
+
+    fn methods(seen: &Seen) -> Vec<String> {
+        seen.lock().unwrap().iter().map(|m| m["method"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    /// A state whose chat has a tab and these refs: (ref, node, role, name).
+    fn tab_state(refs: &[(&str, i64, &str, &str)]) -> BrowserState {
+        let state = BrowserState::default();
+        let mut tab = browser::Tab { target: "t".into(), session: "s".into(), refs: HashMap::new() };
+        for (r, node, role, name) in refs {
+            tab.refs.insert(r.to_string(), browser::RefInfo { node: *node, role: role.to_string(), name: name.to_string() });
+        }
+        state.add_tab("chat", tab);
+        state
+    }
+
+    async fn ask(state: &BrowserState, cdp: &Cdp, tool: &str, args: Value) -> Result<Context, String> {
+        approval_context(state, Some(cdp), "chat", tool, &args).await
+    }
+
+    #[tokio::test]
+    async fn an_unknown_ref_is_refused_before_a_box() {
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let (cdp, seen) = fake_page(&page("L1"), "");
+        for tool in ["click", "type"] {
+            let err = ask(&state, &cdp, tool, json!({"ref": "e9", "text": "x"})).await.err();
+            assert_eq!(err, Some(unknown_ref("e9")), "{tool}");
+        }
+        // no tab at all: no ref exists
+        let none = BrowserState::default();
+        assert_eq!(approval_context(&none, None, "chat", "click", &json!({"ref": "e1"})).await.err(), Some(unknown_ref("e1")));
+        assert!(seen.lock().unwrap().is_empty(), "nothing was asked of the browser");
+    }
+
+    #[tokio::test]
+    async fn takeover_is_refused_before_a_box_for_every_action() {
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        state.set_control("chat", Control::User);
+        let (cdp, seen) = fake_page(&page("L1"), "");
+        for tool in ["navigate", "click", "type", "key", "scroll", "back"] {
+            let err = approval_context(&state, Some(&cdp), "chat", tool, &json!({"url": "example.com", "ref": "e1", "text": "x", "keys": "a"})).await.err();
+            assert_eq!(err.as_deref(), Some(TAKEN_OVER), "{tool}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn navigate_shows_the_address_it_will_really_open() {
+        let state = BrowserState::default();
+        let c = approval_context(&state, None, "chat", "navigate", &json!({"url": "example.com"})).await.unwrap();
+        assert_eq!(c.opens, Some(Opens { url: "https://example.com".into(), host: "example.com".into() }));
+        // no tab, no context: only what the address says
+        assert_eq!((c.url, c.title, c.binding), (None, None, None));
+        // the host is the host: not the user part, with its port
+        let c = approval_context(&state, None, "chat", "navigate", &json!({"url": "https://paypal.com@evil.example:8443/x?y=1"})).await.unwrap();
+        assert_eq!(c.opens.unwrap().host, "evil.example:8443");
+        let c = approval_context(&state, None, "chat", "navigate", &json!({"url": "localhost:3000/a"})).await.unwrap();
+        assert_eq!(c.opens, Some(Opens { url: "http://localhost:3000/a".into(), host: "localhost:3000".into() }));
+    }
+
+    #[tokio::test]
+    async fn a_refused_address_is_refused_before_a_box() {
+        let state = BrowserState::default();
+        for bad in ["file:///x", "javascript:alert(1)", "about:blank", "", "https://"] {
+            assert!(approval_context(&state, None, "chat", "navigate", &json!({"url": bad})).await.is_err(), "{bad}");
+        }
+        assert!(approval_context(&state, None, "chat", "navigate", &json!({"url": "file:///x"})).await.unwrap_err().contains("Only http and https"));
+    }
+
+    #[tokio::test]
+    async fn the_context_names_the_page_and_the_element_behind_a_ref() {
+        let state = tab_state(&[("e1", 7, "button", "Pay \"now\"")]);
+        let (cdp, _) = fake_page(&page("L1"), "");
+        let c = ask(&state, &cdp, "click", json!({"ref": "e1"})).await.unwrap();
+        assert_eq!(c.url.as_deref(), Some("https://shop.example/cart?token=abc#top"));
+        assert_eq!(c.title.as_deref(), Some("Cart"));
+        assert_eq!(c.target.as_deref(), Some("button \"Pay \\\"now\\\"\""));
+        assert_eq!(c.binding, Some(Binding { loader_id: "L1".into(), node: Some(7) }));
+        // a type into a ref is for that element too
+        let c = ask(&state, &cdp, "type", json!({"ref": "e1", "text": "x"})).await.unwrap();
+        assert_eq!(c.binding, Some(Binding { loader_id: "L1".into(), node: Some(7) }));
+        // actions that name no element are bound to the document alone
+        for (tool, args) in [("scroll", json!({"dy": 5})), ("back", json!({}))] {
+            let c = ask(&state, &cdp, tool, args).await.unwrap();
+            assert_eq!((c.target, c.binding), (None, Some(Binding { loader_id: "L1".into(), node: None })), "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_click_at_a_point_names_the_element_there_and_a_key_the_focused_one() {
+        let state = tab_state(&[]);
+        let (cdp, seen) = fake_page(&page("L1"), "");
+        let c = ask(&state, &cdp, "click", json!({"x": 20, "y": 30})).await.unwrap();
+        assert_eq!(c.target.as_deref(), Some("link \"Docs\""));
+        assert_eq!(c.binding, Some(Binding { loader_id: "L1".into(), node: None }));
+        let at = seen.lock().unwrap().iter().find(|m| m["method"] == "DOM.getNodeForLocation").cloned().unwrap();
+        assert_eq!((at["params"]["x"].as_f64(), at["params"]["y"].as_f64()), (Some(20.0), Some(30.0)));
+        for (tool, args) in [("type", json!({"text": "hello"})), ("key", json!({"keys": "a"}))] {
+            let c = ask(&state, &cdp, tool, args).await.unwrap();
+            assert_eq!(c.target.as_deref(), Some("textbox \"Search\""), "{tool}");
+        }
+        // what was typed is never sent to the browser to find the element
+        assert!(!seen.lock().unwrap().iter().any(|m| m.to_string().contains("hello")));
+    }
+
+    #[tokio::test]
+    async fn the_page_text_in_the_context_is_one_clean_line_of_at_most_300_characters() {
+        let name = format!("Say \"hi\"\nnow\u{202e}evil\u{200b}{}", "x".repeat(400));
+        let state = tab_state(&[("e1", 7, "button", &name)]);
+        let p = page("L1");
+        p.lock().unwrap().title = format!("T\u{202e}itle\n{}", "y".repeat(400));
+        let (cdp, _) = fake_page(&p, "");
+        let c = ask(&state, &cdp, "click", json!({"ref": "e1"})).await.unwrap();
+        for text in [c.target.unwrap(), c.title.unwrap()] {
+            assert!(text.chars().count() <= 300, "{}", text.chars().count());
+            assert!(!text.chars().any(|c| c.is_control() || crate::board_mcp::is_bidi(c) || crate::board_mcp::is_invisible(c)), "{text:?}");
+        }
+        assert_eq!(shown(&"a".repeat(1000)).chars().count(), 300);
+        assert_eq!(shown("a\u{202e}b\u{200d}c\td\n e"), "abc d e");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_that_does_not_answer_gives_no_context() {
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let (cdp, _) = fake_page(&page("L1"), "Page.getFrameTree");
+        let c = ask(&state, &cdp, "click", json!({"ref": "e1"})).await.unwrap();
+        assert_eq!((c.url, c.title, c.target, c.binding), (None, None, None, None));
+    }
+
+    #[tokio::test]
+    async fn the_event_and_the_audit_page_carry_no_query_or_fragment_where_they_are_kept() {
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let (cdp, _) = fake_page(&page("L1"), "");
+        let c = ask(&state, &cdp, "click", json!({"ref": "e1"})).await.unwrap();
+        // the box shows the address whole
+        assert_eq!(c.event(), json!({"url": "https://shop.example/cart?token=abc#top", "title": "Cart", "target": "button \"Go\""}));
+        // what is kept (the audit log) does not
+        assert_eq!(c.kept(), Some(("https://shop.example/cart".to_string(), Some("button \"Go\"".to_string()))));
+        assert_eq!(strip_query("https://a.example/p?q=1#f"), "https://a.example/p");
+        assert_eq!(strip_query("https://a.example/p#f?x"), "https://a.example/p");
+        assert_eq!(strip_query("https://a.example"), "https://a.example");
+        // no page, nothing kept; navigate shows where it goes
+        let c = approval_context(&BrowserState::default(), None, "chat", "navigate", &json!({"url": "example.com"})).await.unwrap();
+        assert_eq!(c.event(), json!({"opens": {"url": "https://example.com", "host": "example.com"}}));
+        assert_eq!(c.kept(), None);
+    }
+
+    // The grant: it holds for the document it was given for, and for the node behind a ref.
+
+    const CLICK_E1: &str = r#"{"ref": "e1"}"#;
+
+    fn bound(loader: &str, node: Option<i64>) -> Approval {
+        Approval::Bound(Binding { loader_id: loader.into(), node })
+    }
+
+    fn clicked(seen: &Seen) -> bool {
+        methods(seen).iter().any(|m| m.starts_with("Input.dispatch"))
+    }
+
+    #[tokio::test]
+    async fn an_approval_holds_for_the_same_document() {
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let (cdp, seen) = fake_page(&page("L1"), "");
+        let args: Value = serde_json::from_str(CLICK_E1).unwrap();
+        run_tool_on(&state, &cdp, "chat", "click", &args, &bound("L1", Some(7))).await.unwrap();
+        assert!(clicked(&seen));
+        // the tools with no element: the document is enough
+        for (tool, args) in [("scroll", json!({"dy": 5})), ("key", json!({"keys": "Enter"})), ("back", json!({}))] {
+            run_tool_on(&state, &cdp, "chat", tool, &args, &bound("L1", None)).await.unwrap();
+        }
+        run_tool_on(&state, &cdp, "chat", "type", &json!({"text": "hi"}), &bound("L1", None)).await.unwrap();
+        assert!(methods(&seen).contains(&"Input.insertText".to_string()));
+        assert!(methods(&seen).contains(&"Page.navigateToHistoryEntry".to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_refused_on_another_document_and_nothing_is_sent_to_the_page() {
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let (cdp, seen) = fake_page(&page("L2"), "");
+        let cases = [("click", json!({"ref": "e1"})), ("click", json!({"x": 5, "y": 5})), ("type", json!({"text": "hi"})), ("type", json!({"ref": "e1", "text": "hi"})), ("key", json!({"keys": "a"})), ("scroll", json!({"dy": 1})), ("back", json!({}))];
+        for (tool, args) in cases {
+            let err = run_tool_on(&state, &cdp, "chat", tool, &args, &bound("L1", args["ref"].is_string().then_some(7))).await.err();
+            assert_eq!(err.as_deref(), Some(CHANGED), "{tool} {args}");
+        }
+        let sent = methods(&seen);
+        assert!(!clicked(&seen) && !sent.contains(&"DOM.focus".to_string()) && !sent.contains(&"Page.navigateToHistoryEntry".to_string()), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_refused_when_another_node_is_behind_the_ref() {
+        // the approval was for node 7; a new snapshot gave e1 to node 9
+        let state = tab_state(&[("e1", 9, "button", "Delete")]);
+        let (cdp, seen) = fake_page(&page("L1"), "");
+        for (tool, args) in [("click", json!({"ref": "e1"})), ("type", json!({"ref": "e1", "text": "x"}))] {
+            let err = run_tool_on(&state, &cdp, "chat", tool, &args, &bound("L1", Some(7))).await.err();
+            assert_eq!(err.as_deref(), Some(CHANGED), "{tool}");
+        }
+        let sent = methods(&seen);
+        assert!(!clicked(&seen) && !sent.contains(&"DOM.focus".to_string()), "{sent:?}");
+        // the refs were dropped (the document moved on): not the node either
+        let state = tab_state(&[]);
+        let err = run_tool_on(&state, &cdp, "chat", "click", &json!({"ref": "e1"}), &bound("L1", Some(7))).await.err();
+        assert_eq!(err.as_deref(), Some(CHANGED));
+    }
+
+    #[tokio::test]
+    async fn navigate_is_not_bound_to_a_document() {
+        let state = tab_state(&[]);
+        let (cdp, seen) = fake_page(&page("L2"), "");
+        run_tool_on(&state, &cdp, "chat", "navigate", &json!({"url": "example.com"}), &bound("L1", None)).await.unwrap();
+        run_tool_on(&state, &cdp, "chat", "navigate", &json!({"url": "example.com"}), &Approval::NoPage).await.unwrap();
+        assert_eq!(methods(&seen).iter().filter(|m| *m == "Page.navigate").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_approval_given_without_a_page_runs_only_navigate() {
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let (cdp, seen) = fake_page(&page("L1"), "");
+        for (tool, args) in [("click", json!({"ref": "e1"})), ("click", json!({"x": 5, "y": 5})), ("type", json!({"text": "x"})), ("key", json!({"keys": "a"})), ("scroll", json!({})), ("back", json!({}))] {
+            let err = run_tool_on(&state, &cdp, "chat", tool, &args, &Approval::NoPage).await.err();
+            assert_eq!(err.as_deref(), Some(CHANGED), "{tool}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the browser");
+    }
+
+    #[tokio::test]
+    async fn the_page_is_checked_again_right_before_the_first_input() {
+        // the page moves on while the tool is at work, after the first check passed
+        for (tool, args, at) in [
+            ("click", json!({"ref": "e1"}), "DOM.getBoxModel"),
+            ("click", json!({"x": 5, "y": 5}), "Page.getLayoutMetrics"),
+            ("type", json!({"ref": "e1", "text": "x"}), "DOM.describeNode"),
+            ("type", json!({"text": "x"}), "Page.createIsolatedWorld"),
+            ("key", json!({"keys": "a"}), "Page.createIsolatedWorld"),
+            ("scroll", json!({"dy": 1}), "Page.getLayoutMetrics"),
+            ("back", json!({}), "Page.getNavigationHistory"),
+        ] {
+            let state = tab_state(&[("e1", 7, "button", "Go")]);
+            let p = page("L1");
+            p.lock().unwrap().switch = Some((at, "L2".into()));
+            let (cdp, seen) = fake_page(&p, "");
+            let node = args["ref"].is_string().then_some(7);
+            let result = run_tool_on(&state, &cdp, "chat", tool, &args, &bound("L1", node)).await;
+            let sent = methods(&seen);
+            assert_eq!(result.err().as_deref(), Some(CHANGED), "{tool} {args}");
+            assert!(!clicked(&seen) && !sent.contains(&"DOM.focus".to_string()) && !sent.contains(&"Page.navigateToHistoryEntry".to_string()), "{tool}: {sent:?}");
+        }
     }
 
     // ----- Real browser -----
@@ -1049,7 +1588,7 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
 
     impl Real<'_> {
         async fn tool(&self, name: &str, args: Value) -> Result<String, String> {
-            match run_tool_on(self.state, &self.cdp, "chat", name, &args).await? {
+            match run_tool_on(self.state, &self.cdp, "chat", name, &args, &Approval::NotNeeded).await? {
                 Output::Text(t) => Ok(t),
                 Output::Image { png_base64 } => Ok(format!("image:{}", png_base64.len())),
             }
@@ -1077,7 +1616,7 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         async fn open_page(&self, html: &str) {
             let rx = self.state.subscribe();
             self.cdp.call("Page.navigate", json!({"url": data_url(html)}), Some(&self.session)).await.unwrap();
-            let ctx = Ctx { state: self.state, cdp: &self.cdp, chat: "chat", target: String::new(), session: self.session.clone() };
+            let ctx = Ctx { state: self.state, cdp: &self.cdp, chat: "chat", target: String::new(), session: self.session.clone(), bound: None, ref_name: None };
             ctx.wait_for(rx, |ev| ev.method == "Page.loadEventFired", Duration::from_secs(10)).await;
         }
 
@@ -1341,5 +1880,103 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         assert!(state.tab_ids("chat").is_none());
         browser::tab_on(&state, cdp.clone(), "chat").await.unwrap();
         assert!(state.tab_ids("chat").is_some_and(|(t, _)| t != target));
+    }
+
+    // ----- Real browser: approvals -----
+
+    const COUNTER_PAGE: &str = r#"<title>A</title><button id="b" onclick="window.clicks = (window.clicks || 0) + 1">Go</button><input id="t" aria-label="Name">"#;
+
+    /// Runs one tool with the approval the user's yes would have given.
+    async fn approved(page: &Real<'_>, name: &str, args: Value, approval: &Approval) -> Result<Output, String> {
+        run_tool_on(page.state, &page.cdp, "chat", name, &args, approval).await
+    }
+
+    /// The binding the box would have been shown for.
+    async fn bound_for(page: &Real<'_>, tool: &str, args: Value) -> Approval {
+        let ctx = approval_context(page.state, Some(&page.cdp), "chat", tool, &args).await.unwrap();
+        Approval::Bound(ctx.binding.expect("a page to bind to"))
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_the_context_names_the_page_and_the_element() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page(COUNTER_PAGE).await;
+        let go = page.ref_of("button \"Go\"").await;
+        let c = approval_context(&state, Some(&cdp), "chat", "click", &json!({"ref": go})).await.unwrap();
+        assert_eq!((c.title.as_deref(), c.target.as_deref()), (Some("A"), Some("button \"Go\"")));
+        assert!(c.url.as_deref().is_some_and(|u| u.starts_with("data:text/html")), "{:?}", c.url);
+        let at = page.eval("(() => { const r = document.getElementById('b').getBoundingClientRect(); return [r.left + 5, r.top + 5]; })()").await;
+        let c = approval_context(&state, Some(&cdp), "chat", "click", &json!({"x": at[0], "y": at[1]})).await.unwrap();
+        assert_eq!(c.target.as_deref(), Some("button \"Go\""));
+        // text and keys go to the focused element
+        page.eval("document.getElementById('t').focus()").await;
+        for (tool, args) in [("type", json!({"text": "x"})), ("key", json!({"keys": "a"}))] {
+            let c = approval_context(&state, Some(&cdp), "chat", tool, &args).await.unwrap();
+            assert_eq!(c.target.as_deref(), Some("textbox \"Name\""), "{tool}");
+        }
+        // nothing about the page is learned without a tab, and no tab is made for it
+        let none = BrowserState::default();
+        let c = approval_context(&none, Some(&cdp), "other", "scroll", &json!({"dy": 1})).await.unwrap();
+        assert_eq!((c.url, c.binding), (None, None));
+        assert!(none.tab_ids("other").is_none());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_click_approved_on_one_page_is_refused_on_another_and_nothing_is_clicked() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page(COUNTER_PAGE).await;
+        let go = page.ref_of("button \"Go\"").await;
+        let approval = bound_for(&page, "click", json!({"ref": go})).await;
+        // the agent goes elsewhere, to a page with the same button in the same place
+        page.open_page(&COUNTER_PAGE.replace("<title>A</title>", "<title>B</title>")).await;
+        assert_eq!(approved(&page, "click", json!({"ref": go}), &approval).await.err().as_deref(), Some(CHANGED));
+        let at = page.eval("(() => { const r = document.getElementById('b').getBoundingClientRect(); return [r.left + 5, r.top + 5]; })()").await;
+        let by_point = bound_for(&page, "click", json!({"x": at[0], "y": at[1]})).await;
+        page.open_page(COUNTER_PAGE).await;
+        assert_eq!(approved(&page, "click", json!({"x": at[0], "y": at[1]}), &by_point).await.err().as_deref(), Some(CHANGED));
+        assert_eq!(page.eval("window.clicks || 0").await, json!(0));
+        // the same page, reloaded, is another document too
+        let approval = bound_for(&page, "scroll", json!({"dy": 1})).await;
+        page.eval("window.marker = 1; 0").await;
+        cdp.call("Page.reload", json!({}), Some(&page.session)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(page.eval("window.marker || 0").await, json!(0), "the page did not reload");
+        assert_eq!(approved(&page, "scroll", json!({"dy": 1}), &approval).await.err().as_deref(), Some(CHANGED));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_move_inside_the_document_keeps_the_approval() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page(COUNTER_PAGE).await;
+        let go = page.ref_of("button \"Go\"").await;
+        let approval = bound_for(&page, "click", json!({"ref": go})).await;
+        // a single-page app moves to another address in the same document
+        page.eval("history.pushState({}, '', '#next'); location.hash = 'more'; 0").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        approved(&page, "click", json!({"ref": go}), &approval).await.unwrap();
+        assert_eq!(page.eval("window.clicks || 0").await, json!(1));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_another_node_behind_the_same_ref_is_refused() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let two = r#"<title>T</title><button id="one" onclick="window.hit = 'one'">One</button><button id="two" onclick="window.hit = 'two'">Two</button>"#;
+        page.open_page(two).await;
+        let first = page.ref_of("button \"One\"").await;
+        assert_eq!(first, "e1");
+        let approval = bound_for(&page, "click", json!({"ref": first})).await;
+        // the page puts the other button first; the agent's next snapshot gives e1 to it
+        page.eval("document.body.insertBefore(document.getElementById('two'), document.getElementById('one')); 0").await;
+        assert_eq!(page.ref_of("button \"Two\"").await, "e1");
+        assert_eq!(approved(&page, "click", json!({"ref": "e1"}), &approval).await.err().as_deref(), Some(CHANGED));
+        assert_eq!(page.eval("window.hit || null").await, json!(null));
     }
 }

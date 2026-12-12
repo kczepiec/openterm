@@ -426,6 +426,14 @@ pub fn base_allow(servers: &[(String, String)]) -> Vec<String> {
     v
 }
 
+/// The page a browser action was approved for: its address without query and fragment (they can
+/// carry tokens), and the element as the box showed it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AuditPage {
+    pub url: String,
+    pub target: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AuditEntry {
     pub at: u64,
@@ -437,6 +445,9 @@ pub struct AuditEntry {
     pub risk: Level,
     pub decision: String,
     pub reason: Option<String>,
+    /// Browser actions only, and only when there was a page to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<AuditPage>,
 }
 
 const LOG: &str = "agent-audit.jsonl";
@@ -781,7 +792,7 @@ mod tests {
     fn audit_rotates() {
         let dir = std::env::temp_dir().join(format!("ot-audit-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = AuditEntry { at: 1, agent_id: "a".into(), agent: "A".into(), chat_id: "c".into(), tool: "Bash".into(), input: json!({ "command": "ls" }), risk: Level::Low, decision: "allowed".into(), reason: None };
+        let e = AuditEntry { at: 1, agent_id: "a".into(), agent: "A".into(), chat_id: "c".into(), tool: "Bash".into(), input: json!({ "command": "ls" }), risk: Level::Low, decision: "allowed".into(), reason: None, page: None };
         for _ in 0..20 {
             append_to(&dir, &e, 400).unwrap();
         }
@@ -790,6 +801,17 @@ mod tests {
         let all = read_from(&dir, None, 1000);
         assert!(!all.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_entries_with_and_without_a_page_read_back() {
+        let old = r#"{"at":1,"agent_id":"a","agent":"A","chat_id":"c","tool":"Bash","input":{},"risk":"low","decision":"allowed","reason":null}"#;
+        let e: AuditEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(e.page, None);
+        assert!(!serde_json::to_string(&e).unwrap().contains("page"));
+        let e = AuditEntry { page: Some(AuditPage { url: "https://a.example/p".into(), target: Some("button \"Go\"".into()) }), ..e };
+        let back: AuditEntry = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back.page, e.page);
     }
 
     #[test]

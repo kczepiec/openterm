@@ -1,6 +1,6 @@
 // Pure helpers for approval questions in threads (see board_mcp.rs `approve`). Kept apart from
 // agentChat.ts so they can be tested without the Tauri runtime.
-import type { Agent, ApprovalItem, Chat } from "./agentChat";
+import type { Agent, ApprovalItem, BrowserContext, Chat } from "./agentChat";
 
 export type Decision = "allowed" | "always" | "denied" | "answered";
 
@@ -151,7 +151,55 @@ const HIDDEN = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff
 /** Every field of a browser tool's input, one `name: value` line each. Values are JSON, so control
  *  and bidi characters show as escapes. The grant covers the whole input, so the box shows all of it. */
 export function browserLines(input: Record<string, unknown>): string[] {
-  return Object.entries(input).map(([k, v]) => `${k}: ${JSON.stringify(v).replace(HIDDEN, (c) => { const n = c.codePointAt(0)!; return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, "0")}`; })}`);
+  return Object.entries(input).map(([k, v]) => `${k}: ${escapeHidden(JSON.stringify(v))}`);
+}
+
+const escapeHidden = (text: string) => text.replace(HIDDEN, (c) => { const n = c.codePointAt(0)!; return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, "0")}`; });
+const PAGE_TEXT_MAX = 300;
+
+/** Text the page wrote (address, element name) for the box: one line, what cannot be seen shown as
+ *  escapes, and cut. It is data: the box never styles it as its own words. */
+function pageText(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return escapeHidden(text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")).replace(/\s+/g, " ").trim().slice(0, PAGE_TEXT_MAX);
+}
+
+/** The short name of a browser tool: `click` for `mcp__openterm_board__browser_click`. */
+export const browserVerb = (tool: string) => tool.slice(BROWSER_PREFIX.length);
+
+export type BrowserBox = { verb: string; target?: string; host?: string; url?: string };
+
+/** What a browser question says besides its fields: what happens (a key of `agents.apvBrowser_*`),
+ *  to which element, and on which page. For `navigate` the target is the address it will really open
+ *  and the page is that address's host. Without a context there is only what happens. */
+export function browserBox(tool: string, browser: BrowserContext | null | undefined): BrowserBox {
+  const verb = browserVerb(tool);
+  const box: BrowserBox = { verb };
+  if (verb === "navigate") {
+    if (browser?.opens) {
+      box.target = `"${pageText(browser.opens.url).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+      box.host = pageText(browser.opens.host);
+    }
+    return box;
+  }
+  if (browser?.target) box.target = pageText(browser.target);
+  if (browser?.url) {
+    box.url = pageText(browser.url);
+    try { const host = new URL(browser.url).host; if (host) box.host = pageText(host); } catch { /* not an address */ }
+  }
+  return box;
+}
+
+const withoutQuery = (url: string) => url.split(/[?#]/)[0];
+
+/** The context as it is written to storage: the address without its query and fragment (they can
+ *  carry tokens), no title. */
+function storedBrowserContext(b: BrowserContext): BrowserContext {
+  const out: BrowserContext = {};
+  if (b.url) out.url = withoutQuery(b.url);
+  if (b.target) out.target = b.target;
+  if (b.opens) out.opens = { url: withoutQuery(b.opens.url), host: b.opens.host };
+  return out;
 }
 
 const KEY_MODS: Record<string, number> = { alt: 1, option: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
@@ -183,8 +231,12 @@ function storedBrowserInput(tool: string, input: Record<string, unknown>): Recor
 
 /** The chats as they are written to storage. */
 export function redactForStorage(chats: Chat[]): Chat[] {
+  const redact = (i: ApprovalItem): ApprovalItem => {
+    const { browser, ...rest } = { ...i, input: storedBrowserInput(i.tool, i.input) };
+    return browser ? { ...rest, browser: storedBrowserContext(browser) } : rest;
+  };
   return chats.map((c) => (c.items.some((i) => i.role === "approval" && isBrowserTool(i.tool))
-    ? { ...c, items: c.items.map((i) => (i.role === "approval" && isBrowserTool(i.tool) ? { ...i, input: storedBrowserInput(i.tool, i.input) } : i)) }
+    ? { ...c, items: c.items.map((i) => (i.role === "approval" && isBrowserTool(i.tool) ? redact(i) : i)) }
     : c));
 }
 

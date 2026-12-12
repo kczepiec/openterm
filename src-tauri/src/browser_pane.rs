@@ -75,6 +75,9 @@ pub struct Pane {
     frame_seq: AtomicU64,
     // When each tab's next picture may be acknowledged.
     next_ack: StdMutex<HashMap<String, Instant>>,
+    // Sessions of tabs that closed or crashed, so that a picture's late ack cannot put one back in
+    // `next_ack`. Session ids are never reused; a few bytes per closed tab.
+    ended: StdMutex<HashSet<String>>,
     held: StdMutex<HashMap<String, Held>>,
     releases: StdMutex<Vec<Release>>,
     wake: Notify,
@@ -89,6 +92,7 @@ impl Default for Pane {
             pending: StdMutex::default(),
             frame_seq: AtomicU64::new(0),
             next_ack: StdMutex::default(),
+            ended: StdMutex::default(),
             held: StdMutex::default(),
             releases: StdMutex::default(),
             wake: Notify::new(),
@@ -161,6 +165,12 @@ impl Pane {
     /// 15 are asked for in a second. The browser sends the next one only after the ack.
     pub fn ack_delay(&self, session: &str, now: Instant) -> Duration {
         let mut next = self.next_ack.lock().unwrap();
+        // A tab that closed while its picture waited for the page: nothing to pace. `route` marks
+        // the session before it clears the table, and this looks while holding it, so no order of
+        // the two leaves the session in the table.
+        if self.ended.lock().unwrap().contains(session) {
+            return Duration::ZERO;
+        }
         let slot = match next.get(session) {
             Some(&at) if at > now => at,
             _ => now,
@@ -248,6 +258,7 @@ impl Pane {
                 let id = event.params["targetId"].as_str()?;
                 let found = inner.lock().unwrap().tabs.iter().find(|(_, t)| t.target == id).map(|(c, t)| (c.clone(), t.session.clone()));
                 let (chat, session) = found?;
+                self.ended.lock().unwrap().insert(session.clone());
                 self.next_ack.lock().unwrap().remove(&session);
                 self.held.lock().unwrap().remove(&chat);
                 self.pending.lock().unwrap().remove(&chat);
@@ -470,7 +481,10 @@ pub async fn input_with(state: &BrowserState, cdp: &Cdp, chat: &str, input: User
     sent.map(|_| ())
 }
 
+/// Starts the picture of a tab. A stop always goes first, so a picture already running (and an
+/// ack it waits for) is restarted, and the page gets a frame of a still page.
 async fn start_screencast(cdp: &Cdp, session: &str) {
+    stop_screencast(cdp, session).await;
     let params = json!({"format": "jpeg", "quality": 70, "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1, "everyNthFrame": 1});
     let _ = cdp.call("Page.startScreencast", params, Some(session)).await;
 }
@@ -492,22 +506,33 @@ async fn stop_screencast(cdp: &Cdp, session: &str) {
 /// A view (`watcher`, its own id) starts or stops watching the chat's picture. The picture runs
 /// while any view watches. Starting and stopping go one at a time per chat and are decided from
 /// who watches at that moment, so calls that overlap cannot leave the picture in the wrong state.
-pub async fn watch_with(state: &BrowserState, cdp: &Cdp, chat: &str, watcher: &str, on: bool) {
+/// The tab is looked up (`find`) only once the chat's lock is held: one made while this waited
+/// for it is still seen, and its picture starts.
+pub async fn watch_core(state: &BrowserState, find: impl FnOnce() -> Option<Cdp>, chat: &str, watcher: &str, on: bool) {
     let pane = state.pane();
     let lock = pane.chat_lock(chat);
     let _turn = lock.lock().await;
+    let cdp = find();
     let was = pane.watching(chat);
     if on { pane.watch_add(chat, watcher) } else { pane.watch_remove(chat, watcher) }
-    let Some((_, session)) = state.tab_ids(chat) else { return };
+    // No tab yet: the watcher is kept, and the picture starts with the tab.
+    let (Some(cdp), Some((_, session))) = (cdp, state.tab_ids(chat)) else { return };
     if on {
-        // A running picture is restarted, so a view that joins a still page gets one too.
-        if was {
-            stop_screencast(cdp, &session).await;
-        }
-        start_screencast(cdp, &session).await;
+        start_screencast(&cdp, &session).await;
     } else if was && !pane.watching(chat) {
-        stop_screencast(cdp, &session).await;
+        stop_screencast(&cdp, &session).await;
     }
+}
+
+/// `watch_core` for a browser and tab that are running.
+pub async fn watch(state: &BrowserState, chat: &str, watcher: &str, on: bool) {
+    watch_core(state, || browser::existing_tab(state, chat).map(|(cdp, _)| cdp), chat, watcher, on).await;
+}
+
+/// `watch_core` with a connection at hand.
+#[cfg(test)]
+pub async fn watch_with(state: &BrowserState, cdp: &Cdp, chat: &str, watcher: &str, on: bool) {
+    watch_core(state, || Some(cdp.clone()), chat, watcher, on).await;
 }
 
 /// Stops the pictures of chats that lost all their watchers.
@@ -678,16 +703,7 @@ pub async fn browser_open(app: AppHandle, chat_id: String) -> Result<TabInfo, St
 /// A view of the page (`watcher`, an id of its own) watches the chat's picture, or stops.
 #[tauri::command]
 pub async fn browser_watch(app: AppHandle, chat_id: String, watcher: String, on: bool) -> Result<(), String> {
-    let state = app.state::<BrowserState>();
-    match open_tab(&state, &chat_id) {
-        Ok((cdp, _)) => watch_with(&state, &cdp, &chat_id, &watcher, on).await,
-        // No tab yet: the watcher is kept, and the picture starts with the tab.
-        Err(_) => {
-            let lock = state.pane().chat_lock(&chat_id);
-            let _turn = lock.lock().await;
-            if on { state.pane().watch_add(&chat_id, &watcher) } else { state.pane().watch_remove(&chat_id, &watcher) }
-        }
-    }
+    watch(&app.state::<BrowserState>(), &chat_id, &watcher, on).await;
     Ok(())
 }
 
@@ -788,6 +804,11 @@ mod tests {
 
     /// The same, but it answers `slow` only after `ms` milliseconds.
     fn fake_cdp_slow(slow: &'static str, ms: u64) -> (Cdp, Arc<StdMutex<Vec<Value>>>) {
+        fake_cdp_with(slow, ms, json!({}))
+    }
+
+    /// The same, with `replies` (method -> result) for the requests that should get more than a page address.
+    fn fake_cdp_with(slow: &'static str, ms: u64, replies: Value) -> (Cdp, Arc<StdMutex<Vec<Value>>>) {
         let (client_w, mut browser_r) = tokio::io::duplex(1 << 20);
         let (mut browser_w, client_r) = tokio::io::duplex(1 << 20);
         let (cdp, _events) = Cdp::new(client_w, client_r);
@@ -802,7 +823,11 @@ mod tests {
                 }
                 let msg: Value = serde_json::from_slice(&buf).unwrap();
                 buf.clear();
-                let reply = json!({"id": msg["id"], "result": {"targetInfo": {"url": "https://example.com/", "title": "Example"}}});
+                let result = match msg["method"].as_str().and_then(|m| replies.get(m)) {
+                    Some(r) => r.clone(),
+                    None => json!({"targetInfo": {"url": "https://example.com/", "title": "Example"}}),
+                };
+                let reply = json!({"id": msg["id"], "result": result});
                 let delay = msg["method"] == slow;
                 log.lock().unwrap().push(msg);
                 if delay {
@@ -1179,10 +1204,11 @@ mod tests {
         watch_with(&state, &cdp, "chat", "page", true).await;
         watch_with(&state, &cdp, "chat", "view", true).await;
         watch_with(&state, &cdp, "chat", "page", false).await;
-        // the second watcher of a running cast restarts it, so it gets a picture of a still page
-        assert_eq!(casts(&seen), ["start", "stop", "start"]);
+        // every start is preceded by a stop, so the second watcher of a running cast restarts it
+        // and gets a picture of a still page
+        assert_eq!(casts(&seen), ["stop", "start", "stop", "start"]);
         watch_with(&state, &cdp, "chat", "view", false).await;
-        assert_eq!(casts(&seen), ["start", "stop", "start", "stop"]);
+        assert_eq!(casts(&seen), ["stop", "start", "stop", "start", "stop"]);
         let stop = seen.lock().unwrap().iter().rev().find(|m| m["method"] == "Page.stopScreencast").cloned().unwrap();
         assert_eq!(stop["sessionId"], "s");
         let start = seen.lock().unwrap().iter().find(|m| m["method"] == "Page.startScreencast").cloned().unwrap();
@@ -1190,7 +1216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_off_that_overtakes_its_on_leaves_nobody_watching() {
+    async fn an_off_that_comes_while_an_on_is_starting_waits_its_turn_and_stops_the_picture() {
         let state = Arc::new(BrowserState::default());
         state.add_tab("chat", tab("t", "s"));
         let (cdp, seen) = fake_cdp_slow("Page.startScreencast", 300);
@@ -1233,6 +1259,7 @@ mod tests {
         let (cdp, seen) = fake_cdp();
         watch_with(&state, &cdp, "chat", "old-page", true).await;
         watch_with(&state, &cdp, "other", "old-page", true).await;
+        seen.lock().unwrap().clear();
         reset_with(&state, &cdp).await;
         assert!(!state.pane().watching("chat") && !state.pane().watching("other"));
         let stops = wait_for(&seen, "Page.stopScreencast", 2).await;
@@ -1386,16 +1413,65 @@ mod tests {
         let state = Arc::new(BrowserState::default());
         state.add_tab("chat", tab("t", "s"));
         state.set_control("chat", Control::User);
-        let (cdp, seen) = fake_cdp_slow("Page.getNavigationHistory", 200);
+        // two entries, so there is a page to go back to
+        let history = json!({"Page.getNavigationHistory": {"currentIndex": 1, "entries": [{"id": 10}, {"id": 11}]}});
+        let (cdp, seen) = fake_cdp_with("Page.getNavigationHistory", 200, history);
         let back = {
             let (state, cdp) = (state.clone(), cdp.clone());
             tokio::spawn(async move { go_with(&state, &cdp, "chat", Go::Back).await })
         };
         wait_for(&seen, "Page.getNavigationHistory", 1).await;
         state.set_control("chat", Control::Agent);
-        // the fake has no history, so this fails anyway: the point is no entry is ever navigated to
-        let _ = back.await.unwrap();
+        assert_eq!(back.await.unwrap().err().as_deref(), Some(NOT_YOURS));
         assert!(seen.lock().unwrap().iter().all(|m| m["method"] != "Page.navigateToHistoryEntry"));
+    }
+
+    #[tokio::test]
+    async fn a_new_picture_always_starts_with_a_stop() {
+        // a watched tab that is made: no cast of an older tab of the chat can be left running
+        let state = BrowserState::default();
+        let (cdp, seen) = fake_cdp();
+        state.add_tab("chat", tab("t", "s"));
+        state.pane().watch_add("chat", "w");
+        tab_created(&state, &cdp, "chat", "s").await;
+        assert_eq!(casts(&seen), ["stop", "start"]);
+    }
+
+    #[tokio::test]
+    async fn the_tab_is_looked_up_only_after_the_chat_lock_is_held() {
+        let state = Arc::new(BrowserState::default());
+        let lock = state.pane().chat_lock("chat");
+        let turn = lock.lock().await;
+        let looked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = {
+            let (state, looked) = (state.clone(), looked.clone());
+            tokio::spawn(async move {
+                watch_core(&state, move || { looked.store(true, Ordering::SeqCst); None }, "chat", "w", true).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // a tab made meanwhile would be missed if it had been looked up before waiting for the lock
+        assert!(!looked.load(Ordering::SeqCst));
+        drop(turn);
+        watch.await.unwrap();
+        assert!(looked.load(Ordering::SeqCst));
+        // no tab yet: the watcher is kept, and the picture starts with the tab
+        assert!(state.pane().watching("chat"));
+    }
+
+    #[tokio::test]
+    async fn a_late_ack_does_not_put_a_closed_tab_back_in_the_pacing_table() {
+        let state = BrowserState::default();
+        state.add_tab("chat", tab("t", "s"));
+        state.pane().watch_add("chat", "w");
+        let (cdp, seen) = fake_cdp();
+        // a picture waits for the page to confirm it; the tab closes meanwhile
+        state.pane().route(&state.inner, &cdp, &frame_event("s"));
+        let closed = Event { method: "Target.targetDestroyed".into(), params: json!({"targetId": "t"}), session: None };
+        assert_eq!(state.pane().route(&state.inner, &cdp, &closed).as_deref(), Some("chat"));
+        state.pane().frame_done("chat", 1);
+        wait_for(&seen, "Page.screencastFrameAck", 1).await;
+        assert!(!state.pane().next_ack.lock().unwrap().contains_key("s"));
     }
 
     #[test]
@@ -1665,7 +1741,7 @@ mod tests {
         // The agent's own key tool has the same shortcut.
         live.state.set_control("chat", Control::Agent);
         live.eval("t.value = 'again'; t.focus(); t.setSelectionRange(0, 0)").await;
-        crate::browser_tools::run_tool_on(&live.state, &live.cdp, "chat", "key", &json!({"keys": "Meta+a"})).await.ok().unwrap();
+        crate::browser_tools::run_tool_on(&live.state, &live.cdp, "chat", "key", &json!({"keys": "Meta+a"}), &crate::browser_tools::Approval::NotNeeded).await.ok().unwrap();
         assert_eq!(live.eval("[t.selectionStart, t.selectionEnd]").await, json!([0, 5]));
     }
 

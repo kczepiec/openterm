@@ -68,10 +68,19 @@ pub enum Control {
     User,
 }
 
+/// What a snapshot line names: the node, and the role and name the line showed. The approval box
+/// shows the role and name, and the grant holds the node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefInfo {
+    pub node: i64,
+    pub role: String,
+    pub name: String,
+}
+
 pub struct Tab {
     pub target: String,
     pub session: String,
-    pub refs: HashMap<String, i64>,
+    pub refs: HashMap<String, RefInfo>,
 }
 
 #[derive(Default)]
@@ -143,7 +152,9 @@ impl BrowserState {
             return;
         }
         // The event goes out under the lock, so two quick changes reach the page in the order they
-        // happened. The sink only hands the event on; it never calls back here.
+        // happened. The sink only hands the event on; it never calls back here. Emitting under the
+        // lock is safe only while Tauri's `tracing` feature is off (Cargo.toml does not turn it
+        // on): check this before enabling it.
         let mut inner = self.inner.lock().unwrap();
         let before = inner.controls.get(chat_id).copied().unwrap_or(Control::Agent);
         match control {
@@ -166,14 +177,18 @@ impl BrowserState {
     }
 
     /// Replaces the refs of a chat's tab.
-    pub(crate) fn set_refs(&self, chat_id: &str, refs: HashMap<String, i64>) {
+    pub(crate) fn set_refs(&self, chat_id: &str, refs: HashMap<String, RefInfo>) {
         if let Some(tab) = self.inner.lock().unwrap().tabs.get_mut(chat_id) {
             tab.refs = refs;
         }
     }
 
+    pub(crate) fn ref_info(&self, chat_id: &str, r: &str) -> Option<RefInfo> {
+        self.inner.lock().unwrap().tabs.get(chat_id)?.refs.get(r).cloned()
+    }
+
     pub(crate) fn ref_node(&self, chat_id: &str, r: &str) -> Option<i64> {
-        self.inner.lock().unwrap().tabs.get(chat_id)?.refs.get(r).copied()
+        self.ref_info(chat_id, r).map(|i| i.node)
     }
 
     #[cfg(test)]
@@ -825,7 +840,7 @@ mod tests {
         let (cdp, _events) = Cdp::new(w, r);
         let mut waiting = HashMap::new();
         let mut tab = fake_tab();
-        tab.refs.insert("e1".into(), 7);
+        tab.refs.insert("e1".into(), RefInfo { node: 7, role: "button".into(), name: "Go".into() });
         state.add_tab("chat", tab);
         let with_session = |params: Value| Event { method: "Page.frameNavigated".into(), params, session: Some("s".into()) };
         // A frame inside the page keeps them.

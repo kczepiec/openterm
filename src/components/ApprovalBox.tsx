@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, FilePen, Pencil, Plug, ShieldAlert, ShieldCheck, ShieldQuestion, SquareTerminal, X } from "lucide-react";
+import { Check, FilePen, Globe, Pencil, Plug, ShieldAlert, ShieldCheck, ShieldQuestion, SquareTerminal, X } from "lucide-react";
 import { useT } from "../i18n";
 import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
-import { ASK_TOOL, browserLines, enterAllows, isBrowserTool, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
+import { ASK_TOOL, browserBox, browserLines, browserVerb, enterAllows, isBrowserTool, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
 import { QuestionBox } from "./QuestionBox";
 import "./ApprovalBox.css";
 
@@ -43,6 +43,7 @@ function What({ item }: { item: ApprovalItem }) {
 function title(item: ApprovalItem, t: ReturnType<typeof useT>) {
   if (item.tool === "Bash") return { Icon: SquareTerminal, text: t("agents.apvRun") };
   if (EDITS.includes(item.tool)) return { Icon: FilePen, text: t("agents.apvEdit") };
+  if (isBrowserTool(item.tool)) return { Icon: Globe, text: t(`agents.apvBrowser_${browserVerb(item.tool)}`) };
   const [, server = "", tool = item.tool] = item.tool.split("__");
   return { Icon: Plug, text: t("agents.apvTool", { server, tool }) };
 }
@@ -66,6 +67,7 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
   const open = item.state === "pending";
   const waitingSlot = open && isHeld(item.request);
   const head = title(item, t);
+  const page = isBrowserTool(item.tool) ? browserBox(item.tool, item.browser) : null;
 
   const [shownAt] = useState(() => Date.now());
   // never pull focus out of a field the user is typing in
@@ -85,7 +87,7 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
     return (
       <div className={`apv-done ${item.state}`}>
         <Icon size={12} /><span className="apv-done-label">{label}</span>
-        <code>{str(item.input.command ?? item.input.file_path ?? item.tool).split("\n")[0]}</code>
+        <code>{(page ? [head.text, page.target].filter(Boolean).join(" ") : str(item.input.command ?? item.input.file_path ?? item.tool)).split("\n")[0]}</code>
       </div>
     );
   }
@@ -104,9 +106,17 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
       }}>
       <div className="apv-head">
         <head.Icon size={13} /><span>{head.text}</span>
+        {/* what the page calls the element: its words, quoted, and never styled as ours */}
+        {page?.target && <span className="apv-target">{page.target}</span>}
         <span className={`apv-risk ${item.risk}`}><RiskIcon size={11} />{t(`agents.apvRisk_${item.risk}`)}
           {item.reasons.length > 0 && ` · ${item.reasons.map((r) => t(`agents.apvWhy_${r.replace(/ /g, "_")}`)).join(", ")}`}</span>
       </div>
+      {page && (page.host || page.url) && (
+        <div className="apv-where apv-page">
+          {page.host && <span className="apv-pagehost">{page.host}</span>}
+          {page.url && <span className="apv-pageurl">{page.url}</span>}
+        </div>
+      )}
       <What item={item} />
       {(item.cwd || item.host) && (
         <div className="apv-where">

@@ -587,52 +587,104 @@ fn focus_walk() -> String {
     format!("(() => {{ {WALK} return walk(); }})()")
 }
 
-/// The element a node stands for: a text node is its parent element, a pseudo-element the element
-/// it belongs to (`this`). Run in an isolated world.
+/// The element a node stands for: a text node is the element it is shown in (its parent, or for
+/// slotted text the parent of its slot), a pseudo-element the element it belongs to (`this`).
+/// Run in an isolated world.
 const NORMALIZE: &str = r#"function() {
   /*normalize*/
   const get = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
   const parent = get(Node.prototype, 'parentNode');
   const host = get(ShadowRoot.prototype, 'host');
+  const assigned = get(Element.prototype, 'assignedSlot');
+  const assignedText = get(Text.prototype, 'assignedSlot');
+  const next = (c) => (c.nodeType === 1 ? assigned.call(c) : c.nodeType === 3 ? assignedText.call(c) : null) || parent.call(c) || (c instanceof ShadowRoot ? host.call(c) : null);
   let n = this;
   if (typeof CSSPseudoElement !== 'undefined' && n instanceof CSSPseudoElement) n = n.element;
-  for (let i = 0; n && n.nodeType !== 1 && i < 10000; i++) n = parent.call(n) || (n instanceof ShadowRoot ? host.call(n) : null);
+  for (let i = 0; n && (n.nodeType !== 1 || n instanceof HTMLSlotElement) && i < 10000; i++) n = next(n);
   return n;
 }"#;
 
-/// Whether a click on the element found at the point (`h`) reaches the approved element (`this`):
-/// it is the element or inside it, walking the flat tree (slots, shadow roots); or it is inside a
-/// label of the element, and not itself interactive nor inside another interactive element; or
-/// the approved element is a label and `h` is inside its control. An overlay is none of these.
-const HIT: &str = r#"function(h) {
+/// Finds what is at a point inside the open shadow roots of a host (`deep(host, x, y)`), as
+/// the browser says a point on a host is the host. The first element of the root at the point that
+/// belongs to that root, and again inside it. Points are of the viewport of the main frame.
+const DEEP: &str = r#"const deep = (h, x, y) => {
+  const root = get(Element.prototype, 'shadowRoot');
+  for (let i = 0; i < 64 && h && h.nodeType === 1; i++) {
+    const r = root.call(h);
+    if (!r) break;
+    let ox = 0, oy = 0;
+    try {
+      for (let w = h.ownerDocument.defaultView, k = 0; w && k < 16; k++) {
+        const f = w.frameElement;
+        if (!f) break;
+        const b = f.getBoundingClientRect();
+        ox += b.left + f.clientLeft;
+        oy += b.top + f.clientTop;
+        w = f.ownerDocument.defaultView;
+      }
+    } catch (e) {}
+    let inner = null;
+    try { inner = r.elementsFromPoint(x - ox, y - oy).find((el) => Node.prototype.getRootNode.call(el) === r); } catch (e) {}
+    if (!inner) break;
+    h = inner;
+  }
+  return h;
+};"#;
+
+/// `deep` as a function to run on an element (`this`) with the point as arguments.
+fn deep_function() -> String {
+    format!("function(x, y) {{ const get = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get; {DEEP} return deep(this, x, y); }}")
+}
+
+/// What a click at a point reaches, for the approved element (`this`) and the element found there
+/// (`h`; `x`, `y` is the point): true when it is the element, or what is inside it with nothing
+/// interactive between (the click would press the element and nothing else); or when it is inside a
+/// label of the element and not itself interactive; or the element is a label and `h` is inside
+/// its control. The first interactive element between `h` and the approved element is returned
+/// when there is one, as a click would press that and not the element the user was asked about.
+/// False for anything else, an overlay. The walk is of the flat tree: slots, shadow roots, and
+/// from a document to its frame element.
+fn hit_function() -> String {
+    format!(
+        r#"function(h, x, y) {{
   /*hit*/
   const get = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
   const parent = get(Node.prototype, 'parentNode');
   const host = get(ShadowRoot.prototype, 'host');
   const assigned = get(Element.prototype, 'assignedSlot');
   const control = get(HTMLLabelElement.prototype, 'control');
-  const next = (c) => (c.nodeType === 1 && assigned.call(c)) || parent.call(c) || (c instanceof ShadowRoot ? host.call(c) : null);
-  const up = (a, b) => {
+  const frame = (d) => {{ try {{ return d.defaultView.frameElement; }} catch (e) {{ return null; }} }};
+  const next = (c) => (c.nodeType === 1 && assigned.call(c)) || parent.call(c) || (c instanceof ShadowRoot ? host.call(c) : null) || (c.nodeType === 9 ? frame(c) : null);
+  const up = (a, b) => {{
     for (let c = a, i = 0; c && i < 10000; i++, c = next(c)) if (c === b) return true;
     return false;
-  };
-  const interactive = 'a[href],button,input,select,textarea,summary,iframe,[tabindex],[contenteditable]:not([contenteditable=false]),[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=menuitem],[role=tab],[role=option],[role=combobox],[role=textbox],[onclick]';
+  }};
+  const interactive = 'a[href],button,input,select,textarea,summary,iframe,[tabindex]:not([tabindex^="-"]),[contenteditable]:not([contenteditable=false]),[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=tab],[role=option],[role=combobox],[role=textbox],[role=slider],[role=spinbutton],[role=treeitem],[onclick]';
+  const press = (c) => c.nodeType === 1 && (Element.prototype.matches.call(c, interactive) || (c instanceof HTMLLabelElement && !!control.call(c)));
+  {DEEP}
   let e = this;
   if (typeof CSSPseudoElement !== 'undefined' && h instanceof CSSPseudoElement) h = h.element;
   for (let i = 0; h && h.nodeType !== 1 && i < 10000; i++) h = parent.call(h) || (h instanceof ShadowRoot ? host.call(h) : null);
   if (!h) return false;
-  if (up(h, e)) return true;
-  if (e instanceof HTMLLabelElement) {
+  h = deep(h, x, y);
+  let first = null;
+  for (let c = h, i = 0; c && i < 10000; i++, c = next(c)) {{
+    if (c === e) return first || true;
+    if (!first && press(c)) first = c;
+  }}
+  if (e instanceof HTMLLabelElement) {{
     const c = control.call(e);
     if (c && up(h, c)) return true;
-  }
+  }}
   let clean = true;
-  for (let c = h, i = 0; c && i < 10000; i++, c = next(c)) {
+  for (let c = h, i = 0; c && i < 10000; i++, c = next(c)) {{
     if (c instanceof HTMLLabelElement && control.call(c) === e) return clean;
     if (c.nodeType === 1 && Element.prototype.matches.call(c, interactive)) clean = false;
-  }
+  }}
   return false;
-}"#;
+}}"#
+    )
+}
 
 /// True when `this` is an editing host that holds the text selection. `isContentEditable` is
 /// inherited, so a link or button inside an editor, or a page in design mode, has it too while
@@ -872,7 +924,17 @@ impl Ctx<'_> {
     /// The element at a point, as an element.
     async fn node_at(&self, x: f64, y: f64) -> Result<i64, String> {
         let node = self.raw_node_at(x, y).await?;
-        self.element_of(node).await
+        let element = self.element_of(node).await?;
+        // a host of an open shadow root is what the browser finds for what is shown inside it
+        let d = self.call("DOM.describeNode", json!({"backendNodeId": element})).await?;
+        if !d["node"]["shadowRoots"].as_array().is_some_and(|r| r.iter().any(|r| r["shadowRootType"] == "open")) {
+            return Ok(element);
+        }
+        let (_, id) = self.node_in_world(element).await?;
+        let r = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": deep_function(), "arguments": [{"value": x}, {"value": y}], "returnByValue": false})).await?;
+        let inner = r["result"]["objectId"].as_str().ok_or("no element")?;
+        let d = self.call("DOM.describeNode", json!({"objectId": inner})).await?;
+        d["node"]["backendNodeId"].as_i64().ok_or_else(|| "no element".to_string())
     }
 
     /// The element at a point of the viewport: the line the box shows, its node, and its name to
@@ -962,24 +1024,34 @@ impl Ctx<'_> {
     /// The one hit test: stops unless a click at (x, y) of the viewport lands on the element the
     /// user approved. For a point that is the element found there when the user was asked (the
     /// same node, not one inside it: a body found then holds nothing put on it later); for a ref
-    /// it is the element, anything inside it, or what `HIT` allows.
+    /// it is the element, anything inside it, or what `hit_function` allows.
     async fn hit(&self, expect: Expect, x: f64, y: f64) -> Result<(), String> {
         let check = async {
             match expect {
-                Expect::Same(node) => Ok::<bool, String>(self.node_at(x, y).await? == node),
+                Expect::Same(node) => Ok::<Option<String>, String>((self.node_at(x, y).await? != node).then(|| COVERED.to_string())),
                 Expect::Ref(element) => {
                     let found = self.raw_node_at(x, y).await?;
                     let (context, h) = self.node_in_world(found).await?;
                     let e = self.call("DOM.resolveNode", json!({"backendNodeId": element, "executionContextId": context})).await?;
                     let e = e["object"]["objectId"].as_str().ok_or("no node")?;
-                    let r = self.call("Runtime.callFunctionOn", json!({"objectId": e, "functionDeclaration": HIT, "arguments": [{"objectId": h}], "returnByValue": true})).await?;
-                    Ok(r["result"]["value"] == true)
+                    let r = self.call("Runtime.callFunctionOn", json!({"objectId": e, "functionDeclaration": hit_function(), "arguments": [{"objectId": h}, {"value": x}, {"value": y}], "returnByValue": false})).await?;
+                    if r["result"]["value"] == true {
+                        return Ok(None);
+                    }
+                    match r["result"]["objectId"].as_str() {
+                        // the click would press this one
+                        Some(id) => {
+                            let (shown, _) = self.describe_element(json!({"objectId": id})).await.ok_or("no element")?;
+                            Ok(Some(format!("The click would land on {shown}, not on the approved element. Use that element's ref.")))
+                        }
+                        None => Ok(Some(COVERED.to_string())),
+                    }
                 }
             }
         };
         match check.await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(COVERED.into()),
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => Err(refusal),
             Err(_) => Err(HIT_FAILED.into()),
         }
     }
@@ -1175,9 +1247,20 @@ impl Ctx<'_> {
                 // scrolling is an effect on the page too
                 self.agent_may_act()?;
                 self.call("DOM.scrollIntoViewIfNeeded", by.clone()).await.map_err(not_visible)?;
-                let model = self.call("DOM.getBoxModel", by).await.map_err(not_visible)?;
-                let quad: Vec<f64> = model["model"]["content"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
-                click_point(&quad, width, height).ok_or_else(|| format!("{r} is not visible, so it cannot be clicked."))?
+                // text is clicked where its own lines are, never in the middle of its element, where
+                // something else can stand: the first of its quads that shows (a text can wrap)
+                let own = if element != backend { self.call("DOM.getContentQuads", json!({"backendNodeId": backend})).await.ok() } else { None };
+                let point = match own {
+                    Some(q) => q["quads"].as_array().and_then(|quads| {
+                        quads.iter().find_map(|q| click_point(&q.as_array()?.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>(), width, height))
+                    }),
+                    None => {
+                        let model = self.call("DOM.getBoxModel", by).await.map_err(not_visible)?;
+                        let quad: Vec<f64> = model["model"]["content"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
+                        click_point(&quad, width, height)
+                    }
+                };
+                point.ok_or_else(|| format!("{r} is not visible, so it cannot be clicked."))?
             }
             None => match (num_arg(args, "x")?, num_arg(args, "y")?) {
                 (Some(x), Some(y)) => {
@@ -3065,6 +3148,110 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         let err = approved(&page, "type", json!({"text": "x"}), &typing).await.err();
         assert!(err.as_deref().is_some_and(|e| refusals.contains(&e)), "{err:?}");
         assert_eq!(page.eval("document.querySelector('input').value").await, json!(""));
+        assert_eq!(page.hits().await, 0);
+    }
+
+    /// Records what a click reaches, first element with an id on the path (inside shadow roots too), in `window.got`.
+    const RECORD: &str = "<script>window.got = ''; document.addEventListener('click', (e) => { const t = e.composedPath().find((n) => n.id) || e.composedPath()[0]; window.got += (t.id || t.nodeName) + ','; }, true);</script>";
+
+    async fn click_ref_of(page: &Real<'_>, html: &str, node: &str) -> (Result<Output, String>, String) {
+        page.open_page(&format!("{html}{RECORD}")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        page.forge_ref(node).await;
+        let approval = bound_for(page, "click", json!({"ref": "e1"})).await;
+        let r = approved(page, "click", json!({"ref": "e1"}), &approval).await;
+        (r, page.eval("window.got").await.as_str().unwrap_or("?").to_string())
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_click_approved_on_text_goes_to_the_text_and_not_to_a_button_beside_it() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let text = "[...document.getElementById('t').childNodes].find((n) => n.nodeType === 3)";
+        // the text and the button side by side: the middle of the parent is the button
+        let beside = "<div id=t style=\"position:absolute;left:10px;top:10px;width:300px\"><span style=\"display:inline-block;width:20px\"></span>Keep this file <button id=b style=\"width:200px;height:30px\">Delete everything</button></div>";
+        let link = "<p id=t style=\"position:absolute;left:10px;top:10px;width:500px\">By continuing you agree to the <a id=a href=\"#x\" style=\"display:inline-block;width:400px\">terms and the long rest of it</a></p>";
+        let wrapped = "<p id=t style=\"position:absolute;left:10px;top:10px;width:90px;font-size:16px\">aaaa bbbb cccc dddd <button id=b style=\"width:80px;height:26px\">Del</button></p>";
+        let far = "<div style=\"height:3000px\"></div><p id=t style=\"width:400px\">Far text here <button id=b style=\"width:200px\">Press</button></p>";
+        for (name, html) in [("beside", beside), ("link", link), ("wrapped", wrapped), ("scrolled", far)] {
+            let (r, got) = click_ref_of(&page, html, text).await;
+            assert!(r.is_ok(), "{name}: {:?}", r.err());
+            assert_eq!(got, "t,", "{name}: the click reached {got}");
+        }
+        // a container with a button in its middle: refused, naming the button, nothing pressed
+        let container = "<ul><li id=t style=\"width:300px;height:60px;list-style:none\"><button id=b style=\"position:relative;left:100px;top:10px;width:100px;height:40px\">Delete</button></li></ul>";
+        let (r, got) = click_ref_of(&page, container, "document.getElementById('t')").await;
+        let err = r.err().unwrap_or_default();
+        assert!(err.starts_with("The click would land on") && err.contains("Delete") && err.contains("Use that element's ref."), "{err}");
+        assert_eq!(got, "");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_shadow_host_is_looked_into_and_only_the_approved_button_passes() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let slot = "<my-b id=h style=\"position:absolute;left:10px;top:10px\">Buy now</my-b><script>customElements.define('my-b', class extends HTMLElement { constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<button id=sb style=\"width:150px;height:40px\"><slot></slot></button>'; } });</script>";
+        for (name, node) in [("the button", "document.getElementById('h').shadowRoot.getElementById('sb')"), ("the text", "document.getElementById('h').firstChild")] {
+            let (r, got) = click_ref_of(&page, slot, node).await;
+            assert!(r.is_ok(), "{name}: {:?}", r.err());
+            assert_eq!(got, "sb,", "{name}: {got}");
+        }
+        // by a point, asking and clicking name the same element
+        page.open_page(&format!("{slot}{RECORD}")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let at = page.eval("(() => { const r = document.getElementById('h').getBoundingClientRect(); return [r.left + 20, r.top + 10]; })()").await;
+        let args = json!({"x": at[0], "y": at[1]});
+        let c = approval_context(&state, Some(&cdp), "chat", "click", &args).await.unwrap();
+        assert_eq!(c.target.as_deref(), Some("button \"Buy now\""));
+        approved(&page, "click", args, &Approval::Bound(c.binding.unwrap())).await.unwrap();
+        assert_eq!(page.eval("window.got").await, json!("sb,"));
+        // two buttons in one root, the second on top of the first: only the approved one passes
+        let two = "<my-b id=h style=\"position:absolute;left:10px;top:10px\"></my-b><script>customElements.define('my-b', class extends HTMLElement { constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<button id=a style=\"position:absolute;left:0;top:0;width:100px;height:40px\">A</button><button id=b style=\"position:absolute;left:0;top:0;width:100px;height:40px\">B</button>'; } });</script>";
+        let (r, got) = click_ref_of(&page, two, "document.getElementById('h').shadowRoot.getElementById('a')").await;
+        assert_eq!(r.err().as_deref(), Some(COVERED));
+        assert_eq!(got, "");
+        let (r, got) = click_ref_of(&page, two, "document.getElementById('h').shadowRoot.getElementById('b')").await;
+        assert!(r.is_ok());
+        assert_eq!(got, "b,");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_ref_to_an_element_in_a_same_site_frame_is_clicked() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let html = "<iframe id=f srcdoc=\"<button id=t style='position:absolute;left:5px;top:5px;width:80px;height:30px'>in</button><script>window.got = ''; t.onclick = () => { parent.hit = (parent.hit || 0) + 1; }</script>\" style=\"position:absolute;left:100px;top:100px;width:300px;height:200px\"></iframe>";
+        page.open_page(html).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        page.forge_ref("document.getElementById('f').contentDocument.getElementById('t')").await;
+        let approval = bound_for(&page, "click", json!({"ref": "e1"})).await;
+        let r = approved(&page, "click", json!({"ref": "e1"}), &approval).await;
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(page.hits().await, 1);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_ref_to_a_same_site_frame_itself_is_clicked_unless_a_button_is_inside() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let frame = |inner: &str| format!("<iframe id=f srcdoc=\"<p style='margin:0'>plain text</p>{inner}<script>document.addEventListener('click', () => {{ parent.hit = (parent.hit || 0) + 1; }}, true)</script>\" style=\"position:absolute;left:100px;top:100px;width:300px;height:200px\"></iframe>");
+        page.open_page(&frame("")).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        page.forge_ref("document.getElementById('f')").await;
+        let approval = bound_for(&page, "click", json!({"ref": "e1"})).await;
+        let r = approved(&page, "click", json!({"ref": "e1"}), &approval).await;
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(page.hits().await, 1);
+        // a button in the middle of the frame is pressed by a click there: refused
+        page.open_page(&frame("<button style='position:absolute;left:100px;top:70px;width:100px;height:40px'>Delete</button>")).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        page.forge_ref("document.getElementById('f')").await;
+        let approval = bound_for(&page, "click", json!({"ref": "e1"})).await;
+        let err = approved(&page, "click", json!({"ref": "e1"}), &approval).await.err().unwrap_or_default();
+        assert!(err.starts_with("The click would land on") && err.contains("Delete"), "{err}");
         assert_eq!(page.hits().await, 0);
     }
 }

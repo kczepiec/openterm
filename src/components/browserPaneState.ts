@@ -170,15 +170,14 @@ export function createWatchChain(send: (on: boolean) => Promise<unknown>, ready:
   };
 }
 
-/** What the URL field shows: what the user is typing, else the page's address as shown. */
-export const urlShown = (draft: string | null, shown: string): string => draft ?? shown;
-
-/** On focus: the draft starts from the raw address only when the shown text differs from it (cut,
- *  hidden characters escaped); otherwise there is no draft and the field keeps following the page. */
-export const urlOnFocus = (raw: string, shown: string): string | null => (raw === shown ? null : raw);
+/** What the URL field shows. Focused with You in control: the draft, else the raw address (so a first
+ *  change starts from the real address, not from the cut or escaped display text). Otherwise the display
+ *  text, which follows the page. The draft is set only by a change, never by focus. */
+export const urlShown = (draft: string | null, focused: boolean, isUser: boolean, raw: string, display: string): string =>
+  focused && isUser ? draft ?? raw : display;
 
 /** The address to open on Enter, or null when the user changed nothing. */
-export const urlSubmit = (draft: string | null, raw: string): string | null => (draft !== null && draft !== raw ? draft : null);
+export const urlSubmit = (draft: string | null): string | null => (draft ? draft : null);
 
 /** Text that arrived as an `input` event and no key event sent: emoji picker, dictation, accent
  *  popups. Composition is sent once, at compositionend, never here. */
@@ -191,17 +190,19 @@ export function inputText(inputType: string, isComposing: boolean, value: string
 
 type Held = { button: "left" | "middle" | "right"; pt: Point; count: number; mods: number; sent: boolean; released: boolean; cancelled: boolean };
 
-/** The mouse buttons held down, by button. A press waits (`down`) while the take over from the agent
- *  is answered, then `ready` gives what to send. Whatever the outcome, no press is left without its
- *  release: cancelled before it was sent it is never sent; sent, `cancelAll` releases it. */
+/** The mouse buttons held down. A press waits (`down`) while the take over from the agent is
+ *  answered, then `ready` gives what to send. A press already let go stays in line (a fast double
+ *  click keeps its first click). Whatever the outcome, no press is left without its release:
+ *  cancelled before it was sent it is never sent; sent, `cancelAll` releases it. */
 export class Presses {
-  private held = new Map<string, Held>();
+  private held: Held[] = [];
 
   down(button: Held["button"], pt: Point, count: number, mods: number): Held {
-    const old = this.held.get(button);
-    if (old) old.cancelled = true;
+    // a button still down (not let go) when it goes down again is stale
+    for (const o of this.held) if (o.button === button && !o.released && !o.sent) o.cancelled = true;
+    this.held = this.held.filter((o) => !o.cancelled);
     const h: Held = { button, pt, count, mods, sent: false, released: false, cancelled: false };
-    this.held.set(button, h);
+    this.held.push(h);
     return h;
   }
 
@@ -211,43 +212,43 @@ export class Presses {
 
   /** After the take over was answered: the press (and its release, if the button was let go meanwhile). */
   ready(h: Held): MouseInput[] {
-    if (h.cancelled || this.held.get(h.button) !== h) return [];
+    if (h.cancelled || !this.held.includes(h)) return [];
     h.sent = true;
     const out = [this.mouse("mousePressed", h)];
-    if (h.released) { out.push(this.mouse("mouseReleased", h)); this.held.delete(h.button); }
+    if (h.released) { out.push(this.mouse("mouseReleased", h)); this.held = this.held.filter((o) => o !== h); }
     return out;
   }
 
   /** The take over failed: forget the press. */
   fail(h: Held): void {
     h.cancelled = true;
-    if (this.held.get(h.button) === h) this.held.delete(h.button);
+    this.held = this.held.filter((o) => o !== h);
   }
 
   /** The button went up: the release to send, or null (not held, or its press is still waiting). */
   up(button: Held["button"], pt: Point, mods: number): MouseInput | null {
-    const h = this.held.get(button);
+    const h = [...this.held].reverse().find((o) => o.button === button && !o.released);
     if (!h) return null;
     if (!h.sent) { h.released = true; return null; }
-    this.held.delete(button);
+    this.held = this.held.filter((o) => o !== h);
     return this.mouse("mouseReleased", h, pt, mods);
   }
 
   /** The button to report on a move: "none", the held one, or null while a press is waiting. */
   moveButton(): MouseInput["button"] | null {
     let button: MouseInput["button"] = "none";
-    for (const h of this.held.values()) { if (!h.sent) return null; button = h.button; }
+    for (const h of this.held) { if (!h.sent) { if (!h.released) return null; } else button = h.button; }
     return button;
   }
 
   /** Remembers where the pointer is, for a release that comes without a position. */
-  track(pt: Point): void { for (const h of this.held.values()) if (h.sent) h.pt = pt; }
+  track(pt: Point): void { for (const h of this.held) if (h.sent) h.pt = pt; }
 
-  /** Focus lost, pane closed: waiting presses are cancelled, sent ones released. */
+  /** Focus lost, pane closed, tab gone: waiting presses are cancelled, sent ones released. */
   cancelAll(): MouseInput[] {
     const out: MouseInput[] = [];
-    for (const h of this.held.values()) { if (h.sent) out.push(this.mouse("mouseReleased", h)); else h.cancelled = true; }
-    this.held.clear();
+    for (const h of this.held) { if (h.sent) out.push(this.mouse("mouseReleased", h)); else h.cancelled = true; }
+    this.held = [];
     return out;
   }
 }
@@ -261,27 +262,41 @@ export type Tab = {
   /** The one automatic reopen after `browser-gone` is free: true at the start and after every frame. */
   canReopen: boolean;
   control: "agent" | "user";
-  /** A `browser-control` event came since the open started; a later answer of the open is older. */
+  page: { url: string; title: string };
+  /** Count of opens started; an answer of an older one is ignored. */
+  attempt: number;
+  /** A `browser-control` / `browser-page` event came since the open started; the open's answer is older. */
   controlSeen: boolean;
+  pageSeen: boolean;
 };
 export type TabEvent =
-  | { type: "start" } | { type: "opened"; control: "agent" | "user" } | { type: "failed"; noBrowser: boolean }
-  | { type: "frame" } | { type: "control"; control: "agent" | "user" } | { type: "gone" } | { type: "retry" };
+  | { type: "start" } | { type: "opened"; attempt: number; control: "agent" | "user"; url: string; title: string }
+  | { type: "failed"; attempt: number; noBrowser: boolean }
+  | { type: "frame" } | { type: "control"; control: "agent" | "user" } | { type: "page"; url: string; title: string }
+  | { type: "gone" } | { type: "retry" };
 
-export const initialTab = (control: "agent" | "user" = "agent"): Tab => ({ phase: "starting", hasFrame: false, canReopen: true, control, controlSeen: false });
+export const initialTab = (control: "agent" | "user" = "agent"): Tab =>
+  ({ phase: "starting", hasFrame: false, canReopen: true, control, page: { url: "", title: "" }, attempt: 0, controlSeen: false, pageSeen: false });
 
-/** The pane's state: open, picture, control and the reopen rule. `gone` reopens once (phase goes to
- *  "starting", the caller opens again), and again only after a frame arrived; otherwise the empty
- *  state shows. The picture is dropped while reopening. */
+/** The pane's state: open, picture, control, page and the reopen rule. `start` begins an open (read
+ *  `attempt` after it); only the answer of the newest open counts, and it never overwrites what a
+ *  newer event set. `gone` reopens once (phase goes to "starting", the caller opens again), and again
+ *  only after a frame arrived; otherwise the empty state shows. The picture is dropped while reopening.
+ *  A frame shows the page whatever the open said so far. */
 export function tabReduce(s: Tab, e: TabEvent): Tab {
   switch (e.type) {
-    case "start": return { ...s, phase: "starting", controlSeen: false };
-    case "opened": return { ...s, phase: "live", control: s.controlSeen ? s.control : e.control };
-    case "failed": return { ...s, phase: e.noBrowser ? "nobrowser" : "failed" };
-    case "frame": return { ...s, phase: s.phase === "gone" ? "live" : s.phase, hasFrame: true, canReopen: true };
+    case "start": return { ...s, phase: "starting", attempt: s.attempt + 1, controlSeen: false, pageSeen: false };
+    case "opened":
+      if (e.attempt !== s.attempt) return s;
+      return { ...s, phase: "live", control: s.controlSeen ? s.control : e.control, page: s.pageSeen ? s.page : { url: e.url, title: e.title } };
+    case "failed":
+      if (e.attempt !== s.attempt || s.hasFrame) return s;
+      return { ...s, phase: e.noBrowser ? "nobrowser" : "failed" };
+    case "frame": return { ...s, phase: s.phase === "nobrowser" ? s.phase : "live", hasFrame: true, canReopen: true };
     case "control": return { ...s, control: e.control, controlSeen: true };
-    case "gone": return s.canReopen ? { ...s, phase: "starting", hasFrame: false, canReopen: false, controlSeen: false } : { ...s, phase: "gone", hasFrame: false };
-    case "retry": return { ...s, phase: "starting", hasFrame: false, canReopen: false, controlSeen: false };
+    case "page": return { ...s, page: { url: e.url, title: e.title }, pageSeen: true };
+    case "gone": return s.canReopen ? { ...s, phase: "starting", hasFrame: false, canReopen: false } : { ...s, phase: "gone", hasFrame: false };
+    case "retry": return { ...s, phase: "starting", hasFrame: false, canReopen: false };
   }
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   InputQueue, Presses, clickCount, createWatchChain, initialTab, inputText, isEscapeHatch, isNoBrowser, keyInput, keyUpOf, modifiers, pasteText,
-  tabReduce, toPage, toPageClamped, urlOnFocus, urlShown, urlSubmit, wheelPixels, type PaneInput, type Tab,
+  tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type PaneInput, type Tab,
 } from "./browserPaneState";
 
 const PAGE = { width: 1280, height: 800 };
@@ -188,20 +188,20 @@ describe("InputQueue", () => {
 });
 
 describe("URL field", () => {
-  it("editing starts from the raw address only when the shown text differs; focus alone changes nothing", () => {
-    expect(urlOnFocus("https://a.test/", "https://a.test/")).toBeNull();
-    expect(urlOnFocus("https://a.test/\u202e", "https://a.test/\\u202e")).toBe("https://a.test/\u202e");
+  const raw = "https://a.test/\u202e", display = "https://a.test/\\u202e";
+  it("focus alone shows the display text when not editing, and keeps following the page", () => {
+    expect(urlShown(null, false, true, raw, display)).toBe(display);
+    expect(urlShown(null, true, false, raw, display)).toBe(display);
   });
-  it("Enter without a change does nothing; a change goes", () => {
-    expect(urlSubmit(null, "https://a.test/")).toBeNull();
-    expect(urlSubmit("https://a.test/", "https://a.test/")).toBeNull();
-    expect(urlSubmit("https://b.test/", "https://a.test/")).toBe("https://b.test/");
+  it("focused with You: the raw address until the first change, then the draft (also when control became You while focused)", () => {
+    expect(urlShown(null, true, true, raw, display)).toBe(raw);
+    expect(urlShown("https://b.", true, true, raw, display)).toBe("https://b.");
+    expect(urlShown("", true, true, raw, display)).toBe("");
   });
-  it("follows the page unless the user is typing; Escape (no draft) restores the page", () => {
-    expect(urlShown(null, "https://a.test/")).toBe("https://a.test/");
-    expect(urlShown("https://b.", "https://a.test/")).toBe("https://b.");
-    expect(urlShown("", "https://a.test/")).toBe("");
-    expect(urlShown(null, "https://c.test/")).toBe("https://c.test/");
+  it("Enter with no draft does nothing; with a draft it goes", () => {
+    expect(urlSubmit(null)).toBeNull();
+    expect(urlSubmit("")).toBeNull();
+    expect(urlSubmit("https://b.test/")).toBe("https://b.test/");
   });
 });
 
@@ -276,6 +276,15 @@ describe("Presses", () => {
     expect(p.ready(h).map((i) => (i as { type: string }).type)).toEqual(["mousePressed", "mouseReleased"]);
     expect(p.cancelAll()).toEqual([]);
   });
+  it("a fast second press does not cancel a first one already released", () => {
+    const p = new Presses();
+    const a = p.down("left", pt, 1, 0);
+    p.up("left", pt, 0);
+    const b = p.down("left", pt, 2, 0);
+    expect(p.ready(a).map((i) => i.type)).toEqual(["mousePressed", "mouseReleased"]);
+    expect(p.ready(b).map((i) => i.type)).toEqual(["mousePressed"]);
+    expect(p.up("left", pt, 0)).toMatchObject({ type: "mouseReleased", clickCount: 2 });
+  });
   it("a press cancelled while pending is never sent", () => {
     const p = new Presses();
     const h = p.down("left", pt, 1, 0);
@@ -306,31 +315,44 @@ describe("Presses", () => {
 
 describe("tab state", () => {
   const run = (s: Tab, ...evs: Parameters<typeof tabReduce>[1][]) => evs.reduce(tabReduce, s);
+  const opened = (attempt: number, control: "agent" | "user" = "agent", url = "u", title = "t"): Parameters<typeof tabReduce>[1] => ({ type: "opened", attempt, control, url, title });
   it("shows starting until the first frame", () => {
-    let s = run(initialTab(), { type: "opened", control: "agent" });
+    let s = run(initialTab(), { type: "start" }, opened(1));
     expect(s).toMatchObject({ phase: "live", hasFrame: false });
     s = run(s, { type: "frame" });
     expect(s.hasFrame).toBe(true);
   });
   it("reopens once on gone, again only after a frame; the picture goes away while reopening", () => {
-    let s = run(initialTab(), { type: "opened", control: "agent" }, { type: "frame" });
+    let s = run(initialTab(), { type: "start" }, opened(1), { type: "frame" });
     s = run(s, { type: "gone" });
     expect(s).toMatchObject({ phase: "starting", hasFrame: false, canReopen: false });
-    s = run(s, { type: "opened", control: "agent" }, { type: "gone" });
+    s = run(s, { type: "start" }, opened(2), { type: "gone" });
     expect(s.phase).toBe("gone");
     s = run(s, { type: "retry" });
     expect(s).toMatchObject({ phase: "starting", canReopen: false });
-    s = run(s, { type: "opened", control: "agent" }, { type: "frame" }, { type: "gone" });
+    s = run(s, { type: "start" }, opened(3), { type: "frame" }, { type: "gone" });
     expect(s.phase).toBe("starting");
   });
-  it("a late open answer does not overwrite a newer control event", () => {
-    let s = run(initialTab(), { type: "start" }, { type: "control", control: "user" }, { type: "opened", control: "agent" });
-    expect(s.control).toBe("user");
-    s = run(s, { type: "start" }, { type: "opened", control: "agent" });
-    expect(s.control).toBe("agent");
+  it("a late open answer does not overwrite a newer control event or page event", () => {
+    let s = run(initialTab(), { type: "start" }, { type: "control", control: "user" }, { type: "page", url: "new", title: "N" }, opened(1, "agent", "old", "O"));
+    expect(s).toMatchObject({ control: "user", page: { url: "new", title: "N" } });
+    s = run(s, { type: "start" }, opened(2, "agent", "again", "A"));
+    expect(s).toMatchObject({ control: "agent", page: { url: "again", title: "A" } });
+  });
+  it("an answer of an older attempt is ignored", () => {
+    const s = run(initialTab(), { type: "start" }, { type: "start" }, opened(1, "user"), { type: "failed", attempt: 1, noBrowser: true });
+    expect(s).toMatchObject({ phase: "starting", control: "agent" });
+    expect(run(s, opened(2, "user")).control).toBe("user");
   });
   it("tells no browser from other failures", () => {
-    expect(run(initialTab(), { type: "failed", noBrowser: true }).phase).toBe("nobrowser");
-    expect(run(initialTab(), { type: "failed", noBrowser: false }).phase).toBe("failed");
+    expect(run(initialTab(), { type: "start" }, { type: "failed", attempt: 1, noBrowser: true }).phase).toBe("nobrowser");
+    expect(run(initialTab(), { type: "start" }, { type: "failed", attempt: 1, noBrowser: false }).phase).toBe("failed");
+  });
+  it("a frame lifts failed and gone, and one before the open answer is not a blank stage", () => {
+    expect(run(initialTab(), { type: "start" }, { type: "failed", attempt: 1, noBrowser: false }, { type: "frame" }).phase).toBe("live");
+    expect(run(initialTab(), { type: "start" }, { type: "frame" })).toMatchObject({ phase: "live", hasFrame: true });
+  });
+  it("a failed answer after a frame does not hide the picture", () => {
+    expect(run(initialTab(), { type: "start" }, { type: "frame" }, { type: "failed", attempt: 1, noBrowser: false }).phase).toBe("live");
   });
 });

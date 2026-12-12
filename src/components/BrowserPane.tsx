@@ -2,18 +2,17 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent, CompositionEvent, FormEvent, KeyboardEvent, MouseEvent, PointerEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowLeft, ArrowRight, Bot, Hand, RotateCw, Undo2, User, X } from "lucide-react";
-import { api, type BrowserControl } from "../api";
+import { api, isMac, type BrowserControl } from "../api";
 import { useT } from "../i18n";
 import { approvalReset } from "./agentChat";
 import { pageText } from "./approvalState";
 import {
   InputQueue, PAGE, Presses, buttonName, clickCount, createWatchChain, initialTab, inputText, isEscapeHatch, isNoBrowser, keyInput, keyUpOf,
-  modifiers, pasteText, tabReduce, toPage, toPageClamped, urlOnFocus, urlShown, urlSubmit, wheelPixels, type KeyInput, type Tab, type TabEvent,
+  modifiers, pasteText, tabReduce, toPage, toPageClamped, urlShown, urlSubmit, wheelPixels, type KeyInput, type Tab, type TabEvent,
 } from "./browserPaneState";
 import "./BrowserPane.css";
 
 type Frame = { chatId: string; seq: number; data: string };
-const IS_MAC = typeof navigator !== "undefined" && /Mac/.test(navigator.platform);
 
 /** The built-in browser's live picture, with the toolbar and the user's input. `chatId` "user" is the
  *  full-size view. A new chat gets a new pane (own state, watcher id and chain). */
@@ -29,7 +28,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   const barRef = useRef<HTMLDivElement>(null);
   const tabRef = useRef<Tab>(initialTab(userOnly ? "user" : "agent"));
   const [tab, setTab] = useState<Tab>(tabRef.current);
-  const [page, setPage] = useState({ url: "", title: "" });
+  const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
   const [goError, setGoError] = useState("");
   const [pasteCut, setPasteCut] = useState(false);
@@ -67,12 +66,10 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
       void listen<T>(name, (e) => handler(e.payload)).then((off) => (dead ? off() : offs.push(off)));
     };
     const open = () => {
-      dispatch({ type: "start" });
+      const attempt = dispatch({ type: "start" }).attempt;
       api.browserOpen(chatId).then((info) => {
-        if (dead) return;
-        dispatch({ type: "opened", control: info.control });
-        setPage({ url: info.url, title: info.title });
-      }).catch((err) => { if (!dead) dispatch({ type: "failed", noBrowser: isNoBrowser(err) }); });
+        if (!dead) dispatch({ type: "opened", attempt, control: info.control, url: info.url, title: info.title });
+      }).catch((err) => { if (!dead) dispatch({ type: "failed", attempt, noBrowser: isNoBrowser(err) }); });
     };
     openRef.current = open;
     on<Frame>("browser-frame", (f) => {
@@ -85,7 +82,7 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
       img.src = `data:image/jpeg;base64,${f.data}`;
       dispatch({ type: "frame" });
     });
-    on<{ chatId: string; url: string; title: string }>("browser-page", (p) => { if (p.chatId === chatId) setPage({ url: p.url, title: p.title }); });
+    on<{ chatId: string; url: string; title: string }>("browser-page", (p) => { if (p.chatId === chatId) dispatch({ type: "page", url: p.url, title: p.title }); });
     on<{ chatId: string; control: BrowserControl }>("browser-control", (p) => { if (p.chatId === chatId) dispatch({ type: "control", control: p.control }); });
     on<{ chatId: string }>("browser-gone", (p) => {
       if (p.chatId !== chatId) return;
@@ -182,8 +179,10 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
       barRef.current?.querySelector<HTMLElement>("button:not(:disabled), input")?.focus();
       return;
     }
+    // Escape that ends a composition belongs to the IME: OpenTerm must not close a panel on it
+    if (ev.key === "Escape" && (ev.isComposing || ev.keyCode === 229)) e.stopPropagation();
     if (controlRef.current !== "user") return;
-    const k = keyInput("keyDown", ev, IS_MAC);
+    const k = keyInput("keyDown", ev, isMac);
     if (!k) return;
     // the page's keys are not OpenTerm's: window listeners (a side panel closing on Escape) must not see them
     e.preventDefault();
@@ -230,8 +229,8 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
   };
   const setControlTo = (c: BrowserControl) => { setGoError(""); api.browserControl(chatId, c).catch((err) => setGoError(pageText(String(err)))); };
 
-  const shown = pageText(page.url);
-  const title = pageText(page.title);
+  const shown = pageText(tab.page.url);
+  const title = pageText(tab.page.title);
   const empty = tab.phase === "nobrowser" || tab.phase === "failed" || tab.phase === "gone" || !tab.hasFrame;
   const who = control === "user" ? t("browser.you") : t("browser.agent");
   // pointer, wheel and keys only while a live picture is shown; the empty state is outside them
@@ -249,13 +248,13 @@ function Pane({ chatId, userOnly = false, onClose }: { chatId: string; userOnly?
         <button className="bp-ib" onClick={() => go("reload")} disabled={!isUser} aria-label={t("browser.reload")} data-tip={t("browser.reload")}><RotateCw size={14} /></button>
         <input
           className="bp-url" aria-label={t("browser.urlLabel")} placeholder={t("browser.urlPlaceholder")} spellCheck={false} autoComplete="off"
-          readOnly={!isUser} value={isUser ? urlShown(draft, shown) : shown}
-          onFocus={() => { if (isUser) setDraft(urlOnFocus(page.url, shown)); }}
+          readOnly={!isUser} value={urlShown(draft, focused, isUser, tab.page.url, shown)}
+          onFocus={() => setFocused(true)}
           onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => setDraft(null)}
+          onBlur={() => { setFocused(false); setDraft(null); }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && isUser) {
-              const u = urlSubmit(draft, page.url);
+              const u = urlSubmit(draft);
               setDraft(null);
               e.currentTarget.blur();
               if (u) go("url", u);

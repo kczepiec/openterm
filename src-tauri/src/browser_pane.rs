@@ -63,6 +63,9 @@ pub struct Release {
     pub y: f64,
 }
 
+/// How long a closed session is remembered: longer than any ack of its last picture can take.
+const ENDED_KEEP: Duration = Duration::from_secs(60);
+
 pub struct Pane {
     sink: StdMutex<Sink>,
     // Who watches each chat's picture, by the id each view gave. Kept per chat, not per tab: it
@@ -76,8 +79,8 @@ pub struct Pane {
     // When each tab's next picture may be acknowledged.
     next_ack: StdMutex<HashMap<String, Instant>>,
     // Sessions of tabs that closed or crashed, so that a picture's late ack cannot put one back in
-    // `next_ack`. Session ids are never reused; a few bytes per closed tab.
-    ended: StdMutex<HashSet<String>>,
+    // `next_ack`, with when each closed. Kept for `ENDED_KEEP` only.
+    ended: StdMutex<HashMap<String, Instant>>,
     held: StdMutex<HashMap<String, Held>>,
     releases: StdMutex<Vec<Release>>,
     wake: Notify,
@@ -154,8 +157,25 @@ impl Pane {
         }
     }
 
-    /// Forgets what belongs to tabs that are gone: held buttons, pacing, pictures not confirmed.
-    pub fn forget_tabs(&self) {
+    /// Notes that a session is closed, so a late ack of its picture is not paced. Sessions closed
+    /// longer ago than `ENDED_KEEP` are forgotten: no ack of theirs can still be on its way.
+    fn mark_ended(&self, session: &str, now: Instant) {
+        let mut ended = self.ended.lock().unwrap();
+        ended.retain(|_, at| now.saturating_duration_since(*at) <= ENDED_KEEP);
+        ended.insert(session.to_string(), now);
+    }
+
+    fn is_ended(&self, session: &str) -> bool {
+        self.ended.lock().unwrap().contains_key(session)
+    }
+
+    /// Forgets what belongs to tabs that are gone (their sessions): held buttons, pacing, pictures
+    /// not confirmed.
+    pub fn forget_tabs(&self, sessions: Vec<String>) {
+        let now = Instant::now();
+        for session in &sessions {
+            self.mark_ended(session, now);
+        }
         self.held.lock().unwrap().clear();
         self.next_ack.lock().unwrap().clear();
         self.pending.lock().unwrap().clear();
@@ -168,7 +188,7 @@ impl Pane {
         // A tab that closed while its picture waited for the page: nothing to pace. `route` marks
         // the session before it clears the table, and this looks while holding it, so no order of
         // the two leaves the session in the table.
-        if self.ended.lock().unwrap().contains(session) {
+        if self.is_ended(session) {
             return Duration::ZERO;
         }
         let slot = match next.get(session) {
@@ -258,7 +278,7 @@ impl Pane {
                 let id = event.params["targetId"].as_str()?;
                 let found = inner.lock().unwrap().tabs.iter().find(|(_, t)| t.target == id).map(|(c, t)| (c.clone(), t.session.clone()));
                 let (chat, session) = found?;
-                self.ended.lock().unwrap().insert(session.clone());
+                self.mark_ended(&session, Instant::now());
                 self.next_ack.lock().unwrap().remove(&session);
                 self.held.lock().unwrap().remove(&chat);
                 self.pending.lock().unwrap().remove(&chat);
@@ -641,16 +661,16 @@ async fn remove_profile(root: &Path) -> Result<(), String> {
 /// chat stays; each chat is told its tab is gone.
 pub async fn clear_data_with(state: &BrowserState, root: &Path) -> Result<(), String> {
     let _gate = state.gate.lock().await;
-    let (child, chats) = {
+    let (child, chats, sessions) = {
         let mut inner = state.inner.lock().unwrap();
         inner.cdp = None;
-        let chats: Vec<String> = inner.tabs.drain().map(|(chat, _)| chat).collect();
-        (inner.child.take(), chats)
+        let (chats, sessions): (Vec<String>, Vec<String>) = inner.tabs.drain().map(|(chat, tab)| (chat, tab.session)).unzip();
+        (inner.child.take(), chats, sessions)
     };
     if let Some(mut child) = child {
         browser::kill_and_wait(&mut child).await;
     }
-    state.pane().forget_tabs();
+    state.pane().forget_tabs(sessions);
     let result = remove_profile(root).await;
     state.pane().gone(chats);
     result
@@ -899,7 +919,7 @@ mod tests {
         assert!(go_command("url", Some("file:///x")).is_err());
         assert!(go_command("url", Some("javascript:alert(1)")).is_err());
         assert!(go_command("url", None).is_err());
-        assert!(matches!(go_command("url", Some("example.com")), Ok(Go::Url(u)) if u == "https://example.com"));
+        assert!(matches!(go_command("url", Some("example.com")), Ok(Go::Url(u)) if u == "https://example.com/"));
         assert!(matches!(go_command("back", None), Ok(Go::Back)));
         assert!(matches!(go_command("forward", Some("ignored")), Ok(Go::Forward)));
         assert!(matches!(go_command("reload", None), Ok(Go::Reload)));
@@ -1457,6 +1477,29 @@ mod tests {
         assert!(looked.load(Ordering::SeqCst));
         // no tab yet: the watcher is kept, and the picture starts with the tab
         assert!(state.pane().watching("chat"));
+    }
+
+    #[test]
+    fn closed_sessions_are_remembered_only_while_a_late_ack_can_still_come() {
+        let pane = Pane::default();
+        let t0 = Instant::now();
+        pane.mark_ended("a", t0);
+        assert!(pane.is_ended("a"));
+        // a later close forgets the old one: no ack of it can be waiting any more
+        pane.mark_ended("b", t0 + ENDED_KEEP + Duration::from_secs(1));
+        assert!(!pane.is_ended("a") && pane.is_ended("b"));
+        assert_eq!(pane.ended.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_browser_that_went_away_ends_its_sessions_too() {
+        let pane = Pane::default();
+        pane.ack_delay("s1", Instant::now());
+        pane.forget_tabs(vec!["s1".into(), "s2".into()]);
+        assert!(pane.is_ended("s1") && pane.is_ended("s2"));
+        assert!(pane.next_ack.lock().unwrap().is_empty());
+        assert!(pane.ack_delay("s1", Instant::now()).is_zero());
+        assert!(!pane.next_ack.lock().unwrap().contains_key("s1"));
     }
 
     #[tokio::test]

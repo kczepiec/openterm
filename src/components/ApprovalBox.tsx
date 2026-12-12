@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Check, FilePen, Globe, Pencil, Plug, ShieldAlert, ShieldCheck, ShieldQuestion, SquareTerminal, X } from "lucide-react";
 import { useT } from "../i18n";
 import { answerApproval, isHeld, type ApprovalItem } from "./agentChat";
-import { ASK_TOOL, browserBox, browserLines, browserVerb, enterAllows, isBrowserTool, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
+import type { BrowserBox } from "./approvalState";
+import { ASK_TOOL, browserBox, browserHeadline, browserLines, browserVerb, enterAllows, isBrowserTool, isRefused, parsePatterns, patternLabel, suggestList } from "./approvalState";
 import { QuestionBox } from "./QuestionBox";
 import "./ApprovalBox.css";
 
@@ -40,10 +41,10 @@ function What({ item }: { item: ApprovalItem }) {
   );
 }
 
-function title(item: ApprovalItem, t: ReturnType<typeof useT>) {
+function title(item: ApprovalItem, t: ReturnType<typeof useT>, page: BrowserBox | null) {
   if (item.tool === "Bash") return { Icon: SquareTerminal, text: t("agents.apvRun") };
   if (EDITS.includes(item.tool)) return { Icon: FilePen, text: t("agents.apvEdit") };
-  if (isBrowserTool(item.tool)) return { Icon: Globe, text: t(`agents.apvBrowser_${browserVerb(item.tool)}`) };
+  if (isBrowserTool(item.tool)) return { Icon: Globe, text: browserHeadline(t, item.tool, page ?? { verb: browserVerb(item.tool) }, item.input) };
   const [, server = "", tool = item.tool] = item.tool.split("__");
   return { Icon: Plug, text: t("agents.apvTool", { server, tool }) };
 }
@@ -66,8 +67,8 @@ function Approval({ item, chatId }: { item: ApprovalItem; chatId: string }) {
   const [reason, setReason] = useState("");
   const open = item.state === "pending";
   const waitingSlot = open && isHeld(item.request);
-  const head = title(item, t);
   const page = isBrowserTool(item.tool) ? browserBox(item.tool, item.browser) : null;
+  const head = title(item, t, page);
 
   const [shownAt] = useState(() => Date.now());
   // never pull focus out of a field the user is typing in

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ApprovalItem, Chat } from "./agentChat";
 import { patternLabel, parsePatterns, saveAllows, suggestList } from "./approvalState";
-import { browserBox, browserLines, redactForStorage, storedApprovalInput } from "./approvalState";
+import { browserBox, browserHeadline, browserLines, redactForStorage, storedApprovalInput, storedAddress, stripQuery } from "./approvalState";
+import agents from "../locales/agents";
 import { applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
@@ -189,7 +190,7 @@ describe("browser approvals", () => {
 const tool = (name: string) => `mcp__openterm_board__browser_${name}`;
 
 describe("what a browser approval is for", () => {
-  const page = { url: "https://shop.example/cart?token=abc#top", title: "Cart" };
+  const page = { url: "https://shop.example/cart?token=abc#top", host: "shop.example", title: "Cart" };
 
   it("says what happens, to what, and on which page, for each of the six actions", () => {
     const at = { host: "shop.example", url: page.url };
@@ -214,6 +215,68 @@ describe("what a browser approval is for", () => {
     expect(browserBox(tool("scroll"), { url: "not a url", title: "" })).toEqual({ verb: "scroll", url: "not a url" });
   });
 
+  it("shows the host the backend parsed from the whole address, never one parsed here from a cut address", () => {
+    const long = `${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(60)}.example`;
+    expect(browserBox(tool("click"), { url: `https://${long}/${"p".repeat(500)}`, host: long }).host).toBe(long);
+    expect(browserBox(tool("navigate"), { opens: { url: `https://${long}/`, host: long } }).host).toBe(long);
+    expect(browserBox(tool("click"), { url: "https://a.example/", host: "xn--bcher-kva.example:8443" }).host).toBe("xn--bcher-kva.example:8443");
+    // no host from the backend: none is made up from the address
+    expect(browserBox(tool("scroll"), { url: "https://shop.example/x" })).toEqual({ verb: "scroll", url: "https://shop.example/x" });
+  });
+
+  it("marks a cut address, and keeps the closing quote of a cut name", () => {
+    const url = browserBox(tool("scroll"), { url: `https://a.example/${"p".repeat(500)}`, host: "a.example" }).url!;
+    expect(url).toHaveLength(300);
+    expect(url.endsWith("…")).toBe(true);
+    const target = browserBox(tool("click"), { target: `button "${"x".repeat(500)}"` }).target!;
+    expect(target).toHaveLength(300);
+    expect(target.endsWith('…"')).toBe(true);
+    const navigate = browserBox(tool("navigate"), { opens: { url: `https://a.example/${"p".repeat(500)}`, host: "a.example" } }).target!;
+    expect(navigate).toHaveLength(300);
+    expect(navigate.endsWith('…"')).toBe(true);
+    // escapes make it longer than the backend counted: still cut, still closed
+    const hidden = browserBox(tool("click"), { target: `button "${"\u202e".repeat(100)}"` }).target!;
+    expect(hidden.length).toBeLessThanOrEqual(300);
+    expect(hidden.endsWith('"')).toBe(true);
+  });
+
+  it("shows every invisible character as an escape, as the backend counts them", () => {
+    for (const c of ["\u2061", "\u2064", "\u3164", "\u115f", "\u1160", "\uffa0", "\u2800", "\ufe0f", "\ufe00", "\u{e0100}"]) {
+      const code = c.codePointAt(0)!;
+      const escaped = code > 0xffff ? `\\u{${code.toString(16)}}` : `\\u${code.toString(16).padStart(4, "0")}`;
+      expect(browserBox(tool("click"), { target: `link "a${c}b"` }).target).toBe(`link "a${escaped}b"`);
+      expect(browserLines({ text: `a${c}b` })[0]).toBe(`text: "a${escaped}b"`);
+    }
+  });
+
+  it("words each action as a sentence, with and without an element, in English and Polish", () => {
+    const say = (lang: "en" | "pl", verb: string, browser: Parameters<typeof browserBox>[1], input: Record<string, unknown> = {}) => {
+      const t = (key: string, vars?: Record<string, string | number>) =>
+        (agents[lang] as Record<string, string>)[key.replace(/^agents\./, "")].replace(/\{(\w+)\}/g, (m, n) => (vars && n in vars ? String(vars[n]) : m));
+      const box = browserBox(tool(verb), browser);
+      return [browserHeadline(t, tool(verb), box, input), box.target].filter(Boolean).join(" ");
+    };
+    {
+      expect(say("en", "key", { target: 'textbox "Search"' }, { keys: "Enter" })).toBe('Press "Enter" in textbox "Search"');
+      expect(say("en", "key", {}, { keys: "Enter" })).toBe('Press "Enter"');
+      expect(say("en", "type", { target: 'textbox "Search"' })).toBe('Type into textbox "Search"');
+      expect(say("en", "type", {})).toBe("Type into the page");
+      expect(say("en", "click", { target: 'button "Pay"' })).toBe('Click button "Pay"');
+      expect(say("en", "click", {})).toBe("Click on the page");
+      expect(say("en", "scroll", page)).toBe("Scroll the page");
+      expect(say("en", "back", page)).toBe("Go back");
+      expect(say("en", "navigate", { opens: { url: "https://a.example/", host: "a.example" } })).toBe('Open "https://a.example/"');
+      expect(say("pl", "key", { target: 'textbox "Search"' }, { keys: "Enter" })).toBe('Naciśnij "Enter" w textbox "Search"');
+      expect(say("pl", "key", {}, { keys: "Enter" })).toBe('Naciśnij "Enter"');
+      expect(say("pl", "type", { target: 'textbox "Search"' })).toBe('Wpisz w textbox "Search"');
+      expect(say("pl", "type", {})).toBe("Wpisz na stronie");
+      expect(say("pl", "click", {})).toBe("Kliknij na stronie");
+      expect(say("pl", "scroll", page)).toBe("Przewiń stronę");
+      // the key name is the agent's text: escaped like the rest
+      expect(say("en", "key", {}, { keys: "a\u202e" })).toBe('Press "a\\u202e"');
+    }
+  });
+
   it("shows the page's own text as plain text: one line, escapes for what cannot be seen", () => {
     const box = browserBox(tool("click"), { url: "https://a.example/\u202e", target: 'link "Say \\"hi\\"\nnow\u202eevil\u200b"' });
     expect(box.target).toBe('link "Say \\"hi\\" now\\u202eevil\\u200b"');
@@ -234,6 +297,28 @@ describe("what a browser approval is for", () => {
     expect(JSON.stringify(stored)).not.toContain("Cart");
     // the open question keeps what the box shows
     expect(open.browser.url).toBe(page.url);
+  });
+
+  it("keeps neither query, fragment nor user info of the page or of a refused address", () => {
+    expect(stripQuery("https://u:pw@a.example/p?q=1#f")).toBe("https://a.example/p");
+    expect(stripQuery("https://a.example/p#f?x")).toBe("https://a.example/p");
+    expect(stripQuery("a.example/p?q=1")).toBe("a.example/p");
+    expect(storedAddress("https://a.example/p?token=1#f")).toBe("https://a.example/p");
+    expect(storedAddress("a.example?token=1")).toBe("a.example");
+    expect(storedAddress("file:///x?y=1")).toBe("file:///x");
+    expect(storedAddress("https://u:p@a.example/")).toBe("https://a.example/");
+    expect(storedAddress("https://exa mple.com/?t=1")).toBe("[address]");
+    expect(storedAddress("https://evil.example\\@google.com/?t=1")).toBe("[address]");
+    expect(storedAddress("")).toBe("[address]");
+    const nav = approval(tool("navigate"), { url: "https://u:pw@a.example/x?k=1#f" }, "denied");
+    nav.browser = { opens: { url: "https://a.example/x?k=1", host: "a.example" }, url: "https://u:pw@shop.example/c?t=1" };
+    const bad = approval(tool("navigate"), { url: "https://exa mple.com/?t=1" }, "denied");
+    const stored = redactForStorage([chat("c", [nav, bad])])[0].items as ApprovalItem[];
+    expect(stored[0].input).toEqual({ url: "https://a.example/x" });
+    expect(stored[1].input).toEqual({ url: "[address]" });
+    expect(stored[0].browser).toEqual({ url: "https://shop.example/c", opens: { url: "https://a.example/x", host: "a.example" } });
+    // the open question shows the whole address
+    expect(approval(tool("navigate"), { url: "https://a.example/x?k=1" }).input.url).toBe("https://a.example/x?k=1");
   });
 
   it("stores the typed text nowhere, the page context included", () => {

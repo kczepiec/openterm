@@ -13,9 +13,12 @@ use tokio::sync::broadcast;
 
 pub const TOOL_MAX_CHARS: usize = 20_000;
 
-const TAKEN_OVER: &str = "The user has taken over the browser. Wait for them or call browser_handoff.";
+pub const TAKEN_OVER: &str = "The user has taken over the browser. Wait for them or call browser_handoff.";
 const PASSWORD: &str = "This is a password field. Call browser_handoff so the user types it.";
 /// What an agent reads when the page is not the one the user approved an action for.
+pub const COVERED: &str = "Something covers this element. Call browser_snapshot and look again.";
+pub const FOCUS_MOVED: &str = "The focus is not on the element the user approved. Call browser_snapshot and ask again.";
+const HIT_FAILED: &str = "Could not check what is at this point, so nothing was clicked.";
 pub const CHANGED: &str = "The page changed after the user approved this. Call browser_snapshot and ask again.";
 const TAB_GONE: &str = "The browser tab was closed. Try again.";
 const NO_FIELD: &str = "No text field has the focus.";
@@ -50,8 +53,10 @@ fn starts_with_port(rest: &str) -> bool {
     digits > 0 && matches!(rest[digits..].chars().next(), None | Some('/' | '?' | '#'))
 }
 
-/// Accepts a web address and returns it with a scheme: http and https stay, a bare host gets
-/// https (http for the local machine). Every other scheme is refused.
+/// Accepts a web address and returns it as the browser will read it: parsed, with its host in
+/// ASCII (punycode for a non-ASCII name) and no default port. http and https stay, a bare host
+/// gets https (http for the local machine); every other scheme is refused. A backslash is refused:
+/// the browser reads it as a slash, so `evil.example\@google.com` opens evil.example.
 pub fn check_url(raw: &str) -> Result<String, String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -60,32 +65,47 @@ pub fn check_url(raw: &str) -> Result<String, String> {
     if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("The address contains spaces or control characters.".into());
     }
-    let url = match s.split_once(':') {
-        Some((scheme, rest)) if is_scheme(scheme) && rest.starts_with("//") => {
-            let scheme = scheme.to_ascii_lowercase();
-            if scheme != "http" && scheme != "https" {
-                return Err(format!("Only http and https addresses can be opened, not {scheme}."));
-            }
-            format!("{scheme}:{rest}")
-        }
+    if s.contains('\\') {
+        return Err("The address contains a backslash.".into());
+    }
+    let bare = match s.split_once(':') {
+        Some((scheme, rest)) if is_scheme(scheme) && rest.starts_with("//") => false,
         // `localhost:3000` and `example.com:8443/a` have a colon but no scheme.
         Some((scheme, rest)) if is_scheme(scheme) && !starts_with_port(rest) => {
             return Err(format!("Only http and https addresses can be opened, not {}.", scheme.to_ascii_lowercase()));
         }
-        _ => {
-            let authority = s.split(['/', '?', '#']).next().unwrap_or("");
-            let host = authority.rsplit('@').next().unwrap_or("");
-            let host = match host.strip_prefix('[') {
-                Some(_) => host.split_inclusive(']').next().unwrap_or(""),
-                None => host.split(':').next().unwrap_or(""),
-            };
-            let local = ["localhost", "127.0.0.1", "[::1]"].contains(&host.to_ascii_lowercase().as_str());
-            format!("{}://{s}", if local { "http" } else { "https" })
-        }
+        _ => true,
     };
-    let authority = url.split_once("://").map(|(_, r)| r).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+    let full = if bare { format!("https://{s}") } else { s.to_string() };
+    let (scheme, after) = full.split_once("://").unwrap_or(("", ""));
+    if !bare && !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!("Only http and https addresses can be opened, not {}.", scheme.to_ascii_lowercase()));
+    }
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.starts_with('@') {
         return Err("The address has no host.".into());
+    }
+    let mut url = tauri::Url::parse(&full).map_err(|_| "The address is not a valid web address.".to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(format!("Only http and https addresses can be opened, not {}.", url.scheme()));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("The address has no host.".into());
+    }
+    // A bare local address is plain http.
+    if bare && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+        let _ = url.set_scheme("http");
+    }
+    Ok(url.to_string())
+}
+
+/// `check_url` for an address the agent gives: also refuses a user name or password in it, which
+/// only serve to make an address read as another host.
+pub fn check_agent_url(raw: &str) -> Result<String, String> {
+    let url = check_url(raw)?;
+    let parsed = tauri::Url::parse(&url).map_err(|_| "The address is not a valid web address.".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Addresses with a user name or password are not opened.".into());
     }
     Ok(url)
 }
@@ -336,13 +356,18 @@ fn unknown_ref(r: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Binding {
     pub loader_id: String,
+    /// The element: the node behind a ref, or the one found at a point or at the focus when the
+    /// user was asked.
     pub node: Option<i64>,
+    /// A ref's role and name as read when the user was asked, with whitespace collapsed.
+    pub label: Option<String>,
 }
 
 impl Binding {
-    /// Whether the page now (this document, and `node` for a call that acts on one) is the page approved.
+    /// Whether the page now (this document, and for a call with a ref the node behind it) is the
+    /// page approved. `node` is None for a call with no ref.
     pub fn holds(&self, loader: &str, node: Option<i64>) -> bool {
-        !self.loader_id.is_empty() && self.loader_id == loader && self.node.map_or(true, |n| Some(n) == node)
+        !self.loader_id.is_empty() && self.loader_id == loader && node.map_or(true, |n| self.node == Some(n))
     }
 }
 
@@ -367,6 +392,8 @@ pub struct Opens {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Context {
     pub url: Option<String>,
+    /// The host of the page, with its port, parsed from the whole address.
+    pub host: Option<String>,
     pub title: Option<String>,
     /// The element, as `role "name"` (or its tag): from the ref, the point, or the focus.
     pub target: Option<String>,
@@ -379,7 +406,7 @@ impl Context {
     /// The `browser` of the `approval-request` event. The address is whole: the box shows it.
     pub fn event(&self) -> Value {
         let mut v = json!({});
-        for (key, text) in [("url", &self.url), ("title", &self.title), ("target", &self.target)] {
+        for (key, text) in [("url", &self.url), ("host", &self.host), ("title", &self.title), ("target", &self.target)] {
             if let Some(text) = text {
                 v[key] = json!(text);
             }
@@ -397,34 +424,105 @@ impl Context {
     }
 }
 
-/// An address without its query and fragment.
+/// An address without its query and fragment (they can carry tokens) and its user info.
 pub fn strip_query(url: &str) -> String {
-    url.split(['?', '#']).next().unwrap_or("").to_string()
+    let cut = url.split(['?', '#']).next().unwrap_or("");
+    let (scheme, rest) = match cut.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), cut),
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    format!("{scheme}{}{path}", authority.rsplit('@').next().unwrap_or(""))
+}
+
+/// The address an agent gave `browser_navigate`, as the chat and the audit log keep it: without
+/// query, fragment and user info. One that does not parse is not kept at all.
+pub fn stored_address(raw: &str) -> String {
+    const NONE: &str = "[address]";
+    let s = raw.trim();
+    if s.is_empty() || s.contains('\\') || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return NONE.into();
+    }
+    let probe = if s.contains("://") { s.to_string() } else { format!("https://{s}") };
+    if tauri::Url::parse(&probe).is_err() {
+        return NONE.into();
+    }
+    strip_query(s)
 }
 
 /// Page text for a person to read: on one line, without control, direction or invisible
-/// characters, and at most `SHOWN_MAX` characters.
+/// characters, and at most `SHOWN_MAX` characters; a cut is marked.
 pub(crate) fn shown(text: &str) -> String {
+    cut_shown(&clean(text), SHOWN_MAX)
+}
+
+fn clean(text: &str) -> String {
     let hidden = |c: &char| crate::board_mcp::is_bidi(*c) || (crate::board_mcp::is_invisible(*c) && !matches!(c, '\u{2028}' | '\u{2029}'));
     let spaced: String = text.chars().filter(|c| !hidden(c)).map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
-    let joined = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.chars().count() <= SHOWN_MAX {
-        return joined;
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn cut_shown(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
     }
-    let mut out: String = joined.chars().take(SHOWN_MAX - 1).collect();
+    let mut out: String = text.chars().take(max - 1).collect();
     out.push('…');
     out
 }
 
-/// An element as one line: `role "name"`, or the role or tag alone when it has no name.
+/// An element as one line: `role "name"`, or the role or tag alone when it has no name. The
+/// whole line is at most `SHOWN_MAX` characters: a long name is cut inside its quotes, marked, and
+/// the closing quote stays.
 fn element_label(label: &str, name: &str) -> String {
-    if name.trim().is_empty() { label.to_string() } else { format!("{label} {}", quoted(name)) }
+    let name = clean(name);
+    if name.is_empty() {
+        return cut_shown(label, SHOWN_MAX);
+    }
+    // what is left for the name after the label, a space and two quotes
+    let room = SHOWN_MAX.saturating_sub(label.chars().count() + 3);
+    let units: Vec<String> = name.chars().map(|c| if c == '"' || c == '\\' { format!("\\{c}") } else { c.to_string() }).collect();
+    let mut body: String = units.concat();
+    if body.chars().count() > room {
+        body.clear();
+        let mut used = 1; // the mark
+        for unit in &units {
+            if used + unit.chars().count() > room {
+                break;
+            }
+            used += unit.chars().count();
+            body.push_str(unit);
+        }
+        body.push('…');
+    }
+    format!("{label} \"{body}\"")
 }
 
-/// The host (with its port) of an address that `check_url` accepted: not the user part before `@`.
+/// A page's own tag name is shown only when it is a tag of HTML: a page can name its own tags, and
+/// text there would read as ours.
+fn tag_label(tag: &str) -> String {
+    const TAGS: &[&str] = &[
+        "a", "abbr", "address", "article", "aside", "audio", "b", "blockquote", "body", "button", "canvas", "caption", "code", "details", "dialog", "div", "dl", "dt", "dd", "em", "embed", "fieldset", "figure", "footer", "form", "h1", "h2", "h3",
+        "h4", "h5", "h6", "header", "hr", "i", "iframe", "img", "input", "label", "legend", "li", "main", "mark", "menu", "nav", "object", "ol", "optgroup", "option", "output", "p", "picture", "pre", "progress", "section", "select", "small", "span",
+        "strong", "sub", "summary", "sup", "svg", "table", "tbody", "td", "textarea", "tfoot", "th", "thead", "time", "tr", "u", "ul", "video",
+    ];
+    if TAGS.contains(&tag) { tag.to_string() } else { "element".into() }
+}
+
+/// An accessibility role is shown only as plain words: letters and single spaces, and short.
+fn role_label(role: &str) -> String {
+    let plain = !role.is_empty() && role.chars().count() <= 30 && !role.starts_with(' ') && !role.ends_with(' ') && !role.contains("  ") && role.chars().all(|c| c.is_ascii_alphabetic() || c == ' ');
+    if plain { role.to_string() } else { "element".into() }
+}
+
+/// The host (with its port, when it is not the default) of an address `check_url` returned.
 fn host_of(url: &str) -> String {
-    let authority = url.split_once("://").map(|(_, r)| r).unwrap_or(url).split(['/', '?', '#']).next().unwrap_or("");
-    authority.rsplit('@').next().unwrap_or("").to_ascii_lowercase()
+    let Ok(u) = tauri::Url::parse(url) else { return String::new() };
+    let host = u.host_str().unwrap_or("");
+    match u.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
 }
 
 /// What an approval box for one of the six actions needs, read before the user is asked and
@@ -441,16 +539,21 @@ pub async fn approval_context(state: &BrowserState, cdp: Option<&Cdp>, chat: &st
     };
     let mut out = Context::default();
     if tool == "navigate" {
-        let url = check_url(str_arg(args, "url")?)?;
+        let url = check_agent_url(str_arg(args, "url")?)?;
         out.opens = Some(Opens { host: host_of(&url), url: shown(&url) });
     }
     let (Some(cdp), Some((target, session))) = (cdp, state.tab_ids(chat)) else { return Ok(out) };
     let ctx = Ctx { state, cdp, chat, target, session, bound: None, ref_name: None };
-    if let Ok(Some((url, title, target, binding))) = tokio::time::timeout(CONTEXT_WAIT, ctx.read_context(tool, args, info.as_ref())).await {
-        out.url = Some(url);
-        out.title = Some(title);
-        out.target = target;
-        out.binding = Some(binding);
+    if let Ok(Some(page)) = tokio::time::timeout(CONTEXT_WAIT, ctx.read_context(tool, args, info.as_ref())).await {
+        out.url = Some(page.url);
+        out.host = Some(page.host).filter(|h| !h.is_empty());
+        out.title = Some(page.title);
+        out.target = page.target;
+        out.binding = Some(page.binding);
+    }
+    // The user may have taken over while the page was read.
+    if state.control(chat) == Control::User {
+        return Err(TAKEN_OVER.into());
     }
     Ok(out)
 }
@@ -480,6 +583,53 @@ const FOCUS_WALK: &str = r#"(() => {
   }
   return null;
 })()"#;
+
+/// True when `this` is `n` or inside it, through shadow roots (`n` is the argument). Run in an
+/// isolated world and read through the prototypes' getters, which a page cannot shadow.
+const WITHIN: &str = r#"function(n) {
+  /*within*/
+  const get = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+  const parent = get(Node.prototype, 'parentNode');
+  const host = get(ShadowRoot.prototype, 'host');
+  for (let c = this, i = 0; c && i < 10000; i++) {
+    if (c === n) return true;
+    c = parent.call(c) || (c instanceof ShadowRoot ? host.call(c) : null);
+  }
+  return false;
+}"#;
+
+/// True when the element at the point (x, y of the viewport) is `this`, inside it, the control of
+/// `this` when it is a label, or a label of `this`: whatever a click there reaches is the element.
+const HIT: &str = r#"function(x, y) {
+  /*hit*/
+  const get = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+  const parent = get(Node.prototype, 'parentNode');
+  const host = get(ShadowRoot.prototype, 'host');
+  const owner = get(Node.prototype, 'ownerDocument');
+  const shadow = get(Element.prototype, 'shadowRoot');
+  const control = get(HTMLLabelElement.prototype, 'control');
+  const up = (a, b) => {
+    for (let c = a, i = 0; c && i < 10000; i++) {
+      if (c === b) return true;
+      c = parent.call(c) || (c instanceof ShadowRoot ? host.call(c) : null);
+    }
+    return false;
+  };
+  let el = Document.prototype.elementFromPoint.call(owner.call(this), x, y);
+  for (let i = 0; el && i < 64; i++) {
+    const root = shadow.call(el);
+    const inner = root && ShadowRoot.prototype.elementFromPoint.call(root, x, y);
+    if (!inner || inner === el) break;
+    el = inner;
+  }
+  if (!el) return false;
+  if (up(el, this)) return true;
+  if (this instanceof HTMLLabelElement) {
+    const c = control.call(this);
+    if (c && up(el, c)) return true;
+  }
+  return el instanceof HTMLLabelElement && control.call(el) === this;
+}"#;
 
 /// True when `this` is an editing host that holds the text selection. `isContentEditable` is
 /// inherited, so a link or button inside an editor, or a page in design mode, has it too while
@@ -535,6 +685,17 @@ enum Focus {
     CaretInField,
     /// Anything else: the text selection may still sit in a field that lost the focus.
     Other,
+    /// The focus is not on the element the call is for (nor inside it), or cannot be told.
+    Elsewhere,
+}
+
+/// What `read_context` found.
+struct PageContext {
+    url: String,
+    host: String,
+    title: String,
+    target: Option<String>,
+    binding: Binding,
 }
 
 struct Ctx<'a> {
@@ -609,63 +770,114 @@ impl Ctx<'_> {
         Ok((w.unwrap_or(browser::VIEWPORT.0 as f64), h.unwrap_or(browser::VIEWPORT.1 as f64)))
     }
 
-    /// The role and name of an element (`by` is `{"backendNodeId": n}` or `{"objectId": id}`) as one
-    /// line, or its tag when it has no role of its own. Best effort.
-    async fn element_text(&self, by: Value) -> Option<String> {
+    /// The role and name of an element (`by` is `{"backendNodeId": n}` or `{"objectId": id}`) as
+    /// the page says now: the line the box shows, and the same as plain text with its whitespace
+    /// collapsed, to compare with later. A page's own tag is only named when it is an HTML tag.
+    async fn describe_element(&self, by: Value) -> Option<(String, String)> {
         let mut params = by.clone();
         params["fetchRelatives"] = json!(false);
         let ax = self.call("Accessibility.getPartialAXTree", params).await.ok()?;
         let node = ax["nodes"].get(0);
         let role = node.and_then(|n| n["role"]["value"].as_str()).unwrap_or("");
-        let name = node.and_then(|n| n["name"]["value"].as_str()).unwrap_or("");
-        let label = if matches!(role, "" | "generic" | "none" | "ignored") { self.describe(by).await.ok()?.0 } else { role.to_string() };
-        (!label.is_empty()).then(|| shown(&element_label(&label, name)))
+        let name = clean(node.and_then(|n| n["name"]["value"].as_str()).unwrap_or(""));
+        let label = if matches!(role, "" | "generic" | "none" | "ignored") { tag_label(&self.describe(by).await.ok()?.0) } else { role_label(role) };
+        Some((element_label(&label, &name), format!("{role} {name}").trim().to_string()))
     }
 
-    /// The element at a point of the page.
-    async fn element_at(&self, x: f64, y: f64) -> Option<String> {
-        let at = self.call("DOM.getNodeForLocation", json!({"x": x.floor() as i64, "y": y.floor() as i64})).await.ok()?;
-        self.element_text(json!({"backendNodeId": at["backendNodeId"].as_i64()?})).await
+    /// The element at a point of the viewport, and its node. `DOM.getNodeForLocation` takes
+    /// coordinates of the document, so the scroll of the view is added.
+    async fn element_at(&self, x: f64, y: f64) -> Option<(String, i64)> {
+        let m = self.call("Page.getLayoutMetrics", json!({})).await.ok()?;
+        let (px, py) = (m["cssVisualViewport"]["pageX"].as_f64().unwrap_or(0.0), m["cssVisualViewport"]["pageY"].as_f64().unwrap_or(0.0));
+        let at = self.call("DOM.getNodeForLocation", json!({"x": (x + px).floor() as i64, "y": (y + py).floor() as i64})).await.ok()?;
+        let node = at["backendNodeId"].as_i64()?;
+        Some((self.describe_element(json!({"backendNodeId": node})).await?.0, node))
     }
 
-    /// The element that has the focus: where text and keys would go.
-    async fn focused_element(&self) -> Option<String> {
+    /// The element that has the focus, and its node: where text and keys would go.
+    async fn focused_element(&self) -> Option<(String, i64)> {
         let tree = self.call("Page.getFrameTree", json!({})).await.ok()?;
         let frame = tree["frameTree"]["frame"]["id"].as_str()?.to_string();
         let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "openterm-guard"})).await.ok()?;
         let found = self.call("Runtime.evaluate", json!({"expression": FOCUS_WALK, "contextId": world["executionContextId"], "returnByValue": false})).await.ok()?;
-        self.element_text(json!({"objectId": found["result"]["objectId"].as_str()?})).await
+        let id = found["result"]["objectId"].as_str()?;
+        let node = self.call("DOM.describeNode", json!({"objectId": id, "depth": 0})).await.ok()?["node"]["backendNodeId"].as_i64()?;
+        Some((self.describe_element(json!({"objectId": id})).await?.0, node))
     }
 
     /// The page, and the element an action is for, as the box shows them, and what the grant will
-    /// hold the page to. None when the document changed while it was read.
-    async fn read_context(&self, tool: &str, args: &Value, info: Option<&RefInfo>) -> Option<(String, String, Option<String>, Binding)> {
+    /// hold the page to. None when the document changed while it was read, or the element of a ref
+    /// cannot be read.
+    async fn read_context(&self, tool: &str, args: &Value, info: Option<&RefInfo>) -> Option<PageContext> {
         let before = self.loader_id().await.ok().filter(|l| !l.is_empty())?;
         let page = self.cdp.call("Target.getTargetInfo", json!({"targetId": self.target}), None).await.ok()?;
-        let target = match (tool, info) {
-            (_, Some(i)) => Some(shown(&element_label(&i.role, &i.name))),
+        // what the page says now, not what the snapshot said
+        let (target, node, label) = match (tool, info) {
+            (_, Some(i)) => {
+                let (shown, key) = self.describe_element(json!({"backendNodeId": i.node})).await?;
+                (Some(shown), Some(i.node), Some(key))
+            }
             ("click", None) => match (num_arg(args, "x"), num_arg(args, "y")) {
-                (Ok(Some(x)), Ok(Some(y))) => self.element_at(x, y).await,
-                _ => None,
+                (Ok(Some(x)), Ok(Some(y))) => match self.element_at(x, y).await {
+                    Some((shown, node)) => (Some(shown), Some(node), None),
+                    None => (None, None, None),
+                },
+                _ => (None, None, None),
             },
-            ("type" | "key", None) => self.focused_element().await,
-            _ => None,
+            ("type" | "key", None) => match self.focused_element().await {
+                Some((shown, node)) => (Some(shown), Some(node), None),
+                None => (None, None, None),
+            },
+            _ => (None, None, None),
         };
         if self.loader_id().await.ok()? != before {
             return None;
         }
+        let raw = page["targetInfo"]["url"].as_str().unwrap_or("");
         let text = |k: &str| shown(page["targetInfo"][k].as_str().unwrap_or(""));
-        Some((text("url"), text("title"), target, Binding { loader_id: before, node: info.map(|i| i.node) }))
+        Some(PageContext { url: text("url"), host: host_of(raw), title: text("title"), target, binding: Binding { loader_id: before, node, label } })
     }
 
     /// Stops unless the page is still the one the user approved this call for: the same document,
-    /// and for a ref the same node (`node` is the one the call acts on). Called right before the
-    /// call's first effect on the page, as late as the tools allow: the page can change after the
-    /// user was asked, and until the action runs.
+    /// and for a ref the same node with the same role and name (`node` is the one the call acts on).
+    /// Called right before the call's first effect on the page, and again before a later one, as
+    /// late as the tools allow: the page can change after the user was asked, and until the action
+    /// runs. Then `agent_may_act`, which the inputs do, comes last.
     async fn still_approved(&self, node: Option<i64>) -> Result<(), String> {
         let Some(b) = self.bound else { return Ok(()) };
         let loader = self.loader_id().await.map_err(|_| CHANGED.to_string())?;
-        if b.holds(&loader, node) { Ok(()) } else { Err(CHANGED.into()) }
+        if !b.holds(&loader, node) {
+            return Err(CHANGED.into());
+        }
+        if let (Some(n), Some(label)) = (node, &b.label) {
+            let now = self.describe_element(json!({"backendNodeId": n})).await.ok_or_else(|| CHANGED.to_string())?;
+            if &now.1 != label {
+                return Err(CHANGED.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// An isolated world of the page, and a node resolved in it.
+    async fn node_in_world(&self, node: i64) -> Result<(Value, String), String> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let frame = tree["frameTree"]["frame"]["id"].as_str().ok_or("no frame")?.to_string();
+        let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "openterm-guard"})).await?;
+        let context = world["executionContextId"].clone();
+        let resolved = self.call("DOM.resolveNode", json!({"backendNodeId": node, "executionContextId": context})).await?;
+        let id = resolved["object"]["objectId"].as_str().ok_or("no node")?.to_string();
+        Ok((context, id))
+    }
+
+    /// Stops unless a click at (x, y) of the viewport reaches `node`.
+    async fn reaches(&self, node: i64, x: f64, y: f64) -> Result<(), String> {
+        let check = async {
+            let (_, id) = self.node_in_world(node).await?;
+            let r = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": HIT, "arguments": [{"value": x}, {"value": y}], "returnByValue": true})).await?;
+            Ok::<_, String>(r)
+        };
+        let r = check.await.map_err(|_| HIT_FAILED.to_string())?;
+        if r["result"]["value"] == true { Ok(()) } else { Err(COVERED.into()) }
     }
 
     fn backend(&self, r: &str) -> Result<i64, String> {
@@ -693,9 +905,17 @@ impl Ctx<'_> {
 
     /// What the focused element is: a password field (or something that may be one) blocks
     /// text; `editable` says whether text can go into it.
-    async fn focus_state(&self) -> Result<Focus, String> {
+    ///
+    /// The document is compared here, with the frame tree this reads, so this stays the last round
+    /// trip before the text or key goes. `within` is the node the focus must be on, or inside.
+    async fn focus_state(&self, within: Option<i64>) -> Result<Focus, String> {
         let check = async {
             let tree = self.call("Page.getFrameTree", json!({})).await?;
+            if let Some(b) = self.bound {
+                if !b.holds(tree["frameTree"]["frame"]["loaderId"].as_str().unwrap_or(""), None) {
+                    return Err(CHANGED.to_string());
+                }
+            }
             let frame = tree["frameTree"]["frame"]["id"].as_str().ok_or("no frame")?.to_string();
             let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "openterm-guard"})).await?;
             let found = self.call("Runtime.evaluate", json!({"expression": FOCUS_WALK, "contextId": world["executionContextId"], "returnByValue": false})).await?;
@@ -703,10 +923,18 @@ impl Ctx<'_> {
                 return Err("walk failed".to_string());
             }
             // The walk reached something it cannot look into.
-            let Some(id) = found["result"]["objectId"].as_str() else { return Ok(Focus::Blocked) };
+            let Some(id) = found["result"]["objectId"].as_str() else { return Ok(if within.is_some() { Focus::Elsewhere } else { Focus::Blocked }) };
             let (tag, attrs, root) = self.describe(json!({"objectId": id})).await?;
             if root == "closed" || is_password(&attrs) {
                 return Ok(Focus::Blocked);
+            }
+            if let Some(n) = within {
+                let resolved = self.call("DOM.resolveNode", json!({"backendNodeId": n, "executionContextId": world["executionContextId"]})).await?;
+                let node = resolved["object"]["objectId"].as_str().ok_or("no node")?;
+                let inside = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": WITHIN, "arguments": [{"objectId": node}], "returnByValue": true})).await?;
+                if inside["result"]["value"] != true {
+                    return Ok(Focus::Elsewhere);
+                }
             }
             let kind = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("type")).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default();
             let text_input = tag == "input" && ["", "text", "search", "url", "tel", "email", "number"].contains(&kind.as_str());
@@ -730,11 +958,11 @@ impl Ctx<'_> {
             let editable = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": EDITING_HOST, "returnByValue": true})).await?;
             Ok(if editable["result"]["value"] == true { Focus::Editable } else { Focus::Other })
         };
-        check.await.map_err(|_| CHECK_FAILED.to_string())
+        check.await.map_err(|e| if e == CHANGED { e } else { CHECK_FAILED.to_string() })
     }
 
     async fn navigate(&self, args: &Value) -> Result<Output, String> {
-        let url = check_url(str_arg(args, "url")?)?;
+        let url = check_agent_url(str_arg(args, "url")?)?;
         self.agent_may_act()?;
         let rx = self.state.subscribe();
         let reply = self.call("Page.navigate", json!({"url": url})).await?;
@@ -819,8 +1047,19 @@ impl Ctx<'_> {
                 _ => return Err("Give a ref, or both x and y.".into()),
             },
         };
+        // The click goes to the element the user approved: the node behind a ref, or the one found
+        // at the point when the user was asked.
+        let expect = acting_on.or(self.bound.and_then(|b| b.node));
         self.still_approved(acting_on).await?;
+        if let Some(n) = expect {
+            self.reaches(n, x, y).await?;
+        }
         self.input("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y})).await?;
+        // The page's mouse handlers ran: they can have moved it on or put something over the element.
+        self.still_approved(acting_on).await?;
+        if let Some(n) = expect {
+            self.reaches(n, x, y).await?;
+        }
         let button = |kind: &str| json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1});
         self.input("Input.dispatchMouseEvent", button("mousePressed")).await?;
         // Once pressed, the button is always released, also when the user took over meanwhile.
@@ -839,19 +1078,27 @@ impl Ctx<'_> {
             if self.node_is_password(by.clone()).await.map_err(|_| unknown_ref(r))? {
                 return Err(PASSWORD.into());
             }
-            self.agent_may_act()?;
             self.still_approved(acting_on).await?;
+            self.agent_may_act()?;
             self.call("DOM.focus", by).await.map_err(|_| format!("{r} cannot take the focus."))?;
         }
         // Whatever has the focus now, however it got it: a page script can move the focus.
         // `insertText` goes where the text selection is, which can be a field that lost the
-        // focus. So text is only sent while the focus itself is on a field that takes text.
-        match self.focus_state().await? {
+        // focus. So text is only sent while the focus itself is on a field that takes text, and
+        // on the element the user approved: the ref's, or the one that had the focus when asked.
+        let expect = acting_on.or(self.bound.and_then(|b| b.node));
+        match self.focus_state(expect).await? {
             Focus::Blocked => return Err(PASSWORD.into()),
             Focus::CaretInField | Focus::Other => return Err(NO_FIELD.into()),
+            Focus::Elsewhere => {
+                return Err(match ref_arg(args)? {
+                    Some(r) => format!("{r} cannot take the focus."),
+                    None => FOCUS_MOVED.into(),
+                })
+            }
             Focus::Editable => {}
         }
-        self.still_approved(acting_on).await?;
+        // `focus_state` compared the document with the same read, and nothing comes between it and the text.
         self.input("Input.insertText", json!({"text": text})).await?;
         Ok(Output::Text(format!("Typed {} characters.", text.chars().count())))
     }
@@ -859,11 +1106,15 @@ impl Ctx<'_> {
     async fn key(&self, args: &Value) -> Result<Output, String> {
         let keys = str_arg(args, "keys")?;
         let k = parse_keys(keys)?;
-        if printable(keys) {
-            match self.focus_state().await? {
-                Focus::Blocked => return Err(PASSWORD.into()),
-                Focus::CaretInField => return Err(NO_FIELD.into()),
-                Focus::Editable | Focus::Other => {}
+        // Keys go to the focus: the element that had it when the user was asked, if one did.
+        let expect = self.bound.and_then(|b| b.node);
+        let focused = printable(keys) || expect.is_some();
+        if focused {
+            match self.focus_state(expect).await? {
+                Focus::Blocked if printable(keys) => return Err(PASSWORD.into()),
+                Focus::CaretInField if printable(keys) => return Err(NO_FIELD.into()),
+                Focus::Elsewhere => return Err(FOCUS_MOVED.into()),
+                _ => {}
             }
         }
         let mut down = json!({"type": if k.text.is_some() { "keyDown" } else { "rawKeyDown" }, "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk});
@@ -875,7 +1126,10 @@ impl Ctx<'_> {
         if !commands.is_empty() {
             down["commands"] = json!(commands);
         }
-        self.still_approved(None).await?;
+        // `focus_state` compared the document with its own read; a key with no focus check does it here.
+        if !focused {
+            self.still_approved(None).await?;
+        }
         self.input("Input.dispatchKeyEvent", down).await?;
         let up = json!({"type": "keyUp", "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk});
         // Once down, the key is always released.
@@ -899,8 +1153,8 @@ impl Ctx<'_> {
         let entries = history["entries"].as_array().cloned().unwrap_or_default();
         let previous = history["currentIndex"].as_u64().and_then(|i| i.checked_sub(1)).and_then(|i| entries.get(i as usize));
         let id = previous.and_then(|e| e["id"].as_i64()).ok_or("No page to go back to.")?;
-        self.agent_may_act()?;
         self.still_approved(None).await?;
+        self.agent_may_act()?;
         let rx = self.state.subscribe();
         self.call("Page.navigateToHistoryEntry", json!({"entryId": id})).await?;
         self.wait_for(rx, |ev| ev.method == "Page.loadEventFired" || ev.method == "Page.navigatedWithinDocument", BACK_WAIT).await;
@@ -938,8 +1192,13 @@ pub(crate) async fn run_tool_on(state: &BrowserState, cdp: &Cdp, chat_id: &str, 
     let ref_name = args["ref"].as_str().map(str::to_string);
     let ctx = Ctx { state, cdp, chat: chat_id, target, session, bound, ref_name };
     ctx.agent_may_act()?;
-    // An early refusal, before the tool does anything; each tool checks again before its first effect.
-    ctx.still_approved(ctx.ref_name.as_deref().and_then(|r| state.ref_node(chat_id, r))).await?;
+    // An early refusal, before the tool does anything; each tool checks again before its first
+    // effect. A call with a ref whose node is gone is for no node that exists.
+    let node = ctx.ref_name.as_deref().and_then(|r| state.ref_node(chat_id, r));
+    if bound.is_some() && ctx.ref_name.is_some() && node.is_none() {
+        return Err(CHANGED.into());
+    }
+    ctx.still_approved(node).await?;
     match name {
         "navigate" => ctx.navigate(args).await,
         "snapshot" => ctx.snapshot().await,
@@ -963,29 +1222,31 @@ mod tests {
 
     #[test]
     fn check_url_accepts_http_and_https() {
-        assert_eq!(check_url("http://a.com").unwrap(), "http://a.com");
+        // the address comes back as the browser will read it
+        assert_eq!(check_url("http://a.com").unwrap(), "http://a.com/");
         assert_eq!(check_url("https://a.com/x?y=1#z").unwrap(), "https://a.com/x?y=1#z");
-        assert_eq!(check_url("  HTTPS://a.com  ").unwrap(), "https://a.com");
+        assert_eq!(check_url("  HTTPS://a.com  ").unwrap(), "https://a.com/");
     }
 
     #[test]
     fn check_url_adds_https_to_bare_host() {
         assert_eq!(check_url("example.com/a").unwrap(), "https://example.com/a");
         assert_eq!(check_url("example.com:8443/a").unwrap(), "https://example.com:8443/a");
-        assert_eq!(check_url("example.com:8443").unwrap(), "https://example.com:8443");
+        assert_eq!(check_url("example.com:8443").unwrap(), "https://example.com:8443/");
+        assert_eq!(check_url("example.com").unwrap(), "https://example.com/");
     }
 
     #[test]
     fn check_url_gives_local_hosts_http() {
-        assert_eq!(check_url("localhost").unwrap(), "http://localhost");
-        assert_eq!(check_url("localhost:3000").unwrap(), "http://localhost:3000");
+        assert_eq!(check_url("localhost").unwrap(), "http://localhost/");
+        assert_eq!(check_url("localhost:3000").unwrap(), "http://localhost:3000/");
         assert_eq!(check_url("localhost:3000/a?b=1").unwrap(), "http://localhost:3000/a?b=1");
         assert_eq!(check_url("127.0.0.1:8080/x").unwrap(), "http://127.0.0.1:8080/x");
-        assert_eq!(check_url("[::1]").unwrap(), "http://[::1]");
+        assert_eq!(check_url("[::1]").unwrap(), "http://[::1]/");
         assert_eq!(check_url("[::1]:3000/x").unwrap(), "http://[::1]:3000/x");
         // Only exact local names: a look-alike is an ordinary host.
-        assert_eq!(check_url("localhost.evil.com").unwrap(), "https://localhost.evil.com");
-        assert_eq!(check_url("a@localhost.evil.com").unwrap(), "https://a@localhost.evil.com");
+        assert_eq!(check_url("localhost.evil.com").unwrap(), "https://localhost.evil.com/");
+        assert_eq!(check_url("a@localhost.evil.com").unwrap(), "https://a@localhost.evil.com/");
     }
 
     #[test]
@@ -1000,6 +1261,82 @@ mod tests {
         for bad in ["", "   ", "https://", "http:///x", "https:// a.com", "a.com/\nb"] {
             assert!(check_url(bad).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[test]
+    fn a_backslash_cannot_move_the_host() {
+        // the browser reads a backslash as a slash: this opens evil.example, not google.com
+        for bad in [r"https://evil.example\@google.com", r"evil.example\@google.com", r"https://evil.example\\@google.com/x", r"https://a.com/\x"] {
+            assert!(check_url(bad).is_err(), "{bad} was accepted");
+            assert!(check_agent_url(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn the_host_comes_from_a_parser_and_the_tool_opens_that_same_form() {
+        // IDN: the ASCII (punycode) form is what is shown and opened
+        assert_eq!(check_url("https://bücher.example/").unwrap(), "https://xn--bcher-kva.example/");
+        assert_eq!(host_of(&check_url("https://bücher.example:8443/x").unwrap()), "xn--bcher-kva.example:8443");
+        assert_eq!(host_of(&check_url("EXAMPLE.com").unwrap()), "example.com");
+        assert_eq!(host_of(&check_url("[::1]:3000/x").unwrap()), "[::1]:3000");
+        assert_eq!(host_of(&check_url("https://example.com:443/").unwrap()), "example.com");
+        assert_eq!(host_of(&check_url("localhost:3000").unwrap()), "localhost:3000");
+    }
+
+    #[test]
+    fn the_agent_may_not_open_an_address_with_a_user_name_or_password() {
+        for bad in ["https://user:pw@example.com/", "https://paypal.com@evil.example/", "user@example.com", "https://:pw@example.com"] {
+            assert!(check_agent_url(bad).is_err(), "{bad} was accepted");
+        }
+        // the user's own address bar still takes them
+        assert!(check_url("https://user:pw@example.com/").is_ok());
+        assert_eq!(check_agent_url("example.com/a?b=1").unwrap(), "https://example.com/a?b=1");
+    }
+
+    #[test]
+    fn stored_addresses_lose_query_fragment_and_user_info() {
+        assert_eq!(strip_query("https://u:pw@a.example/p?q=1#f"), "https://a.example/p");
+        assert_eq!(strip_query("https://a.example/p#f?x"), "https://a.example/p");
+        assert_eq!(strip_query("a.example/p?q=1"), "a.example/p");
+        assert_eq!(stored_address("https://a.example/p?token=1#f"), "https://a.example/p");
+        assert_eq!(stored_address("a.example?token=1"), "a.example");
+        assert_eq!(stored_address("file:///x?y=1"), "file:///x");
+        assert_eq!(stored_address("https://u:p@a.example/"), "https://a.example/");
+        // an address that does not parse is not kept at all
+        assert_eq!(stored_address("https://exa mple.com/?t=1"), "[address]");
+        assert_eq!(stored_address(""), "[address]");
+    }
+
+    #[test]
+    fn more_invisible_characters_are_named_invisible() {
+        for c in ['\u{2061}', '\u{2064}', '\u{3164}', '\u{115F}', '\u{1160}', '\u{FFA0}', '\u{2800}', '\u{FE0F}', '\u{FE00}', '\u{E0100}', '\u{E01EF}'] {
+            assert!(crate::board_mcp::is_invisible(c), "{c:?}");
+        }
+        assert!(!crate::board_mcp::is_invisible('a') && !crate::board_mcp::is_invisible('é'));
+    }
+
+    #[test]
+    fn a_tag_or_role_the_page_picked_is_never_shown_as_it_is() {
+        assert_eq!(tag_label("div"), "div");
+        assert_eq!(tag_label("a\u{a0}verified\u{a0}by\u{a0}openterm"), "element");
+        assert_eq!(tag_label("my-widget"), "element");
+        assert_eq!(tag_label("h:input"), "element");
+        assert_eq!(role_label("button"), "button");
+        assert_eq!(role_label("menu item"), "menu item");
+        assert_eq!(role_label("verified\u{a0}by\u{a0}openterm"), "element");
+        assert_eq!(role_label("x\"y"), "element");
+        assert_eq!(role_label(&"a".repeat(80)), "element");
+    }
+
+    #[test]
+    fn a_long_name_is_cut_inside_its_quotes_and_the_cut_is_marked() {
+        let t = element_label("button", &"é".repeat(1000));
+        assert!(t.chars().count() <= 300, "{}", t.chars().count());
+        assert!(t.ends_with("…\""), "{t}");
+        let t = element_label("button", &"\"".repeat(1000));
+        assert!(t.chars().count() <= 300 && t.ends_with("…\""), "{t}");
+        assert_eq!(element_label("button", "Pay"), "button \"Pay\"");
+        assert_eq!(element_label("button", " "), "button");
     }
 
     #[test]
@@ -1185,19 +1522,45 @@ mod tests {
 
     use std::sync::{Arc, Mutex as StdMutex};
 
-    /// What the fake browser says about its page. A test can change it between calls, or have
-    /// the page change while a given call is answered (`switch`: method, loader it then has).
+    /// What the fake browser says about its page. A test can change it between calls, or have the
+    /// page change, or the user take over, while a given call is answered (the `skip`-th call of
+    /// that method and every one after it).
     struct Fake {
         loader: String,
         url: String,
         title: String,
-        switch: Option<(&'static str, String)>,
+        switch: Option<(&'static str, usize, String)>,
+        take_over: Option<(&'static str, usize, Arc<BrowserState>)>,
+        page_y: f64,
+        /// Role and name by backend node id; other nodes are links named Docs.
+        ax: HashMap<i64, (String, String)>,
+        focused_tag: String,
+        focused_role: String,
+        /// The element at the point is not the node (something covers it).
+        covered: bool,
+        /// The focused element is not the node or inside it.
+        outside: bool,
+        calls: HashMap<String, usize>,
     }
 
     type Seen = Arc<StdMutex<Vec<Value>>>;
 
     fn page(loader: &str) -> Arc<StdMutex<Fake>> {
-        Arc::new(StdMutex::new(Fake { loader: loader.into(), url: "https://shop.example/cart?token=abc#top".into(), title: "Cart".into(), switch: None }))
+        let ax = HashMap::from([(7, ("button".to_string(), "Go".to_string())), (9, ("button".to_string(), "Delete".to_string()))]);
+        Arc::new(StdMutex::new(Fake {
+            loader: loader.into(),
+            url: "https://shop.example/cart?token=abc#top".into(),
+            title: "Cart".into(),
+            switch: None,
+            take_over: None,
+            page_y: 0.0,
+            ax,
+            focused_tag: "input".into(),
+            focused_role: "textbox".into(),
+            covered: false,
+            outside: false,
+            calls: HashMap::new(),
+        }))
     }
 
     /// A browser that records every request and answers the ones an approval or a tool makes. A
@@ -1223,27 +1586,42 @@ mod tests {
                     continue;
                 }
                 let result = {
-                let mut p = page.lock().unwrap();
-                let result = match method.as_str() {
-                    "Target.getTargetInfo" => json!({"targetInfo": {"url": p.url, "title": p.title}}),
-                    "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "main", "loaderId": p.loader}}}),
-                    "Page.getLayoutMetrics" => json!({"cssLayoutViewport": {"clientWidth": 1280, "clientHeight": 800}, "cssVisualViewport": {"pageY": 0}, "cssContentSize": {"height": 800}}),
-                    "DOM.getBoxModel" => json!({"model": {"content": [10, 10, 110, 10, 110, 40, 10, 40]}}),
-                    "DOM.getNodeForLocation" => json!({"backendNodeId": 5}),
-                    "Page.createIsolatedWorld" => json!({"executionContextId": 1}),
-                    "Runtime.evaluate" => json!({"result": {"objectId": "focused"}}),
-                    "DOM.describeNode" => json!({"node": {"localName": "input", "nodeName": "INPUT", "attributes": ["type", "text"]}}),
-                    "Accessibility.getPartialAXTree" if msg["params"]["objectId"] == "focused" => json!({"nodes": [{"role": {"value": "textbox"}, "name": {"value": "Search"}}]}),
-                    "Accessibility.getPartialAXTree" => json!({"nodes": [{"role": {"value": "link"}, "name": {"value": "Docs"}}]}),
-                    "Page.getNavigationHistory" => json!({"currentIndex": 1, "entries": [{"id": 10}, {"id": 11}]}),
-                    _ => json!({}),
-                };
-                if let Some((on, loader)) = p.switch.clone() {
-                    if on == method {
-                        p.loader = loader;
+                    let mut p = page.lock().unwrap();
+                    let params = &msg["params"];
+                    let decl = params["functionDeclaration"].as_str().unwrap_or("");
+                    let result = match method.as_str() {
+                        "Target.getTargetInfo" => json!({"targetInfo": {"url": p.url, "title": p.title}}),
+                        "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "main", "loaderId": p.loader}}}),
+                        "Page.getLayoutMetrics" => json!({"cssLayoutViewport": {"clientWidth": 1280, "clientHeight": 800}, "cssVisualViewport": {"pageX": 0, "pageY": p.page_y}, "cssContentSize": {"height": 800}}),
+                        "DOM.getBoxModel" => json!({"model": {"content": [10, 10, 110, 10, 110, 40, 10, 40]}}),
+                        "DOM.getNodeForLocation" => json!({"backendNodeId": 5}),
+                        "DOM.resolveNode" => json!({"object": {"objectId": "node"}}),
+                        "Page.createIsolatedWorld" => json!({"executionContextId": 1}),
+                        "Runtime.evaluate" => json!({"result": {"objectId": "focused"}}),
+                        "Runtime.callFunctionOn" if decl.contains("/*hit*/") => json!({"result": {"value": !p.covered}}),
+                        "Runtime.callFunctionOn" if decl.contains("/*within*/") => json!({"result": {"value": !p.outside}}),
+                        "DOM.describeNode" if params["objectId"] == "focused" => json!({"node": {"localName": p.focused_tag, "nodeName": p.focused_tag.to_uppercase(), "backendNodeId": 5, "attributes": ["type", "text"]}}),
+                        "DOM.describeNode" => json!({"node": {"localName": "input", "nodeName": "INPUT", "backendNodeId": params["backendNodeId"], "attributes": ["type", "text"]}}),
+                        "Accessibility.getPartialAXTree" if params["objectId"] == "focused" => json!({"nodes": [{"role": {"value": p.focused_role}, "name": {"value": if p.focused_role == "textbox" { "Search" } else { "" }}}]}),
+                        "Accessibility.getPartialAXTree" => {
+                            let (role, name) = params["backendNodeId"].as_i64().and_then(|id| p.ax.get(&id).cloned()).unwrap_or(("link".into(), "Docs".into()));
+                            json!({"nodes": [{"role": {"value": role}, "name": {"value": name}}]})
+                        }
+                        "Page.getNavigationHistory" => json!({"currentIndex": 1, "entries": [{"id": 10}, {"id": 11}]}),
+                        _ => json!({}),
+                    };
+                    let n = *p.calls.entry(method.clone()).and_modify(|n| *n += 1).or_insert(1) - 1;
+                    if let Some((on, skip, loader)) = p.switch.clone() {
+                        if on == method && n >= skip {
+                            p.loader = loader;
+                        }
                     }
-                }
-                result
+                    if let Some((on, skip, state)) = p.take_over.clone() {
+                        if on == method && n >= skip {
+                            state.set_control("chat", Control::User);
+                        }
+                    }
+                    result
                 };
                 let _ = browser_w.write_all(&crate::cdp::frame(&json!({"id": msg["id"], "result": result}))).await;
             }
@@ -1268,6 +1646,10 @@ mod tests {
 
     async fn ask(state: &BrowserState, cdp: &Cdp, tool: &str, args: Value) -> Result<Context, String> {
         approval_context(state, Some(cdp), "chat", tool, &args).await
+    }
+
+    fn binding(loader: &str, node: Option<i64>, label: Option<&str>) -> Binding {
+        Binding { loader_id: loader.into(), node, label: label.map(str::to_string) }
     }
 
     #[tokio::test]
@@ -1297,78 +1679,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_takeover_while_the_page_is_read_is_refused_too() {
+        let state = Arc::new(tab_state(&[("e1", 7, "button", "Go")]));
+        let p = page("L1");
+        p.lock().unwrap().take_over = Some(("Target.getTargetInfo", 0, state.clone()));
+        let (cdp, _) = fake_page(&p, "");
+        let err = ask(&state, &cdp, "click", json!({"ref": "e1"})).await.err();
+        assert_eq!(err.as_deref(), Some(TAKEN_OVER));
+    }
+
+    #[tokio::test]
     async fn navigate_shows_the_address_it_will_really_open() {
         let state = BrowserState::default();
         let c = approval_context(&state, None, "chat", "navigate", &json!({"url": "example.com"})).await.unwrap();
-        assert_eq!(c.opens, Some(Opens { url: "https://example.com".into(), host: "example.com".into() }));
+        assert_eq!(c.opens, Some(Opens { url: "https://example.com/".into(), host: "example.com".into() }));
         // no tab, no context: only what the address says
         assert_eq!((c.url, c.title, c.binding), (None, None, None));
-        // the host is the host: not the user part, with its port
-        let c = approval_context(&state, None, "chat", "navigate", &json!({"url": "https://paypal.com@evil.example:8443/x?y=1"})).await.unwrap();
-        assert_eq!(c.opens.unwrap().host, "evil.example:8443");
         let c = approval_context(&state, None, "chat", "navigate", &json!({"url": "localhost:3000/a"})).await.unwrap();
         assert_eq!(c.opens, Some(Opens { url: "http://localhost:3000/a".into(), host: "localhost:3000".into() }));
+        // the host is the parsed one: punycode for an IDN, and the whole of a long one
+        let c = approval_context(&state, None, "chat", "navigate", &json!({"url": "https://bücher.example/"})).await.unwrap();
+        assert_eq!(c.opens.unwrap().host, "xn--bcher-kva.example");
+        let long = format!("{}.example", "a".repeat(60) + "." + &"b".repeat(60) + "." + &"c".repeat(60) + "." + &"d".repeat(60));
+        let c = approval_context(&state, None, "chat", "navigate", &json!({"url": format!("https://{long}/{}", "p".repeat(500))})).await.unwrap();
+        let opens = c.opens.unwrap();
+        assert_eq!(opens.host, long);
+        assert!(opens.url.chars().count() <= 300 && opens.url.ends_with('…'));
     }
 
     #[tokio::test]
     async fn a_refused_address_is_refused_before_a_box() {
         let state = BrowserState::default();
-        for bad in ["file:///x", "javascript:alert(1)", "about:blank", "", "https://"] {
+        for bad in ["file:///x", "javascript:alert(1)", "about:blank", "", "https://", r"https://evil.example\@google.com", "https://paypal.com@evil.example/x", "https://u:p@example.com"] {
             assert!(approval_context(&state, None, "chat", "navigate", &json!({"url": bad})).await.is_err(), "{bad}");
         }
         assert!(approval_context(&state, None, "chat", "navigate", &json!({"url": "file:///x"})).await.unwrap_err().contains("Only http and https"));
     }
 
     #[tokio::test]
+    async fn navigate_opens_the_form_it_showed() {
+        let state = tab_state(&[]);
+        let (cdp, seen) = fake_page(&page("L2"), "");
+        run_tool_on(&state, &cdp, "chat", "navigate", &json!({"url": "EXAMPLE.com"}), &Approval::NotNeeded).await.unwrap();
+        let nav = seen.lock().unwrap().iter().find(|m| m["method"] == "Page.navigate").cloned().unwrap();
+        assert_eq!(nav["params"]["url"], "https://example.com/");
+        // an address that only reads as another host to a person is refused here as well
+        let err = run_tool_on(&state, &cdp, "chat", "navigate", &json!({"url": r"https://evil.example\@google.com"}), &Approval::NotNeeded).await.err();
+        assert!(err.is_some());
+        let err = run_tool_on(&state, &cdp, "chat", "navigate", &json!({"url": "https://a@evil.example"}), &Approval::NotNeeded).await.err();
+        assert!(err.is_some());
+        assert_eq!(methods(&seen).iter().filter(|m| *m == "Page.navigate").count(), 1);
+    }
+
+    #[tokio::test]
     async fn the_context_names_the_page_and_the_element_behind_a_ref() {
-        let state = tab_state(&[("e1", 7, "button", "Pay \"now\"")]);
-        let (cdp, _) = fake_page(&page("L1"), "");
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let p = page("L1");
+        p.lock().unwrap().ax.insert(7, ("button".into(), "Pay \"now\"".into()));
+        let (cdp, _) = fake_page(&p, "");
         let c = ask(&state, &cdp, "click", json!({"ref": "e1"})).await.unwrap();
         assert_eq!(c.url.as_deref(), Some("https://shop.example/cart?token=abc#top"));
+        assert_eq!(c.host.as_deref(), Some("shop.example"));
         assert_eq!(c.title.as_deref(), Some("Cart"));
+        // what is shown is what the page says now, not what the snapshot said
         assert_eq!(c.target.as_deref(), Some("button \"Pay \\\"now\\\"\""));
-        assert_eq!(c.binding, Some(Binding { loader_id: "L1".into(), node: Some(7) }));
+        assert_eq!(c.binding, Some(binding("L1", Some(7), Some("button Pay \"now\""))));
         // a type into a ref is for that element too
         let c = ask(&state, &cdp, "type", json!({"ref": "e1", "text": "x"})).await.unwrap();
-        assert_eq!(c.binding, Some(Binding { loader_id: "L1".into(), node: Some(7) }));
+        assert_eq!(c.binding.map(|b| b.node), Some(Some(7)));
         // actions that name no element are bound to the document alone
         for (tool, args) in [("scroll", json!({"dy": 5})), ("back", json!({}))] {
             let c = ask(&state, &cdp, tool, args).await.unwrap();
-            assert_eq!((c.target, c.binding), (None, Some(Binding { loader_id: "L1".into(), node: None })), "{tool}");
+            assert_eq!((c.target, c.binding), (None, Some(binding("L1", None, None))), "{tool}");
         }
     }
 
     #[tokio::test]
-    async fn a_click_at_a_point_names_the_element_there_and_a_key_the_focused_one() {
+    async fn the_name_is_the_pages_current_one_and_a_ref_that_is_gone_is_unknown() {
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let p = page("L1");
+        p.lock().unwrap().ax.insert(7, ("link".into(), "Delete  my\n account".into()));
+        let (cdp, _) = fake_page(&p, "");
+        let c = ask(&state, &cdp, "click", json!({"ref": "e1"})).await.unwrap();
+        assert_eq!(c.target.as_deref(), Some("link \"Delete my account\""));
+        assert_eq!(c.binding.unwrap().label.as_deref(), Some("link Delete my account"));
+    }
+
+    #[tokio::test]
+    async fn the_context_gives_the_element_at_a_point_by_viewport_coordinates() {
+        // on a page scrolled by 500, the hit test takes document coordinates
         let state = tab_state(&[]);
-        let (cdp, seen) = fake_page(&page("L1"), "");
+        let p = page("L1");
+        p.lock().unwrap().page_y = 500.0;
+        let (cdp, seen) = fake_page(&p, "");
         let c = ask(&state, &cdp, "click", json!({"x": 20, "y": 30})).await.unwrap();
         assert_eq!(c.target.as_deref(), Some("link \"Docs\""));
-        assert_eq!(c.binding, Some(Binding { loader_id: "L1".into(), node: None }));
         let at = seen.lock().unwrap().iter().find(|m| m["method"] == "DOM.getNodeForLocation").cloned().unwrap();
-        assert_eq!((at["params"]["x"].as_f64(), at["params"]["y"].as_f64()), (Some(20.0), Some(30.0)));
-        for (tool, args) in [("type", json!({"text": "hello"})), ("key", json!({"keys": "a"}))] {
+        assert_eq!((at["params"]["x"].as_f64(), at["params"]["y"].as_f64()), (Some(20.0), Some(530.0)));
+        // the element found is kept for the grant
+        assert_eq!(c.binding, Some(binding("L1", Some(5), None)));
+    }
+
+    #[tokio::test]
+    async fn the_focused_element_is_found_for_text_and_keys_and_kept() {
+        let state = tab_state(&[]);
+        let (cdp, seen) = fake_page(&page("L1"), "");
+        for (tool, args) in [("type", json!({"text": "hello"})), ("key", json!({"keys": "a"})), ("key", json!({"keys": "Enter"}))] {
             let c = ask(&state, &cdp, tool, args).await.unwrap();
             assert_eq!(c.target.as_deref(), Some("textbox \"Search\""), "{tool}");
+            assert_eq!(c.binding, Some(binding("L1", Some(5), None)));
         }
         // what was typed is never sent to the browser to find the element
         assert!(!seen.lock().unwrap().iter().any(|m| m.to_string().contains("hello")));
     }
 
     #[tokio::test]
+    async fn a_tag_the_page_chose_never_shows_unquoted() {
+        let state = tab_state(&[]);
+        let p = page("L1");
+        p.lock().unwrap().focused_role = "generic".into();
+        let (cdp, _) = fake_page(&p, "");
+        for (tag, shown) in [("a\u{a0}verified\u{a0}by\u{a0}openterm", "element"), ("div", "div"), ("my-widget", "element")] {
+            p.lock().unwrap().focused_tag = tag.into();
+            let c = ask(&state, &cdp, "type", json!({"text": "x"})).await.unwrap();
+            assert_eq!(c.target.as_deref(), Some(shown), "{tag:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_page_text_in_the_context_is_one_clean_line_of_at_most_300_characters() {
         let name = format!("Say \"hi\"\nnow\u{202e}evil\u{200b}{}", "x".repeat(400));
-        let state = tab_state(&[("e1", 7, "button", &name)]);
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
         let p = page("L1");
+        p.lock().unwrap().ax.insert(7, ("button".into(), name));
         p.lock().unwrap().title = format!("T\u{202e}itle\n{}", "y".repeat(400));
         let (cdp, _) = fake_page(&p, "");
         let c = ask(&state, &cdp, "click", json!({"ref": "e1"})).await.unwrap();
-        for text in [c.target.unwrap(), c.title.unwrap()] {
+        let target = c.target.clone().unwrap();
+        // the closing quote is never lost to the cut, and the cut is marked
+        assert!(target.ends_with("…\""), "{target}");
+        for text in [target, c.title.unwrap()] {
             assert!(text.chars().count() <= 300, "{}", text.chars().count());
             assert!(!text.chars().any(|c| c.is_control() || crate::board_mcp::is_bidi(c) || crate::board_mcp::is_invisible(c)), "{text:?}");
         }
         assert_eq!(shown(&"a".repeat(1000)).chars().count(), 300);
         assert_eq!(shown("a\u{202e}b\u{200d}c\td\n e"), "abc d e");
+    }
+
+    #[tokio::test]
+    async fn the_host_of_the_page_is_sent_whole() {
+        let state = tab_state(&[]);
+        let p = page("L1");
+        let long = format!("{}.example", ["a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60)].join("."));
+        p.lock().unwrap().url = format!("https://{long}/{}", "p".repeat(500));
+        let (cdp, _) = fake_page(&p, "");
+        let c = ask(&state, &cdp, "scroll", json!({"dy": 1})).await.unwrap();
+        assert_eq!(c.host.as_deref(), Some(long.as_str()));
+        assert!(c.url.as_ref().unwrap().ends_with('…'));
+        assert_eq!(c.event()["host"], json!(long));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1385,36 +1853,37 @@ mod tests {
         let (cdp, _) = fake_page(&page("L1"), "");
         let c = ask(&state, &cdp, "click", json!({"ref": "e1"})).await.unwrap();
         // the box shows the address whole
-        assert_eq!(c.event(), json!({"url": "https://shop.example/cart?token=abc#top", "title": "Cart", "target": "button \"Go\""}));
+        assert_eq!(c.event(), json!({"url": "https://shop.example/cart?token=abc#top", "host": "shop.example", "title": "Cart", "target": "button \"Go\""}));
         // what is kept (the audit log) does not
         assert_eq!(c.kept(), Some(("https://shop.example/cart".to_string(), Some("button \"Go\"".to_string()))));
-        assert_eq!(strip_query("https://a.example/p?q=1#f"), "https://a.example/p");
-        assert_eq!(strip_query("https://a.example/p#f?x"), "https://a.example/p");
-        assert_eq!(strip_query("https://a.example"), "https://a.example");
         // no page, nothing kept; navigate shows where it goes
         let c = approval_context(&BrowserState::default(), None, "chat", "navigate", &json!({"url": "example.com"})).await.unwrap();
-        assert_eq!(c.event(), json!({"opens": {"url": "https://example.com", "host": "example.com"}}));
+        assert_eq!(c.event(), json!({"opens": {"url": "https://example.com/", "host": "example.com"}}));
         assert_eq!(c.kept(), None);
     }
 
     // The grant: it holds for the document it was given for, and for the node behind a ref.
 
-    const CLICK_E1: &str = r#"{"ref": "e1"}"#;
-
     fn bound(loader: &str, node: Option<i64>) -> Approval {
-        Approval::Bound(Binding { loader_id: loader.into(), node })
+        Approval::Bound(binding(loader, node, None))
     }
 
     fn clicked(seen: &Seen) -> bool {
         methods(seen).iter().any(|m| m.starts_with("Input.dispatch"))
     }
 
+    /// Nothing the tool does to a page reached the browser.
+    fn no_effect(seen: &Seen) -> bool {
+        let sent = methods(seen);
+        !clicked(seen) && !sent.iter().any(|m| matches!(m.as_str(), "DOM.focus" | "Input.insertText" | "Page.navigateToHistoryEntry"))
+    }
+
     #[tokio::test]
     async fn an_approval_holds_for_the_same_document() {
         let state = tab_state(&[("e1", 7, "button", "Go")]);
         let (cdp, seen) = fake_page(&page("L1"), "");
-        let args: Value = serde_json::from_str(CLICK_E1).unwrap();
-        run_tool_on(&state, &cdp, "chat", "click", &args, &bound("L1", Some(7))).await.unwrap();
+        let ok = Approval::Bound(binding("L1", Some(7), Some("button Go")));
+        run_tool_on(&state, &cdp, "chat", "click", &json!({"ref": "e1"}), &ok).await.unwrap();
         assert!(clicked(&seen));
         // the tools with no element: the document is enough
         for (tool, args) in [("scroll", json!({"dy": 5})), ("key", json!({"keys": "Enter"})), ("back", json!({}))] {
@@ -1434,8 +1903,7 @@ mod tests {
             let err = run_tool_on(&state, &cdp, "chat", tool, &args, &bound("L1", args["ref"].is_string().then_some(7))).await.err();
             assert_eq!(err.as_deref(), Some(CHANGED), "{tool} {args}");
         }
-        let sent = methods(&seen);
-        assert!(!clicked(&seen) && !sent.contains(&"DOM.focus".to_string()) && !sent.contains(&"Page.navigateToHistoryEntry".to_string()), "{sent:?}");
+        assert!(no_effect(&seen), "{:?}", methods(&seen));
     }
 
     #[tokio::test]
@@ -1447,12 +1915,31 @@ mod tests {
             let err = run_tool_on(&state, &cdp, "chat", tool, &args, &bound("L1", Some(7))).await.err();
             assert_eq!(err.as_deref(), Some(CHANGED), "{tool}");
         }
-        let sent = methods(&seen);
-        assert!(!clicked(&seen) && !sent.contains(&"DOM.focus".to_string()), "{sent:?}");
+        assert!(no_effect(&seen), "{:?}", methods(&seen));
         // the refs were dropped (the document moved on): not the node either
         let state = tab_state(&[]);
         let err = run_tool_on(&state, &cdp, "chat", "click", &json!({"ref": "e1"}), &bound("L1", Some(7))).await.err();
         assert_eq!(err.as_deref(), Some(CHANGED));
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_refused_when_the_node_now_has_another_role_or_name() {
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let p = page("L1");
+        let (cdp, seen) = fake_page(&p, "");
+        let ok = Approval::Bound(binding("L1", Some(7), Some("button Go")));
+        // whitespace alone is no change
+        p.lock().unwrap().ax.insert(7, ("button".into(), " Go\n".into()));
+        run_tool_on(&state, &cdp, "chat", "click", &json!({"ref": "e1"}), &ok).await.unwrap();
+        for (role, name) in [("button", "Delete"), ("link", "Go")] {
+            seen.lock().unwrap().clear();
+            p.lock().unwrap().ax.insert(7, (role.into(), name.into()));
+            for (tool, args) in [("click", json!({"ref": "e1"})), ("type", json!({"ref": "e1", "text": "x"}))] {
+                let err = run_tool_on(&state, &cdp, "chat", tool, &args, &ok).await.err();
+                assert_eq!(err.as_deref(), Some(CHANGED), "{tool} {role} {name}");
+            }
+            assert!(no_effect(&seen));
+        }
     }
 
     #[tokio::test]
@@ -1482,21 +1969,123 @@ mod tests {
             ("click", json!({"ref": "e1"}), "DOM.getBoxModel"),
             ("click", json!({"x": 5, "y": 5}), "Page.getLayoutMetrics"),
             ("type", json!({"ref": "e1", "text": "x"}), "DOM.describeNode"),
-            ("type", json!({"text": "x"}), "Page.createIsolatedWorld"),
-            ("key", json!({"keys": "a"}), "Page.createIsolatedWorld"),
+            ("type", json!({"text": "x"}), "Page.getFrameTree"),
+            ("key", json!({"keys": "a"}), "Page.getFrameTree"),
             ("scroll", json!({"dy": 1}), "Page.getLayoutMetrics"),
             ("back", json!({}), "Page.getNavigationHistory"),
         ] {
             let state = tab_state(&[("e1", 7, "button", "Go")]);
             let p = page("L1");
-            p.lock().unwrap().switch = Some((at, "L2".into()));
+            // the first read of the page (the early check) still sees L1
+            p.lock().unwrap().switch = Some((at, 0, "L2".into()));
             let (cdp, seen) = fake_page(&p, "");
             let node = args["ref"].is_string().then_some(7);
             let result = run_tool_on(&state, &cdp, "chat", tool, &args, &bound("L1", node)).await;
-            let sent = methods(&seen);
             assert_eq!(result.err().as_deref(), Some(CHANGED), "{tool} {args}");
-            assert!(!clicked(&seen) && !sent.contains(&"DOM.focus".to_string()) && !sent.contains(&"Page.navigateToHistoryEntry".to_string()), "{tool}: {sent:?}");
+            assert!(no_effect(&seen), "{tool}: {:?}", methods(&seen));
         }
+    }
+
+    #[tokio::test]
+    async fn a_click_is_checked_again_between_the_move_and_the_press() {
+        // the page's mouse-move handler navigates: the press must not land on the new page
+        for args in [json!({"ref": "e1"}), json!({"x": 20, "y": 20})] {
+            let state = tab_state(&[("e1", 7, "button", "Go")]);
+            let p = page("L1");
+            p.lock().unwrap().switch = Some(("Input.dispatchMouseEvent", 0, "L2".into()));
+            let (cdp, seen) = fake_page(&p, "");
+            let ok = Approval::Bound(binding("L1", args["ref"].is_string().then_some(7), None));
+            let err = run_tool_on(&state, &cdp, "chat", "click", &args, &ok).await.err();
+            assert_eq!(err.as_deref(), Some(CHANGED), "{args}");
+            let sent: Vec<String> = seen.lock().unwrap().iter().filter(|m| m["method"] == "Input.dispatchMouseEvent").map(|m| m["params"]["type"].as_str().unwrap().to_string()).collect();
+            assert_eq!(sent, ["mouseMoved"], "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_user_taking_over_during_the_page_check_stops_every_tool() {
+        // control moves while the page is being checked: the check comes before the control check
+        for (tool, args, skip) in [
+            ("click", json!({"ref": "e1"}), 1),
+            ("click", json!({"x": 5, "y": 5}), 1),
+            ("type", json!({"ref": "e1", "text": "x"}), 1),
+            ("type", json!({"text": "x"}), 1),
+            ("key", json!({"keys": "a"}), 1),
+            ("key", json!({"keys": "Enter"}), 1),
+            ("scroll", json!({"dy": 1}), 1),
+            ("back", json!({}), 1),
+        ] {
+            let state = Arc::new(tab_state(&[("e1", 7, "button", "Go")]));
+            let p = page("L1");
+            p.lock().unwrap().take_over = Some(("Page.getFrameTree", skip, state.clone()));
+            let (cdp, seen) = fake_page(&p, "");
+            let ok = Approval::Bound(binding("L1", args["ref"].is_string().then_some(7), Some("button Go")));
+            let err = run_tool_on(&state, &cdp, "chat", tool, &args, &ok).await.err();
+            assert_eq!(err.as_deref(), Some(TAKEN_OVER), "{tool} {args}");
+            assert!(no_effect(&seen), "{tool} {args}: {:?}", methods(&seen));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_focus_check_is_the_last_round_trip_before_text_and_keys() {
+        let state = tab_state(&[]);
+        let (cdp, seen) = fake_page(&page("L1"), "");
+        for (tool, args, last) in [("type", json!({"text": "x"}), "Input.insertText"), ("key", json!({"keys": "a"}), "Input.dispatchKeyEvent")] {
+            seen.lock().unwrap().clear();
+            run_tool_on(&state, &cdp, "chat", tool, &args, &bound("L1", None)).await.unwrap();
+            let sent = methods(&seen);
+            let at = sent.iter().position(|m| m == last).unwrap();
+            // the document is compared where the focus is read, so nothing but the focus check sits before the input
+            let focus_start = sent.iter().rposition(|m| m == "Page.getFrameTree").unwrap();
+            assert!(focus_start < at && sent[focus_start + 1..at].iter().all(|m| m != "Page.getFrameTree"), "{sent:?}");
+            assert!(sent[focus_start + 1..at].iter().all(|m| matches!(m.as_str(), "Page.createIsolatedWorld" | "Runtime.evaluate" | "DOM.describeNode" | "Runtime.callFunctionOn" | "DOM.resolveNode")), "{tool}: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn text_goes_only_to_the_element_the_user_approved() {
+        // (a) a ref that does not take the focus: the focus stays on something else
+        let state = tab_state(&[("e1", 7, "textbox", "Name")]);
+        let p = page("L1");
+        p.lock().unwrap().outside = true;
+        let (cdp, seen) = fake_page(&p, "");
+        let err = run_tool_on(&state, &cdp, "chat", "type", &json!({"ref": "e1", "text": "x"}), &Approval::NotNeeded).await.err();
+        assert_eq!(err.as_deref(), Some("e1 cannot take the focus."));
+        assert!(!methods(&seen).contains(&"Input.insertText".to_string()));
+        // (c) text and keys without a ref go to the element found when the user was asked
+        for (tool, args) in [("type", json!({"text": "x"})), ("key", json!({"keys": "a"}))] {
+            seen.lock().unwrap().clear();
+            let ok = Approval::Bound(binding("L1", Some(5), None));
+            let err = run_tool_on(&state, &cdp, "chat", tool, &args, &ok).await.err();
+            assert_eq!(err.as_deref(), Some(FOCUS_MOVED), "{tool}");
+            assert!(no_effect(&seen), "{tool}");
+        }
+        // inside the element is as good as the element
+        p.lock().unwrap().outside = false;
+        run_tool_on(&state, &cdp, "chat", "type", &json!({"ref": "e1", "text": "x"}), &Approval::NotNeeded).await.unwrap();
+        run_tool_on(&state, &cdp, "chat", "type", &json!({"text": "x"}), &Approval::Bound(binding("L1", Some(5), None))).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_click_goes_only_to_the_element_the_user_approved() {
+        // (b) something covers the element at the point, for a ref and for a point alike
+        let state = tab_state(&[("e1", 7, "button", "Go")]);
+        let p = page("L1");
+        p.lock().unwrap().covered = true;
+        let (cdp, seen) = fake_page(&p, "");
+        let by_ref = Approval::Bound(binding("L1", Some(7), Some("button Go")));
+        let by_point = Approval::Bound(binding("L1", Some(5), None));
+        for (args, ok) in [(json!({"ref": "e1"}), by_ref.clone()), (json!({"x": 20, "y": 20}), by_point.clone()), (json!({"ref": "e1"}), Approval::NotNeeded)] {
+            let err = run_tool_on(&state, &cdp, "chat", "click", &args, &ok).await.err();
+            assert_eq!(err.as_deref(), Some(COVERED), "{args}");
+        }
+        assert!(no_effect(&seen), "{:?}", methods(&seen));
+        // a point without an element found at ask time has nothing to hold the element to
+        run_tool_on(&state, &cdp, "chat", "click", &json!({"x": 20, "y": 20}), &bound("L1", None)).await.unwrap();
+        // not covered: the click goes through, by the viewport point
+        p.lock().unwrap().covered = false;
+        run_tool_on(&state, &cdp, "chat", "click", &json!({"ref": "e1"}), &by_ref).await.unwrap();
+        run_tool_on(&state, &cdp, "chat", "click", &json!({"x": 20, "y": 20}), &by_point).await.unwrap();
     }
 
     // ----- Real browser -----
@@ -1555,6 +2144,7 @@ mod tests {
                         "/b" => ("<title>B</title>second page".to_string(), ""),
                         "/c" => ("<title>C</title>cookie".to_string(), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n"),
                         "/r" => ("<title>R</title><script>location.replace('/b')</script>".to_string(), ""),
+                        "/m" => ("<title>M</title><body onmousemove=\"location.href='/b'\"><button id=b>Go</button>".to_string(), ""),
                         "/x" => (format!("<title>X</title><a href=\"http://localhost:{port}/b\" target=\"_blank\">cross</a>"), ""),
                         _ => ("<title>A</title><a href=\"/b\" target=\"_blank\">go</a>".to_string(), ""),
                     };
@@ -1978,5 +2568,52 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         assert_eq!(page.ref_of("button \"Two\"").await, "e1");
         assert_eq!(approved(&page, "click", json!({"ref": "e1"}), &approval).await.err().as_deref(), Some(CHANGED));
         assert_eq!(page.eval("window.hit || null").await, json!(null));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_point_on_a_scrolled_page_names_and_clicks_the_element_under_it() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page(r#"<title>S</title><div style="height:3000px"></div><button id="b" style="position:absolute;top:1100px;left:20px" onclick="window.clicks = (window.clicks || 0) + 1">Far</button>"#).await;
+        page.eval("window.scrollTo(0, 1000); 0").await;
+        let at = page.eval("(() => { const r = document.getElementById('b').getBoundingClientRect(); return [r.left + 5, r.top + 5]; })()").await;
+        assert!(at[1].as_f64().unwrap() < 400.0, "{at}");
+        let args = json!({"x": at[0], "y": at[1]});
+        let c = approval_context(&state, Some(&cdp), "chat", "click", &args).await.unwrap();
+        assert_eq!(c.target.as_deref(), Some("button \"Far\""));
+        let approval = Approval::Bound(c.binding.unwrap());
+        approved(&page, "click", args.clone(), &approval).await.unwrap();
+        assert_eq!(page.eval("window.clicks || 0").await, json!(1));
+        // something now covers it: the approval does not reach whatever is on top
+        page.eval("const d = document.createElement('div'); d.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%'; d.onclick = () => { window.covered = 1 }; document.body.append(d); 0").await;
+        assert_eq!(approved(&page, "click", args, &approval).await.err().as_deref(), Some(COVERED));
+        assert_eq!(page.eval("(window.clicks || 0) + (window.covered || 0)").await, json!(1));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_checkbox_under_its_own_label_is_still_clicked() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        page.open_page(r#"<title>L</title><label for="c" id="l" style="display:block;width:200px;height:40px">Agree</label><input type="checkbox" id="c" style="position:absolute;left:0;top:0;width:200px;height:40px">"#).await;
+        let label = page.ref_of("] checkbox").await;
+        let approval = bound_for(&page, "click", json!({"ref": label})).await;
+        // the control sits on top of its label: the click lands on the control, which is the label's own
+        approved(&page, "click", json!({"ref": label}), &approval).await.unwrap();
+        assert_eq!(page.eval("document.getElementById('c').checked").await, json!(true));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_page_that_moves_on_at_the_mouse_move_gets_no_press() {
+        let (state, _cleanup, cdp, session) = boot().await;
+        let page = Real { state: &state, cdp: cdp.clone(), session };
+        let (port, _log) = serve().await;
+        page.tool("navigate", json!({"url": format!("localhost:{port}/m")})).await.unwrap();
+        let go = page.ref_of("button \"Go\"").await;
+        let approval = bound_for(&page, "click", json!({"ref": go})).await;
+        let err = approved(&page, "click", json!({"ref": go}), &approval).await.err();
+        assert_eq!(err.as_deref(), Some(CHANGED));
     }
 }

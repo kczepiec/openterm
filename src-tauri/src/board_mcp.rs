@@ -643,7 +643,23 @@ pub(crate) fn is_bidi(c: char) -> bool {
 
 /// Characters with no visible form, which let text read differently from what it is.
 pub(crate) fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}' | '\u{2028}' | '\u{2029}' | '\u{E0000}'..='\u{E007F}')
+    matches!(
+        c,
+        '\u{200B}'..='\u{200D}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+            | '\u{00AD}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{3164}'
+            | '\u{FFA0}'
+            | '\u{2800}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -851,6 +867,14 @@ fn audit_input(tool: &str, input: &Value) -> Value {
                 None => json!("[redacted]"),
             };
         }
+    } else if tool == key("navigate") {
+        // where it goes, not the query and fragment that can carry a token, nor user info
+        if let Some(u) = input.get("url") {
+            v["url"] = match u.as_str() {
+                Some(u) => json!(crate::browser_tools::stored_address(u)),
+                None => json!("[redacted]"),
+            };
+        }
     } else if tool == key("key") {
         // kept only when it is a named key or a shortcut: anything else may be typed text
         if let Some(k) = input.get("keys") {
@@ -877,6 +901,17 @@ fn refuse_unasked(app: &AppHandle, run: &BoardRun, tool: &str, input: &Value, wh
         page: None,
     });
     json!({ "behavior": "deny", "message": format!("Not asked: {why}") }).to_string()
+}
+
+/// Records an open question, but only while its turn is still there. `runs` is held across the
+/// insert, as `Access::drop` takes it first, so the turn cannot end in between.
+fn insert_question(runs: &Mutex<HashMap<String, BoardRun>>, approvals: &Mutex<HashMap<String, Pending>>, token: &str, request: &str, pending: Pending) -> bool {
+    let runs = runs.lock().unwrap();
+    if !runs.contains_key(token) {
+        return false;
+    }
+    approvals.lock().unwrap().insert(request.to_string(), pending);
+    true
 }
 
 /// Claude's permission prompt: shows the question in the thread and waits, with no time limit, for
@@ -907,7 +942,11 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     let suggest = if ask { vec![] } else { crate::approval::suggest_patterns(&tool, &input, &risk) };
     let request = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
-    app.state::<BoardMcpState>().approvals.lock().unwrap().insert(request.clone(), Pending { token: token.into(), chat_id: run.chat_id.clone(), tool: tool.clone(), input: input.clone(), tx });
+    let st = app.state::<BoardMcpState>();
+    // the turn may have ended meanwhile: then nobody is there to answer
+    if !insert_question(&st.runs, &st.approvals, token, &request, Pending { token: token.into(), chat_id: run.chat_id.clone(), tool: tool.clone(), input: input.clone(), tx }) {
+        return approve_answer("stopped", &input, None, &[]);
+    }
     let sent = app.emit("approval-request", json!({
         "request": request, "agentId": run.agent_id, "chatId": run.chat_id, "tool": tool, "input": input,
         "risk": risk, "suggest": suggest, "cwd": run.cwd, "browser": context.as_ref().map(crate::browser_tools::Context::event),
@@ -1445,7 +1484,7 @@ mod tests {
     #[test]
     fn a_grant_holds_what_the_page_was_when_the_user_was_asked() {
         let (input, t0) = (json!({ "ref": "e1" }), Instant::now());
-        let b = Binding { loader_id: "L1".into(), node: Some(7) };
+        let b = Binding { loader_id: "L1".into(), node: Some(7), label: None };
         let mut g = vec![];
         add_grant(&mut g, "t", CLICK, &input, Some(b.clone()), t0);
         assert_eq!(take_grant(&mut g, "t", CLICK, &input, t0), Some(Approval::Bound(b)));
@@ -1489,7 +1528,7 @@ mod tests {
         add_grant(&mut g, "t", "mcp__openterm_board__browser_navigate", &decoy, None, t0);
         assert!(browser_gate(&on, "browser_navigate", &mut g, "t", &decoy).unwrap_err().contains("text"));
         // the grant's page goes with the call
-        let b = Binding { loader_id: "L1".into(), node: Some(7) };
+        let b = Binding { loader_id: "L1".into(), node: Some(7), label: None };
         add_grant(&mut g, "t", CLICK, &input, Some(b.clone()), t0);
         assert_eq!(browser_gate(&on, "browser_click", &mut g, "t", &input), Ok(("click", Approval::Bound(b))));
         assert!(browser_gate(&on, "browser_click", &mut g, "t", &input).is_err());
@@ -1518,6 +1557,43 @@ mod tests {
         assert_eq!(events.take(), ["browser-handoff-closed", "browser-handoff", "browser-handoff-closed"]);
         // a card that cannot be shown says so
         assert!(!announce_handoff(&|_: &str, _: Value| false, &map, "r3", "chat", "x"));
+    }
+
+    #[test]
+    fn the_audit_log_keeps_an_address_without_query_fragment_or_user_info() {
+        let nav = "mcp__openterm_board__browser_navigate";
+        assert_eq!(audit_input(nav, &json!({ "url": "https://a.com/p?token=1#f" })), json!({ "url": "https://a.com/p" }));
+        assert_eq!(audit_input(nav, &json!({ "url": "a.com?token=1" })), json!({ "url": "a.com" }));
+        // a refused address is kept the same way
+        assert_eq!(audit_input(nav, &json!({ "url": "file:///x?token=1" })), json!({ "url": "file:///x" }));
+        assert_eq!(audit_input(nav, &json!({ "url": "https://u:pw@a.com/p?t=1" })), json!({ "url": "https://a.com/p" }));
+        assert_eq!(audit_input(nav, &json!({ "url": "https://exa mple.com/?t=1" })), json!({ "url": "[address]" }));
+        assert_eq!(audit_input(nav, &json!({ "url": 5 })), json!({ "url": "[redacted]" }));
+    }
+
+    #[test]
+    fn the_box_input_check_knows_the_invisible_characters() {
+        let nav = "mcp__openterm_board__browser_navigate";
+        for c in ['\u{2800}', '\u{3164}', '\u{FE0F}', '\u{2062}'] {
+            assert!(check_browser_input(nav, &json!({ "url": format!("https://a.com/{c}") })).is_err(), "{c:?}");
+        }
+        // text may hold them (an emoji selector), and the box shows them as escapes
+        let typ = "mcp__openterm_board__browser_type";
+        assert!(check_browser_input(typ, &json!({ "text": "\u{2764}\u{FE0F} \u{2800}" })).is_ok());
+    }
+
+    #[test]
+    fn a_question_is_not_put_to_a_turn_that_is_gone() {
+        let runs = Mutex::new(HashMap::new());
+        let approvals = Mutex::new(HashMap::new());
+        let pending = |tx| Pending { token: "t".into(), chat_id: "c".into(), tool: "x".into(), input: json!({}), tx };
+        let (tx, _rx) = oneshot::channel();
+        assert!(!insert_question(&runs, &approvals, "t", "r1", pending(tx)));
+        assert!(approvals.lock().unwrap().is_empty());
+        runs.lock().unwrap().insert("t".to_string(), run(false));
+        let (tx, _rx) = oneshot::channel();
+        assert!(insert_question(&runs, &approvals, "t", "r2", pending(tx)));
+        assert!(approvals.lock().unwrap().contains_key("r2"));
     }
 
     #[test]

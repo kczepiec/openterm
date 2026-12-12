@@ -61,7 +61,7 @@ export type NodeSession = { account: string; kind: Kind; id: string };
 
 /** What a browser question is for, as the backend read it before asking (browser_tools.rs `Context`):
  *  the page, the element as `role "name"`, and for an Open the address as it will really be opened. */
-export type BrowserContext = { url?: string; title?: string; target?: string; opens?: { url: string; host: string } };
+export type BrowserContext = { url?: string; host?: string; title?: string; target?: string; opens?: { url: string; host: string } };
 
 /** An agent asks to run something not on its allow list (board_mcp.rs `approve`). */
 export type ApprovalItem = {

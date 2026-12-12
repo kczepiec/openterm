@@ -382,12 +382,12 @@ fn pump(state: &BrowserState, cdp: Cdp, mut events: mpsc::UnboundedReceiver<Even
             }
         }
         // The browser is gone. Its tabs go with it, unless a newer browser has taken over.
-        let chats: Vec<String> = {
+        let (chats, sessions): (Vec<String>, Vec<String>) = {
             let mut inner = inner.lock().unwrap();
-            if inner.cdp.as_ref().is_some_and(|c| c.same(&cdp)) { inner.tabs.drain().map(|(chat, _)| chat).collect() } else { vec![] }
+            if inner.cdp.as_ref().is_some_and(|c| c.same(&cdp)) { inner.tabs.drain().map(|(chat, tab)| (chat, tab.session)).unzip() } else { (vec![], vec![]) }
         };
         if !chats.is_empty() {
-            pane.forget_tabs();
+            pane.forget_tabs(sessions);
             pane.gone(chats);
         }
     });
@@ -493,17 +493,17 @@ pub(crate) async fn restart(state: &BrowserState, installed: &Installed, profile
     if let Some(cdp) = state.alive() {
         return Ok(cdp);
     }
-    let (old, gone) = {
+    let (old, gone, sessions) = {
         let mut inner = state.inner.lock().unwrap();
         inner.cdp = None;
         // Tabs of the old browser are gone with it.
-        let gone: Vec<String> = inner.tabs.drain().map(|(chat, _)| chat).collect();
-        (inner.child.take(), gone)
+        let (gone, sessions): (Vec<String>, Vec<String>) = inner.tabs.drain().map(|(chat, tab)| (chat, tab.session)).unzip();
+        (inner.child.take(), gone, sessions)
     };
     if let Some(mut old) = old {
         kill_and_wait(&mut old).await;
     }
-    state.pane.forget_tabs();
+    state.pane.forget_tabs(sessions);
     state.pane.gone(gone);
     if state.closing.load(Ordering::SeqCst) {
         return Err("OpenTerm is closing.".into());

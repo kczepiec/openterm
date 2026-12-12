@@ -1,6 +1,7 @@
-// Task 2 removes this allow once the browser module uses the CDP client.
-#[allow(dead_code)]
 mod cdp;
+// Nothing calls the browser module until Task 4 wires the agent tools; Task 4 removes this allow.
+#[allow(dead_code)]
+mod browser;
 mod agent_tasks;
 mod skills;
 mod agent_mcp;
@@ -38,6 +39,7 @@ pub fn run() {
         .manage(mcp::McpState::default())
         .manage(board_mcp::BoardMcpState::default())
         .manage(brew::BrewState::default())
+        .manage(browser::BrowserState::default())
         .setup(|app| {
             // Data from the pre-rename identifier must be in place before the WebView opens.
             migrate::run(app.handle());
@@ -180,6 +182,11 @@ pub fn run() {
             proxmox::proxmox_tasks,
             proxmox::proxmox_task_status,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                browser::shutdown(app);
+            }
+        });
 }

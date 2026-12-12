@@ -2968,6 +2968,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "keyring",
+ "libc",
  "portable-pty",
  "reqwest",
  "serde",

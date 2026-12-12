@@ -1,3 +1,7 @@
+//! Minimal Chrome DevTools Protocol client for `--remote-debugging-pipe`.
+//! Messages are JSON objects separated by NUL bytes. They are never logged,
+//! because they can carry the user's keystrokes.
+
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

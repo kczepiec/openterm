@@ -1,8 +1,5 @@
 mod cdp;
-// Nothing calls the browser modules until Task 4 wires the agent tools; Task 4 removes these allows.
-#[allow(dead_code)]
 mod browser;
-#[allow(dead_code)]
 mod browser_tools;
 mod agent_tasks;
 mod skills;
@@ -161,6 +158,7 @@ pub fn run() {
             board_mcp::board_tool_reply,
             board_mcp::approval_reply,
             board_mcp::approval_reset,
+            board_mcp::browser_handoff_done,
             board_mcp::team_reply,
             board_mcp::team_reset,
             approval::agent_audit_read,

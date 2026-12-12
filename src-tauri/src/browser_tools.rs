@@ -99,6 +99,12 @@ pub fn is_password(attrs: &[(String, String)]) -> bool {
     })
 }
 
+/// The tag of a described node, without a namespace prefix: `<h:input>` in an XHTML page has the
+/// node name `h:input` but is an `input`.
+fn tag_name(node: &Value) -> String {
+    node["localName"].as_str().filter(|n| !n.is_empty()).or(node["nodeName"].as_str()).unwrap_or("").to_ascii_lowercase()
+}
+
 /// Page-provided text on one line, so it can never pass as a line of ours.
 fn one_line(text: &str) -> String {
     let spaced: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -130,6 +136,7 @@ fn inside_field(node: &Value, by_id: &HashMap<&str, &Value>) -> bool {
 
 /// Turns the accessibility tree into lines like `[e12] button "Sign in"`. `refs` is replaced
 /// by the refs of these lines. Names and roles only: field values are never listed.
+#[cfg(test)]
 pub fn snapshot_text(nodes: &[Value], refs: &mut HashMap<String, i64>) -> String {
     snapshot_lines(nodes, refs, TOOL_MAX_CHARS)
 }
@@ -400,9 +407,11 @@ impl Ctx<'_> {
     /// Stops when the user holds the browser. Called right before every input, because the
     /// user may take over while a tool runs.
     fn agent_may_act(&self) -> Result<(), String> {
-        match self.state.control(self.chat) {
-            Some(Control::Agent) => Ok(()),
-            Some(Control::User) => Err(TAKEN_OVER.into()),
+        if self.state.control(self.chat) == Control::User {
+            return Err(TAKEN_OVER.into());
+        }
+        match self.state.tab_ids(self.chat) {
+            Some(_) => Ok(()),
             None => Err(TAB_GONE.into()),
         }
     }
@@ -468,7 +477,7 @@ impl Ctx<'_> {
         let flat: Vec<&str> = node["attributes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
         let attrs = flat.chunks_exact(2).map(|p| (p[0].to_string(), p[1].to_string())).collect();
         let root = node["shadowRoots"][0]["shadowRootType"].as_str().unwrap_or("").to_string();
-        Ok((node["nodeName"].as_str().unwrap_or("").to_ascii_lowercase(), attrs, root))
+        Ok((tag_name(node), attrs, root))
     }
 
     /// Whether a node holds a password, or hides a closed shadow root that could.
@@ -680,8 +689,12 @@ impl Ctx<'_> {
 
 /// Runs one tool for a chat. `name` is the tool without the `browser_` prefix.
 pub async fn run_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> Result<Output, String> {
-    let (cdp, _) = browser::tab(app, chat_id).await?;
     let state = app.state::<BrowserState>();
+    // Before a tab is made or a browser started for an agent the user has shut out.
+    if state.control(chat_id) == Control::User {
+        return Err(TAKEN_OVER.into());
+    }
+    let (cdp, _) = browser::tab(app, chat_id).await?;
     run_tool_on(&state, &cdp, chat_id, name, args).await
 }
 
@@ -750,6 +763,15 @@ mod tests {
         for bad in ["", "   ", "https://", "http:///x", "https:// a.com", "a.com/\nb"] {
             assert!(check_url(bad).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[test]
+    fn tag_name_ignores_the_namespace_prefix() {
+        assert_eq!(tag_name(&json!({"nodeName": "INPUT", "localName": "input"})), "input");
+        assert_eq!(tag_name(&json!({"nodeName": "h:input", "localName": "input"})), "input");
+        assert_eq!(tag_name(&json!({"nodeName": "H:TEXTAREA", "localName": ""})), "h:textarea");
+        assert_eq!(tag_name(&json!({"nodeName": "#text"})), "#text");
+        assert_eq!(tag_name(&json!({})), "");
     }
 
     #[test]
@@ -909,7 +931,8 @@ mod tests {
     #[tokio::test]
     async fn every_tool_refuses_while_the_user_holds_the_browser() {
         let state = BrowserState::default();
-        state.add_tab("chat", browser::Tab { target: "t".into(), session: "s".into(), control: Control::User, refs: HashMap::new() });
+        state.add_tab("chat", browser::Tab { target: "t".into(), session: "s".into(), refs: HashMap::new() });
+        state.set_control("chat", Control::User);
         let cdp = dead_cdp().await;
         for name in ["navigate", "snapshot", "screenshot", "click", "type", "key", "scroll", "back"] {
             let err = run_tool_on(&state, &cdp, "chat", name, &json!({"url": "example.com", "text": "x", "keys": "a", "x": 1, "y": 1})).await.err();

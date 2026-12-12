@@ -67,7 +67,6 @@ pub enum Control {
 pub struct Tab {
     pub target: String,
     pub session: String,
-    pub control: Control,
     pub refs: HashMap<String, i64>,
 }
 
@@ -76,6 +75,10 @@ struct Inner {
     child: Option<Child>,
     cdp: Option<Cdp>,
     tabs: HashMap<String, Tab>,
+    // Who holds each chat's browser. Kept per chat, not per tab, so a tab that is made again
+    // after a crash, a restart or cleared data stays with whoever held it. Missing means the
+    // agent; only the user's hold is stored.
+    controls: HashMap<String, Control>,
 }
 
 pub struct BrowserState {
@@ -108,8 +111,17 @@ impl BrowserState {
         self.pages.subscribe()
     }
 
-    pub(crate) fn control(&self, chat_id: &str) -> Option<Control> {
-        self.inner.lock().unwrap().tabs.get(chat_id).map(|t| t.control)
+    /// Who holds the chat's browser; the agent unless the user took it.
+    pub(crate) fn control(&self, chat_id: &str) -> Control {
+        self.inner.lock().unwrap().controls.get(chat_id).copied().unwrap_or(Control::Agent)
+    }
+
+    pub(crate) fn set_control(&self, chat_id: &str, control: Control) {
+        let mut inner = self.inner.lock().unwrap();
+        match control {
+            Control::User => inner.controls.insert(chat_id.to_string(), control),
+            Control::Agent => inner.controls.remove(chat_id),
+        };
     }
 
     /// The target and session of a chat's tab.
@@ -131,13 +143,6 @@ impl BrowserState {
     #[cfg(test)]
     pub(crate) fn add_tab(&self, chat_id: &str, tab: Tab) {
         self.inner.lock().unwrap().tabs.insert(chat_id.to_string(), tab);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_control(&self, chat_id: &str, control: Control) {
-        if let Some(tab) = self.inner.lock().unwrap().tabs.get_mut(chat_id) {
-            tab.control = control;
-        }
     }
 
     #[cfg(test)]
@@ -171,6 +176,12 @@ pub(crate) fn kill(child: &mut Child) {
 pub(crate) async fn kill_and_wait(child: &mut Child) {
     kill(child);
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+}
+
+/// Hands the chat's browser to the agent or the user. It outlives the tab: a new tab of the
+/// chat starts with the same holder.
+pub fn set_control(app: &AppHandle, chat_id: &str, control: Control) {
+    app.state::<BrowserState>().set_control(chat_id, control);
 }
 
 /// Called when OpenTerm exits.
@@ -447,6 +458,8 @@ async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, Stri
     restart(state, &installed, &profile).await
 }
 
+/// Starts the browser if it is not running, without making a tab. No caller yet.
+#[allow(dead_code)]
 pub async fn ensure(app: &AppHandle) -> Result<Cdp, String> {
     let state = app.state::<BrowserState>();
     let _gate = state.gate.lock().await;
@@ -456,7 +469,7 @@ pub async fn ensure(app: &AppHandle) -> Result<Cdp, String> {
 async fn open_tab(cdp: &Cdp) -> Result<Tab, String> {
     let target = cdp.call("Target.createTarget", json!({"url": "about:blank"}), None).await?["targetId"].as_str().ok_or("no target id")?.to_string();
     match attach(cdp, &target).await {
-        Ok(session) => Ok(Tab { target, session, control: Control::Agent, refs: HashMap::new() }),
+        Ok(session) => Ok(Tab { target, session, refs: HashMap::new() }),
         Err(e) => {
             let _ = cdp.call("Target.closeTarget", json!({"targetId": target}), None).await;
             Err(e)
@@ -638,7 +651,7 @@ mod tests {
     }
 
     fn fake_tab() -> Tab {
-        Tab { target: "t".into(), session: "s".into(), control: Control::Agent, refs: HashMap::new() }
+        Tab { target: "t".into(), session: "s".into(), refs: HashMap::new() }
     }
 
     async fn assert_restarted(state: &BrowserState, installed: &Installed, profile: &Path) {

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -78,6 +79,8 @@ pub struct BrowserState {
     // Serializes starting the browser and creating tabs, so two chats asking at once
     // get one browser and one tab each.
     gate: Mutex<()>,
+    // Set when OpenTerm exits: no browser may be started or kept after that.
+    closing: AtomicBool,
 }
 
 impl BrowserState {
@@ -103,9 +106,16 @@ fn kill(child: &mut Child) {
     let _ = child.start_kill();
 }
 
+/// Kills the browser and waits (bounded) until it is gone, so its profile lock is released.
+async fn kill_and_wait(child: &mut Child) {
+    kill(child);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+}
+
 /// Called when OpenTerm exits.
 pub fn shutdown(app: &AppHandle) {
     let state = app.state::<BrowserState>();
+    state.closing.store(true, Ordering::SeqCst);
     let mut inner = state.inner.lock().unwrap();
     inner.cdp = None;
     inner.tabs.clear();
@@ -185,7 +195,7 @@ pub async fn spawn(installed: &Installed, profile: &Path) -> Result<Running, Str
     match tokio::time::timeout(FIRST_REPLY, cdp.call("Browser.getVersion", json!({}), None)).await {
         Ok(Ok(_)) => Ok(Running { cdp, child, events }),
         _ => {
-            kill(&mut child);
+            kill_and_wait(&mut child).await;
             Err(IN_USE.into())
         }
     }
@@ -234,7 +244,43 @@ fn handle(cdp: &Cdp, event: Event) {
     }
 }
 
-/// Returns the running browser, starting it when there is none or it died. Call with the gate held.
+/// Returns the running browser, replacing it when there is none or it died or lost its
+/// pipe. The old process is killed and gone before the new one starts, because it holds the
+/// profile lock. Call with the gate held.
+async fn restart(state: &BrowserState, installed: &Installed, profile: &Path) -> Result<Cdp, String> {
+    if let Some(cdp) = state.alive() {
+        return Ok(cdp);
+    }
+    let old = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.cdp = None;
+        // Tabs of the old browser are gone with it.
+        inner.tabs.clear();
+        inner.child.take()
+    };
+    if let Some(mut old) = old {
+        kill_and_wait(&mut old).await;
+    }
+    if state.closing.load(Ordering::SeqCst) {
+        return Err("OpenTerm is closing.".into());
+    }
+    let mut running = spawn(installed, profile).await?;
+    if let Err(e) = configure(&running.cdp).await {
+        kill_and_wait(&mut running.child).await;
+        return Err(e);
+    }
+    pump(running.cdp.clone(), running.events);
+    let mut inner = state.inner.lock().unwrap();
+    if state.closing.load(Ordering::SeqCst) {
+        drop(inner);
+        kill_and_wait(&mut running.child).await;
+        return Err("OpenTerm is closing.".into());
+    }
+    inner.cdp = Some(running.cdp.clone());
+    inner.child = Some(running.child);
+    Ok(running.cdp)
+}
+
 async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, String> {
     if let Some(cdp) = state.alive() {
         return Ok(cdp);
@@ -243,21 +289,7 @@ async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, Stri
     let installed = find_browser(&home, |p| p.exists()).ok_or(NO_BROWSER)?;
     let profile = app.path().app_data_dir().map_err(|e| e.to_string())?.join("browser-profile").join(installed.vendor);
     std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
-    let mut running = spawn(&installed, &profile).await?;
-    if let Err(e) = configure(&running.cdp).await {
-        kill(&mut running.child);
-        return Err(e);
-    }
-    pump(running.cdp.clone(), running.events);
-    let mut inner = state.inner.lock().unwrap();
-    if let Some(mut old) = inner.child.take() {
-        kill(&mut old);
-    }
-    // Tabs of the old browser are gone with it.
-    inner.tabs.clear();
-    inner.cdp = Some(running.cdp.clone());
-    inner.child = Some(running.child);
-    Ok(running.cdp)
+    restart(state, &installed, &profile).await
 }
 
 pub async fn ensure(app: &AppHandle) -> Result<Cdp, String> {
@@ -411,6 +443,78 @@ mod tests {
 
         kill(&mut running.child);
         let _ = running.child.wait().await;
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    async fn restart_fixture() -> (BrowserState, Installed, PathBuf) {
+        let installed = find_browser(&dirs::home_dir().unwrap(), |p| p.exists()).expect("no browser installed");
+        let profile = std::env::temp_dir().join(format!("openterm-browser-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&profile).unwrap();
+        (BrowserState::default(), installed, profile)
+    }
+
+    fn fake_tab() -> Tab {
+        Tab { target: "t".into(), session: "s".into(), control: Control::Agent, refs: HashMap::new() }
+    }
+
+    async fn assert_restarted(state: &BrowserState, installed: &Installed, profile: &Path) {
+        let cdp = restart(state, installed, profile).await.unwrap();
+        cdp.call("Browser.getVersion", json!({}), None).await.unwrap();
+        assert!(state.inner.lock().unwrap().tabs.is_empty());
+        let child = state.inner.lock().unwrap().child.take();
+        if let Some(mut c) = child {
+            kill_and_wait(&mut c).await;
+        }
+        let _ = std::fs::remove_dir_all(profile);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn restart_after_pipe_closed_with_process_alive() {
+        let (state, installed, profile) = restart_fixture().await;
+        restart(&state, &installed, &profile).await.unwrap();
+        // Swap in a connection whose pipe is closed while the process keeps running.
+        let (a, b) = tokio::io::duplex(64);
+        drop(b);
+        let (r, w) = tokio::io::split(a);
+        let (dead, _events) = Cdp::new(w, r);
+        for _ in 0..50 {
+            if dead.closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dead.closed());
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.cdp = Some(dead);
+            inner.tabs.insert("chat".into(), fake_tab());
+        }
+        assert_restarted(&state, &installed, &profile).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn restart_after_process_killed() {
+        let (state, installed, profile) = restart_fixture().await;
+        restart(&state, &installed, &profile).await.unwrap();
+        state.inner.lock().unwrap().tabs.insert("chat".into(), fake_tab());
+        {
+            let mut inner = state.inner.lock().unwrap();
+            let child = inner.child.as_mut().unwrap();
+            kill(child);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_restarted(&state, &installed, &profile).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn no_start_after_shutdown_flag() {
+        let (state, installed, profile) = restart_fixture().await;
+        state.closing.store(true, Ordering::SeqCst);
+        assert!(restart(&state, &installed, &profile).await.is_err());
+        assert!(state.inner.lock().unwrap().child.is_none());
         let _ = std::fs::remove_dir_all(&profile);
     }
 }

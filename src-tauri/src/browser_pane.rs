@@ -4,6 +4,7 @@
 //! not to disk. So `UserInput` has no `Debug`, and every error here is fixed text.
 
 use crate::browser::{self, BrowserState, Control, Inner, VIEWPORT};
+use crate::browser_focus::{Acting, Focus, rest_later, wake};
 use crate::browser_tools::check_url;
 use crate::cdp::{Cdp, Event};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
+use tokio::runtime::Handle;
 use tokio::sync::{Mutex, Notify};
 
 /// The chat id of the user's own tab (the full-size view): always in the user's hands, and no
@@ -97,6 +99,8 @@ pub struct Pane {
     wake: Notify,
     // The last dialog of each tab (by session) that the agent has not been told of.
     dialogs: StdMutex<HashMap<String, Dialog>>,
+    /// Which tabs are awake; see `browser_focus`.
+    pub focus: Focus,
 }
 
 impl Default for Pane {
@@ -113,6 +117,7 @@ impl Default for Pane {
             releases: StdMutex::default(),
             wake: Notify::new(),
             dialogs: StdMutex::default(),
+            focus: Focus::default(),
         }
     }
 }
@@ -179,7 +184,7 @@ impl Pane {
         ended.insert(session.to_string(), now);
     }
 
-    fn is_ended(&self, session: &str) -> bool {
+    pub fn is_ended(&self, session: &str) -> bool {
         self.ended.lock().unwrap().contains_key(session)
     }
 
@@ -194,6 +199,7 @@ impl Pane {
         self.next_ack.lock().unwrap().clear();
         self.pending.lock().unwrap().clear();
         self.dialogs.lock().unwrap().clear();
+        self.focus.forget_all();
     }
 
     /// Forgets what belongs to one chat that is deleted, and its closed tab if it had one.
@@ -212,6 +218,7 @@ impl Pane {
         self.held.lock().unwrap().remove(chat);
         self.pending.lock().unwrap().remove(chat);
         self.dialogs.lock().unwrap().remove(session);
+        self.focus.forget(session);
     }
 
     /// Passes on a dialog a page showed: to the pane at once, and to the agent with its next result,
@@ -539,6 +546,7 @@ pub async fn input_with(state: &BrowserState, cdp: &Cdp, chat: &str, input: User
     // A button counts as held from the moment its press is sent, not when the browser answers: the
     // agent may take over in between, and then it is let go.
     let pane = state.pane();
+    let _acting = Acting::begin(pane, cdp, chat, &session).await;
     if let UserInput::Mouse { type_, button, .. } = &input {
         pane.track_mouse(chat, type_, button, params["x"].as_f64().unwrap_or(0.0), params["y"].as_f64().unwrap_or(0.0));
     }
@@ -553,12 +561,13 @@ pub async fn input_with(state: &BrowserState, cdp: &Cdp, chat: &str, input: User
     sent.map(|_| ())
 }
 
-/// Starts the picture of a chat's tab. A stop always goes first, so a picture already running (and an
+/// Wakes a chat's tab and starts its picture. A stop always goes first, so a picture already running (and an
 /// ack it waits for) is restarted, and the page gets a frame of a still page. While a navigation
 /// swaps the page the browser refuses the start ("Not attached to an active page"), so it is tried
 /// again until it is taken; once taken, it goes on over later navigations.
 async fn start_screencast(state: &BrowserState, cdp: &Cdp, chat: &str, session: &str) {
     let until = Instant::now() + START_WAIT;
+    wake(state.pane(), cdp, session).await;
     loop {
         stop_screencast(cdp, session).await;
         let params = json!({"format": "jpeg", "quality": 70, "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1, "everyNthFrame": 1});
@@ -583,6 +592,12 @@ pub async fn tab_created(state: &BrowserState, cdp: &Cdp, chat: &str, session: &
     }
 }
 
+/// Nobody watches the chat any more: its picture stops, and its tab may rest.
+async fn end_watch(state: &BrowserState, cdp: &Cdp, chat: &str, session: &str) {
+    stop_screencast(cdp, session).await;
+    rest_later(state.pane(), cdp, chat, session, &Handle::current());
+}
+
 async fn stop_screencast(cdp: &Cdp, session: &str) {
     let _ = cdp.call("Page.stopScreencast", json!({}), Some(session)).await;
 }
@@ -604,7 +619,7 @@ pub async fn watch_core(state: &BrowserState, find: impl FnOnce() -> Option<Cdp>
     if on {
         start_screencast(state, &cdp, chat, &session).await;
     } else if was && !pane.watching(chat) {
-        stop_screencast(&cdp, &session).await;
+        end_watch(state, &cdp, chat, &session).await;
     }
 }
 
@@ -626,7 +641,7 @@ async fn stop_casts(state: &BrowserState, cdp: &Cdp, chats: Vec<String>) {
         let _turn = lock.lock().await;
         // A view of the new page may have joined meanwhile.
         if let (false, Some((_, session))) = (state.pane().watching(&chat), state.tab_ids(&chat)) {
-            stop_screencast(cdp, &session).await;
+            end_watch(state, cdp, &chat, &session).await;
         }
     }
 }
@@ -673,6 +688,7 @@ pub async fn go_with(state: &BrowserState, cdp: &Cdp, chat: &str, go: Go) -> Res
         return Err(NOT_YOURS.into());
     }
     let (_, session) = state.tab_ids(chat).ok_or(NO_PAGE)?;
+    let _acting = Acting::begin(state.pane(), cdp, chat, &session).await;
     let call = |method: &'static str, params: Value| cdp.call(method, params, Some(&session));
     match go {
         Go::Reload => {
@@ -909,7 +925,7 @@ pub fn browser_info() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::browser::{BrowserState, Control, Tab};
     use crate::cdp::{Cdp, Event};
@@ -947,7 +963,7 @@ mod tests {
     }
 
     /// A browser that records every request and answers it with a page address and title.
-    fn fake_cdp() -> (Cdp, Arc<StdMutex<Vec<Value>>>) {
+    pub(crate) fn fake_cdp() -> (Cdp, Arc<StdMutex<Vec<Value>>>) {
         fake_cdp_slow("", 0)
     }
 
@@ -957,7 +973,7 @@ mod tests {
     }
 
     /// The same, with `replies` (method -> result) for the requests that should get more than a page address.
-    fn fake_cdp_with(slow: &'static str, ms: u64, replies: Value) -> (Cdp, Arc<StdMutex<Vec<Value>>>) {
+    pub(crate) fn fake_cdp_with(slow: &'static str, ms: u64, replies: Value) -> (Cdp, Arc<StdMutex<Vec<Value>>>) {
         let (client_w, mut browser_r) = tokio::io::duplex(1 << 20);
         let (mut browser_w, client_r) = tokio::io::duplex(1 << 20);
         let (cdp, _events) = Cdp::new(client_w, client_r);
@@ -1992,6 +2008,54 @@ mod tests {
             live.type_keys("abc1").await;
             assert_eq!(live.eval("[document.activeElement.id, document.getElementById('t').value]").await, json!(["t", "abc1"]));
         }
+    }
+
+    /// A page that counts its animation frames.
+    const ANIMATED: &str = "<div id=d style='width:99px;height:99px;background:red'></div><script>n=0;const f=()=>{d.style.marginLeft=(n++%500)+'px';requestAnimationFrame(f)};f()</script>";
+
+    /// How many animation frames the chat's page ran in one second.
+    async fn animation(live: &Live, session: &str) -> i64 {
+        let count = || async {
+            let r = live.cdp.call("Runtime.evaluate", json!({"expression": "n"}), Some(session)).await.unwrap();
+            r["result"]["value"].as_i64().unwrap()
+        };
+        let before = count().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        count().await - before
+    }
+
+    /// A tab nobody watches rests: its page runs no animation frames, whether it is the newest tab or
+    /// not. A watched one runs, also while another view of it leaves.
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_tab_animates_only_while_it_is_watched() {
+        let mut live = boot().await;
+        live.load(ANIMATED).await;
+        let older = live.session.clone();
+        let (_, newer) = crate::browser::tab_on(&live.state, live.cdp.clone(), "newer").await.unwrap();
+        live.session = newer.clone();
+        live.load(ANIMATED).await;
+        let rest = Duration::from_secs(6);
+        tokio::time::sleep(rest).await;
+        assert_eq!((animation(&live, &older).await, animation(&live, &newer).await), (0, 0), "nobody watches");
+
+        for watcher in ["pane", "view"] {
+            watch_with(&live.state, &live.cdp, "chat", watcher, true).await;
+        }
+        assert!(animation(&live, &older).await > 20, "a watched tab stands still");
+        watch_with(&live.state, &live.cdp, "chat", "view", false).await;
+        tokio::time::sleep(rest).await;
+        assert!(animation(&live, &older).await > 20, "the second watcher left and the first one's tab stopped");
+        assert_eq!(animation(&live, &newer).await, 0, "a tab nobody watches woke up");
+        // gone and back at once: no gap
+        watch_with(&live.state, &live.cdp, "chat", "pane", false).await;
+        assert!(animation(&live, &older).await > 20, "the tab stopped without a delay");
+        watch_with(&live.state, &live.cdp, "chat", "pane", true).await;
+        tokio::time::sleep(rest).await;
+        assert!(animation(&live, &older).await > 20, "an old leave stopped a tab that is watched again");
+        watch_with(&live.state, &live.cdp, "chat", "pane", false).await;
+        tokio::time::sleep(rest).await;
+        assert_eq!(animation(&live, &older).await, 0, "nobody watches any more");
     }
 
     /// Serves one page, still or moving, with enough on it that its picture is far bigger than a

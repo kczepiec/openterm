@@ -357,12 +357,14 @@ pub async fn spawn(installed: &Installed, profile: &Path) -> Result<Running, Str
     }
 }
 
-/// Settings every browser gets right after it starts.
-async fn configure(cdp: &Cdp) -> Result<(), String> {
+/// Settings every browser gets right after it starts. Returns the blank page it starts with.
+async fn configure(cdp: &Cdp) -> Result<Option<String>, String> {
     cdp.call("Browser.setDownloadBehavior", json!({"behavior": "deny"}), None).await?;
     // Target events let the pump follow popups and notice closed tabs.
     cdp.call("Target.setDiscoverTargets", json!({"discover": true}), None).await?;
-    Ok(())
+    let targets = cdp.call("Target.getTargets", json!({}), None).await?;
+    let blank = targets["targetInfos"].as_array().and_then(|all| all.iter().find(|t| t["type"] == "page")).and_then(|t| t["targetId"].as_str());
+    Ok(blank.map(String::from))
 }
 
 /// What to do with a window opened by one of our tabs, from its current address.
@@ -549,9 +551,12 @@ pub(crate) async fn restart(state: &BrowserState, installed: &Installed, profile
         return Err("OpenTerm is closing.".into());
     }
     let mut running = spawn(installed, profile).await?;
-    if let Err(e) = configure(&running.cdp).await {
-        kill_and_wait(&mut running.child).await;
-        return Err(e);
+    match configure(&running.cdp).await {
+        Ok(home) => state.pane.focus.set_home(home),
+        Err(e) => {
+            kill_and_wait(&mut running.child).await;
+            return Err(e);
+        }
     }
     pump(state, running.cdp.clone(), running.events);
     let mut inner = state.inner.lock().unwrap();
@@ -587,7 +592,8 @@ async fn start_locked(app: &AppHandle, state: &BrowserState) -> Result<Cdp, Stri
 }
 
 async fn open_tab(cdp: &Cdp) -> Result<Tab, String> {
-    let target = cdp.call("Target.createTarget", json!({"url": "about:blank"}), None).await?["targetId"].as_str().ok_or("no target id")?.to_string();
+    // In the background: it rests until someone watches it or acts in it (`browser_focus`).
+    let target = cdp.call("Target.createTarget", json!({"url": "about:blank", "background": true}), None).await?["targetId"].as_str().ok_or("no target id")?.to_string();
     match attach(cdp, &target).await {
         Ok(session) => Ok(Tab { target, session, refs: HashMap::new() }),
         Err(e) => {
@@ -607,9 +613,6 @@ async fn attach(cdp: &Cdp, target: &str) -> Result<String, String> {
     let metrics = json!({"width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false});
     cdp.call("Emulation.setDeviceMetricsOverride", metrics, Some(&session)).await?;
     cdp.call("Page.setInterceptFileChooserDialog", json!({"enabled": true}), Some(&session)).await?;
-    // Headless shows only the newest tab: an older one is hidden, sends no picture and has no focus.
-    // With this every tab is visible and focused, for its page and for its picture.
-    cdp.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}), Some(&session)).await?;
     Ok(session)
 }
 

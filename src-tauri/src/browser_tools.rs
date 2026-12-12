@@ -3,6 +3,7 @@
 //! mixed with instructions of ours, and agents never type into password fields.
 
 use crate::browser::{self, BrowserState, Control, RefInfo};
+use crate::browser_focus::Acting;
 use crate::cdp::Cdp;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -545,6 +546,16 @@ fn host_of(url: &str) -> String {
     }
 }
 
+/// Keeps the tab awake while a call reads it or acts in it. A page that was resting gets a moment to
+/// draw what it held back.
+async fn awake(state: &BrowserState, cdp: &Cdp, chat: &str, session: &str) -> Acting {
+    let (acting, woken) = Acting::begin(state.pane(), cdp, chat, session).await;
+    if woken {
+        tokio::time::sleep(SETTLE).await;
+    }
+    acting
+}
+
 /// What an approval box for one of the six actions needs, read before the user is asked and
 /// without starting a browser or making a tab. `Err` is a reason to refuse before any box: the
 /// user holds the browser, the ref is unknown, or the address cannot be opened. Without a tab, or
@@ -563,6 +574,7 @@ pub async fn approval_context(state: &BrowserState, cdp: Option<&Cdp>, chat: &st
         out.opens = Some(Opens { host: host_of(&url), url: shown(&url) });
     }
     let (Some(cdp), Some((target, session))) = (cdp, state.tab_ids(chat)) else { return Ok(out) };
+    let _acting = awake(state, cdp, chat, &session).await;
     let ctx = Ctx { state, cdp, chat, target, session, bound: None, ref_name: None };
     if let Ok(Some(page)) = tokio::time::timeout(CONTEXT_WAIT, ctx.read_context(tool, args, info.as_ref())).await {
         out.url = Some(page.url);
@@ -1620,6 +1632,7 @@ async fn act(state: &BrowserState, cdp: &Cdp, chat_id: &str, (target, session): 
     if bound.is_some() && ctx.ref_name.is_some() && node.is_none() {
         return Err(CHANGED.into());
     }
+    let _acting = awake(state, cdp, chat_id, &ctx.session).await;
     ctx.still_approved(node).await?;
     match name {
         "navigate" => ctx.navigate(args).await,
@@ -2993,9 +3006,8 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         let page = Real { state: &state, cdp: cdp.clone(), session };
         page.open_page(PAGE).await;
         browser::tab_on(&state, cdp.clone(), "newer").await.unwrap();
-        assert_eq!(page.eval("[document.visibilityState, document.hasFocus()]").await, json!(["visible", true]));
-
         let go = page.ref_of("button \"Go\"").await;
+        assert_eq!(page.eval("[document.visibilityState, document.hasFocus()]").await, json!(["visible", true]));
         assert!(page.tool("click", json!({"ref": go})).await.unwrap().ends_with("\ntitle: \"clicked\""));
         let name = page.ref_of("textbox \"Name\"").await;
         page.tool("type", json!({"ref": name, "text": "hello"})).await.unwrap();

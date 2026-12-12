@@ -1,5 +1,6 @@
 mod cdp;
 mod browser;
+mod browser_focus;
 mod browser_tools;
 mod browser_pane;
 mod agent_tasks;

@@ -73,12 +73,12 @@ impl State {
 
 /// Removes a call's pending entry on every exit path, including when the
 /// caller drops the future.
-struct PendingGuard<'a> {
-    state: &'a State,
+struct PendingGuard {
+    state: Arc<State>,
     id: u64,
 }
 
-impl Drop for PendingGuard<'_> {
+impl Drop for PendingGuard {
     fn drop(&mut self) {
         self.state.pending.lock().unwrap().remove(&self.id);
     }
@@ -127,27 +127,44 @@ impl Cdp {
         params: Value,
         session: Option<&str>,
     ) -> Result<Value, String> {
+        self.start(method, params, session).await
+    }
+
+    /// Sends a command now, so commands go out in the order of these calls; the returned future
+    /// waits for the reply (30 s timeout) and may be dropped.
+    pub fn start(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> impl Future<Output = Result<Value, String>> + Send + use<> {
         let id = self.state.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        {
+        let open = {
             let mut pending = self.state.pending.lock().unwrap();
-            if self.closed() {
-                return Err("browser pipe closed".into());
+            let open = !self.closed();
+            if open {
+                pending.insert(id, tx);
             }
-            pending.insert(id, tx);
-        }
-        let _guard = PendingGuard { state: &self.state, id };
+            open
+        };
+        let guard = PendingGuard { state: self.state.clone(), id };
         let mut msg = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
-        if self.out.send(frame(&msg)).is_err() {
-            return Err("browser pipe closed".into());
-        }
-        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("browser pipe closed".into()),
-            Err(_) => Err(format!("{method} timed out")),
+        let sent = open && self.out.send(frame(&msg)).is_ok();
+        let method = method.to_string();
+        async move {
+            let _guard = guard;
+            if !sent {
+                return Err("browser pipe closed".into());
+            }
+            match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("browser pipe closed".into()),
+                Err(_) => Err(format!("{method} timed out")),
+            }
         }
     }
 }

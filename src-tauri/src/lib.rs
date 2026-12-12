@@ -1,3 +1,6 @@
+// Task 2 removes this allow once the browser module uses the CDP client.
+#[allow(dead_code)]
+mod cdp;
 mod agent_tasks;
 mod skills;
 mod agent_mcp;

@@ -9,7 +9,7 @@ use crate::cdp::Cdp;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tokio::sync::broadcast;
 
@@ -24,8 +24,8 @@ const HIT_FAILED: &str = "Could not check what is at this point, so nothing was 
 pub const CHANGED: &str = "The page changed after the user approved this. Call browser_snapshot and ask again.";
 /// How long a page has to act on the answer to its dialog before a call that waited for it goes on.
 const AFTER_ANSWER: Duration = Duration::from_millis(400);
-/// Goes with the refusal of a call that waited for a dialog's answer and has no approval by then.
-const LAPSED: &str = "It waited for the answer to a page's dialog, and an approval lasts for a minute only. Call browser_snapshot and ask again.";
+/// The refusal of an approved call that waited too long for a dialog's answer.
+const LAPSED: &str = "The user's approval ran out: it lasts for a minute, and the answer to the page's dialog took longer. Call browser_snapshot and ask again.";
 const TAB_GONE: &str = "The browser tab was closed. Try again.";
 const NO_FIELD: &str = "No text field has the focus.";
 const CHECK_FAILED: &str = "Could not check which field has the focus, so nothing was typed.";
@@ -570,7 +570,7 @@ pub async fn approval_context(state: &BrowserState, cdp: Option<&Cdp>, chat: &st
         return Err(TAKEN_OVER.into());
     }
     // A page that stands still at a dialog is not asked about: nothing can be done in it before the answer.
-    once_answered(state, chat, || Ok(())).await?;
+    once_answered(state, chat, None).await?;
     let dialog = || state.tab_ids(chat).and_then(|(_, session)| state.pane().dialogs.waiting(&session)).map_or(Ok(()), |d| Err(waits_note(&d)));
     let info = match ref_arg(args)? {
         Some(r) => Some(state.ref_info(chat, r).ok_or_else(|| unknown_ref(r))?),
@@ -1613,13 +1613,14 @@ pub async fn run_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value, 
     run_tool_on(&state, &cdp, chat_id, name, args, approval).await
 }
 
-/// What `gate` says, but not before the dialog of the chat's page is answered, when one waits. Like
-/// `browser_handoff` this waits with no time limit: the user taking over, the page or the chat going away
-/// ends it, and so does dropping it. An error after the wait tells how the dialog ended.
-pub(crate) async fn once_answered<T>(state: &BrowserState, chat_id: &str, gate: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+/// Returns once the dialog of the chat's page is answered, at once when none waits. Like `browser_handoff`
+/// this waits with no time limit: the user taking over, the page or the chat going away ends it, and so
+/// does dropping it. An approval that ends (`until`) before that is refused. An error after the
+/// wait tells how the dialog ended.
+pub(crate) async fn once_answered(state: &BrowserState, chat_id: &str, until: Option<Instant>) -> Result<(), String> {
     let dialogs = &state.pane().dialogs;
     let mut changed = dialogs.changes();
-    let Some((_, session)) = state.tab_ids(chat_id).filter(|(_, session)| dialogs.waiting(session).is_some()) else { return gate() };
+    let Some((_, session)) = state.tab_ids(chat_id).filter(|(_, session)| dialogs.waiting(session).is_some()) else { return Ok(()) };
     let mut acted = false;
     let result = loop {
         if state.control(chat_id) == Control::User {
@@ -1634,7 +1635,7 @@ pub(crate) async fn once_answered<T>(state: &BrowserState, chat_id: &str, gate: 
                 break Err(TAB_GONE.into());
             }
             if acted {
-                break gate().map_err(|e| format!("{e} {LAPSED}"));
+                break if until.is_some_and(|until| until <= Instant::now()) { Err(LAPSED.into()) } else { Ok(()) };
             }
             // it may go to another page or ask again because of the answer: a call comes after that
             tokio::time::sleep(AFTER_ANSWER).await;
@@ -3185,7 +3186,7 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         let (state, _cleanup, cdp, session) = boot().await;
         let page = Real { state: &state, cdp: cdp.clone(), session };
         let call = async |name: &str, args: Value, approval: Approval| {
-            once_answered(&state, "chat", || Ok(())).await?;
+            once_answered(&state, "chat", None).await?;
             match run_tool_on(&state, &cdp, "chat", name, &args, &approval).await? { Output::Text(t) => Ok::<_, String>(t), _ => Ok("image".into()) }
         };
         let html = r#"<title>d</title><button id=c onclick="document.title=String(confirm('Sure?'))">Del</button><button id=g onclick="document.title='went'">Go</button>"#;
@@ -3221,10 +3222,9 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         // an approval that did not last until the answer
         page.open_page(html).await;
         ask("confirm('x')").await;
-        let (gate, waited) = held(once_answered(&state, "chat", || Err::<(), _>("no".to_string())), answer(&state, &cdp, "chat", Answer::Cancel)).await;
-        let err = gate.unwrap_err();
+        let (late, waited) = held(once_answered(&state, "chat", Some(Instant::now())), answer(&state, &cdp, "chat", Answer::Cancel)).await;
+        let err = late.unwrap_err();
         assert!(waited && err.starts_with("The user answered") && err.contains("Cancel") && err.ends_with(LAPSED), "{err}");
-        assert_eq!(once_answered(&state, "chat", || Err::<(), _>("no".to_string())).await, Err("no".to_string()));
 
         // a question to the user about an action waits as well, and then reads the page as it is
         ask("if(confirm('x'))document.title='after'").await;

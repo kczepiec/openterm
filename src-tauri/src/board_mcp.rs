@@ -614,12 +614,17 @@ async fn dispatch(app: &AppHandle, run: &BoardRun, token: &str, msg: Value) -> O
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-/// Longest `text` or `url` of an action, in characters: the approval box shows all of it.
+/// Longest `text` or `url` of an action, in UTF-16 units (as the page counts): the approval box shows all of it.
 const ACTION_TEXT_MAX: usize = 2_000;
 
 /// Bidirectional controls and marks, which can make text read differently from what it is.
 fn is_bidi(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Characters with no visible form, which let text read differently from what it is.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}' | '\u{2028}' | '\u{2029}' | '\u{E0000}'..='\u{E007F}')
 }
 
 /// Checks the input of one of the six actions against that tool's own fields: only those fields,
@@ -651,11 +656,16 @@ fn check_browser_input(tool: &str, input: &Value) -> Result<(), String> {
         match (kind, v) {
             (Kind::Num, v) if v.as_f64().is_some_and(f64::is_finite) => {}
             (Kind::Text(max, lines), Value::String(s)) => {
-                if s.chars().count() > *max {
+                // UTF-16 units, as the page counts them: what the box cannot show whole is refused
+                if s.encode_utf16().count() > *max {
                     return Err(format!("\"{name}\" is longer than {max} characters; split it."));
                 }
                 if s.chars().any(|c| is_bidi(c) || (c.is_control() && !(*lines && (c == '\n' || c == '\t')))) {
                     return Err(format!("\"{name}\" has control or direction characters."));
+                }
+                // `text` may hold them (a joiner sits inside many emoji): the box shows them as escapes
+                if !*lines && s.chars().any(is_invisible) {
+                    return Err(format!("\"{name}\" has invisible characters."));
                 }
             }
             _ => return Err(format!("\"{name}\" has the wrong type.")),
@@ -786,6 +796,18 @@ async fn approve(app: &AppHandle, run: &BoardRun, token: &str, args: &Value) -> 
     // an action the box could not show whole is refused before the user is asked
     if crate::approval::BROWSER_ACTIONS.contains(&tool.as_str()) {
         if let Err(e) = check_browser_input(&tool, &input) {
+            // every answer is logged: a refusal too, as denied, with the same redaction
+            crate::approval::audit_append(app, crate::approval::AuditEntry {
+                at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+                agent_id: run.agent_id.clone(),
+                agent: run.agent_name.clone(),
+                chat_id: run.chat_id.clone(),
+                tool: tool.clone(),
+                input: audit_input(&tool, &input),
+                risk: crate::approval::classify(&tool, &input).level,
+                decision: "denied".into(),
+                reason: Some(e.clone()),
+            });
             return json!({ "behavior": "deny", "message": format!("Not asked: {e}") }).to_string();
         }
     }
@@ -1419,6 +1441,17 @@ mod tests {
         bad("type", json!({ "text": "a\u{7}b" }));
         bad("type", json!({ "text": "a\u{202e}b" }));
         bad("type", json!({ "text": "a\u{1b}[31m" }));
+        // the page counts UTF-16 units: an emoji is two, so 1,100 of them are too long
+        ok("type", json!({ "text": "😀".repeat(1_000) }));
+        bad("type", json!({ "text": format!("{} hidden", "😀".repeat(1_100)) }));
+        bad("navigate", json!({ "url": format!("https://a.com/{}", "😀".repeat(1_000)) }));
+        // invisible characters: refused in url, keys and ref; in text the box shows them as escapes
+        for c in ["\u{200b}", "\u{200d}", "\u{2060}", "\u{feff}", "\u{ad}", "\u{2028}", "\u{2029}", "\u{e0041}"] {
+            bad("navigate", json!({ "url": format!("https://a{c}.com") }));
+            bad("click", json!({ "ref": format!("e{c}1") }));
+            bad("key", json!({ "keys": format!("a{c}") }));
+            ok("type", json!({ "text": format!("a{c}b") }));
+        }
     }
 
     #[test]

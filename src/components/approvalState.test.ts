@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ApprovalItem, Chat } from "./agentChat";
 import { patternLabel, parsePatterns, saveAllows, suggestList } from "./approvalState";
-import { browserLines, redactForStorage } from "./approvalState";
+import { browserLines, redactForStorage, storedApprovalInput } from "./approvalState";
 import { applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
@@ -171,5 +171,17 @@ describe("browser approvals", () => {
   it("redacts text of any type and keys that name no key", () => {
     const out = redactForStorage([chat("c", [approval(typ, { text: ["pw"] }), approval(key, { keys: "pw!" }), approval(key, { keys: 5 }), approval(key, { keys: "Ctrl+a" })])])[0].items as ApprovalItem[];
     expect(out.map((i) => i.input)).toEqual([{ text: "[redacted]" }, { keys: "[key]" }, { keys: "[key]" }, { keys: "Ctrl+a" }]);
+  });
+
+  it("shows invisible characters as escapes", () => {
+    expect(browserLines({ text: "a\u200db\u200bc\ufeff\u{e0041}" })).toEqual(['text: "a\\u200db\\u200bc\\ufeff\\u{e0041}"']);
+  });
+
+  it("does not cut what a browser grant covers", () => {
+    const text = `${"😀".repeat(1_100)} hidden`;
+    expect(storedApprovalInput(typ, { text }).text).toBe(text);
+    expect(browserLines({ text })[0].endsWith('hidden"')).toBe(true);
+    // other tools are still cut
+    expect((storedApprovalInput("Write", { content: "x".repeat(5_000) }).content as string).length).toBeLessThan(2_100);
   });
 });

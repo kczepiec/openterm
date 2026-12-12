@@ -23,7 +23,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { runAgent, type Kind, type PermissionMode } from "./Providers";
-import { applyAnswer, ASK_TOOL, askQuestions, closeStale, redactForStorage, saveAllows, storedInput, waitingChats, type Decision } from "./approvalState";
+import { applyAnswer, ASK_TOOL, askQuestions, closeStale, redactForStorage, saveAllows, storedApprovalInput, waitingChats, type Decision } from "./approvalState";
 import { boardUpdate, memoryBlock, searchMemories, WORK_RULES } from "./agentPrompt";
 import { answerAfter, boardHowTo, mayStart, memberReply, mentionTarget, TAKE_TAG, takeIds, teamBrief, teamRole, type Group } from "./teamState";
 import { applyFlowEvent, staleFlows, turnPrompt, type FlowEvent } from "./flowState";
@@ -675,7 +675,7 @@ export function startApprovals() {
       if (!chats.some((c) => c.id === e.chatId)) { void invoke("approval_reply", { request: e.request, decision: "denied", reason: "The thread is gone." }); return; }
       push(e.chatId, {
         // a question is kept whole: its texts are the keys of the answers
-        role: "approval", request: e.request, tool: e.tool, input: e.tool === ASK_TOOL ? e.input ?? {} : storedInput(e.input ?? {}), risk: e.risk.level, reasons: e.risk.reasons,
+        role: "approval", request: e.request, tool: e.tool, input: storedApprovalInput(e.tool, e.input ?? {}), risk: e.risk.level, reasons: e.risk.reasons,
         host: e.risk.host ?? undefined, suggest: e.suggest?.length ? e.suggest : undefined, cwd: e.cwd ?? undefined, state: "pending",
       });
       if (!document.hasFocus()) {

@@ -124,6 +124,12 @@ export function waitingChats(chats: Chat[]): Set<string> {
   return new Set(chats.filter((c) => c.items.some((i) => isQuestion(i) && i.state === "pending")).map((c) => c.id));
 }
 
+/** What a thread keeps of a request's input. A question and a browser action are kept whole: the
+ *  user's yes covers all of the input, so it is never cut. */
+export function storedApprovalInput(tool: string, input: Record<string, unknown>): Record<string, unknown> {
+  return tool === ASK_TOOL || isBrowserTool(tool) ? input : storedInput(input);
+}
+
 const MAX = 2048;
 /** The input as a thread keeps it: long strings cut, so a few big writes can't fill storage. Claude still gets the full input. */
 export function storedInput(input: Record<string, unknown>): Record<string, unknown> {
@@ -138,13 +144,14 @@ export function storedInput(input: Record<string, unknown>): Record<string, unkn
 const BROWSER_PREFIX = "mcp__openterm_board__browser_";
 export const isBrowserTool = (tool: string) => tool.startsWith(BROWSER_PREFIX);
 
-// Bidi controls and marks: shown as escapes, so text cannot read differently from what it is.
-const BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+// Bidi controls, marks and invisible characters: shown as escapes, so text cannot read differently
+// from what it is.
+const HIDDEN = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]|[\u{e0000}-\u{e007f}]/gu;
 
 /** Every field of a browser tool's input, one `name: value` line each. Values are JSON, so control
  *  and bidi characters show as escapes. The grant covers the whole input, so the box shows all of it. */
 export function browserLines(input: Record<string, unknown>): string[] {
-  return Object.entries(input).map(([k, v]) => `${k}: ${JSON.stringify(v).replace(BIDI, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}`);
+  return Object.entries(input).map(([k, v]) => `${k}: ${JSON.stringify(v).replace(HIDDEN, (c) => { const n = c.codePointAt(0)!; return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, "0")}`; })}`);
 }
 
 const KEY_MODS: Record<string, number> = { alt: 1, option: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, shift: 8 };

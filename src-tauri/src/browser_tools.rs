@@ -340,19 +340,13 @@ const EDITING_HOST: &str = r#"function() {
   // through the getters of the prototypes of this (isolated) world.
   const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
   const ownerDocument = getter(Node.prototype, 'ownerDocument');
-  const childNodes = getter(Node.prototype, 'childNodes');
   const parentElement = getter(Node.prototype, 'parentElement');
-  const nodeType = getter(Node.prototype, 'nodeType');
-  const localName = getter(Element.prototype, 'localName');
-  const shadowRoot = getter(Element.prototype, 'shadowRoot');
   const editable = getter(HTMLElement.prototype, 'isContentEditable');
   const designMode = getter(Document.prototype, 'designMode');
   const body = getter(Document.prototype, 'body');
   const root = getter(Document.prototype, 'documentElement');
   const anchor = getter(Selection.prototype, 'anchorNode');
-  const anchorAt = getter(Selection.prototype, 'anchorOffset');
   const focus = getter(Selection.prototype, 'focusNode');
-  const focusAt = getter(Selection.prototype, 'focusOffset');
   const d = ownerDocument.call(this);
   if (designMode.call(d) === 'on') return false;
   if (this === body.call(d) || this === root.call(d)) return false;
@@ -362,18 +356,24 @@ const EDITING_HOST: &str = r#"function() {
   const top = Node.prototype.getRootNode.call(this);
   const sel = typeof top.getSelection === 'function' ? top.getSelection() : d.getSelection();
   if (!sel) return false;
-  // A caret inside a field is reported on the node around it, as (node, index of the field).
-  const inside = (node, at) => {
-    if (!node || !Node.prototype.contains.call(this, node)) return false;
-    if (nodeType.call(node) !== 1) return true;
-    const next = childNodes.call(node)[at];
-    if (next && nodeType.call(next) === 1) {
-      const tag = localName.call(next);
-      if (tag === 'input' || tag === 'textarea' || shadowRoot.call(next)) return false;
-    }
-    return true;
-  };
-  return inside(anchor.call(sel), anchorAt.call(sel)) && inside(focus.call(sel), focusAt.call(sel));
+  const inside = (node) => !!node && Node.prototype.contains.call(this, node);
+  return inside(anchor.call(sel)) && inside(focus.call(sel));
+}"#;
+
+/// The node at one end of the text selection (`end` is `anchor` or `focus`) while `this` is
+/// editable, else null. A caret inside a field or a shadow root is reported on the node around
+/// it, as (node, index of the field or host), so this is the element the caret may be hidden in.
+const CARET_NODE: &str = r#"function(end) {
+  const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+  // Editable by attribute, or by style alone, as an SVG element inside an editor is.
+  let editable = getComputedStyle(this).webkitUserModify !== 'read-only';
+  try { editable = editable || getter(HTMLElement.prototype, 'isContentEditable').call(this); } catch (e) {}
+  if (!editable) return null;
+  const top = Node.prototype.getRootNode.call(this);
+  const sel = typeof top.getSelection === 'function' ? top.getSelection() : getter(Node.prototype, 'ownerDocument').call(this).getSelection();
+  const node = sel && getter(Selection.prototype, end + 'Node').call(sel);
+  if (!node) return null;
+  return getter(Node.prototype, 'childNodes').call(node)[getter(Selection.prototype, end + 'Offset').call(sel)] || null;
 }"#;
 
 /// What has the focus, as far as typing is concerned.
@@ -382,6 +382,8 @@ enum Focus {
     /// A password field, or something that cannot be looked into.
     Blocked,
     Editable,
+    /// An editor, while the caret is or may be in a field inside it: text and keys go there.
+    CaretInField,
     /// Anything else: the text selection may still sit in a field that lost the focus.
     Other,
 }
@@ -456,23 +458,23 @@ impl Ctx<'_> {
         self.state.ref_node(self.chat, r).ok_or_else(|| unknown_ref(r))
     }
 
-    /// The tag, attributes and closed shadow root of a node. `by` is `{"backendNodeId": n}`
+    /// The tag, attributes and kind of shadow root (or "") of a node. `by` is `{"backendNodeId": n}`
     /// or `{"objectId": id}`.
-    async fn describe(&self, by: Value) -> Result<(String, Vec<(String, String)>, bool), String> {
+    async fn describe(&self, by: Value) -> Result<(String, Vec<(String, String)>, String), String> {
         let mut params = by;
         params["depth"] = json!(0);
         let described = self.call("DOM.describeNode", params).await?;
         let node = &described["node"];
         let flat: Vec<&str> = node["attributes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
         let attrs = flat.chunks_exact(2).map(|p| (p[0].to_string(), p[1].to_string())).collect();
-        let closed_root = node["shadowRoots"].as_array().is_some_and(|roots| roots.iter().any(|r| r["shadowRootType"] == "closed"));
-        Ok((node["nodeName"].as_str().unwrap_or("").to_ascii_lowercase(), attrs, closed_root))
+        let root = node["shadowRoots"][0]["shadowRootType"].as_str().unwrap_or("").to_string();
+        Ok((node["nodeName"].as_str().unwrap_or("").to_ascii_lowercase(), attrs, root))
     }
 
     /// Whether a node holds a password, or hides a closed shadow root that could.
     async fn node_is_password(&self, by: Value) -> Result<bool, String> {
-        let (_, attrs, closed_root) = self.describe(by).await?;
-        Ok(closed_root || is_password(&attrs))
+        let (_, attrs, root) = self.describe(by).await?;
+        Ok(root == "closed" || is_password(&attrs))
     }
 
     /// What the focused element is: a password field (or something that may be one) blocks
@@ -488,8 +490,8 @@ impl Ctx<'_> {
             }
             // The walk reached something it cannot look into.
             let Some(id) = found["result"]["objectId"].as_str() else { return Ok(Focus::Blocked) };
-            let (tag, attrs, closed_root) = self.describe(json!({"objectId": id})).await?;
-            if closed_root || is_password(&attrs) {
+            let (tag, attrs, root) = self.describe(json!({"objectId": id})).await?;
+            if root == "closed" || is_password(&attrs) {
                 return Ok(Focus::Blocked);
             }
             let kind = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("type")).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default();
@@ -497,6 +499,19 @@ impl Ctx<'_> {
             if tag == "textarea" || text_input {
                 let locked = attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("readonly") || k.eq_ignore_ascii_case("disabled"));
                 return Ok(if locked { Focus::Other } else { Focus::Editable });
+            }
+            // Asked of the DOM domain, because a page script's view has no closed shadow roots.
+            for end in ["anchor", "focus"] {
+                let at = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": CARET_NODE, "arguments": [{"value": end}]})).await?;
+                if at.get("exceptionDetails").is_some() {
+                    return Err("caret check failed".to_string());
+                }
+                if let Some(node) = at["result"]["objectId"].as_str() {
+                    let (tag, _, root) = self.describe(json!({"objectId": node})).await?;
+                    if tag == "input" || tag == "textarea" || root == "open" || root == "closed" {
+                        return Ok(Focus::CaretInField);
+                    }
+                }
             }
             let editable = self.call("Runtime.callFunctionOn", json!({"objectId": id, "functionDeclaration": EDITING_HOST, "returnByValue": true})).await?;
             Ok(if editable["result"]["value"] == true { Focus::Editable } else { Focus::Other })
@@ -612,7 +627,7 @@ impl Ctx<'_> {
         // focus. So text is only sent while the focus itself is on a field that takes text.
         match self.focus_state().await? {
             Focus::Blocked => return Err(PASSWORD.into()),
-            Focus::Other => return Err(NO_FIELD.into()),
+            Focus::CaretInField | Focus::Other => return Err(NO_FIELD.into()),
             Focus::Editable => {}
         }
         self.input("Input.insertText", json!({"text": text})).await?;
@@ -622,8 +637,12 @@ impl Ctx<'_> {
     async fn key(&self, args: &Value) -> Result<Output, String> {
         let keys = str_arg(args, "keys")?;
         let k = parse_keys(keys)?;
-        if printable(keys) && self.focus_state().await? == Focus::Blocked {
-            return Err(PASSWORD.into());
+        if printable(keys) {
+            match self.focus_state().await? {
+                Focus::Blocked => return Err(PASSWORD.into()),
+                Focus::CaretInField => return Err(NO_FIELD.into()),
+                Focus::Editable | Focus::Other => {}
+            }
         }
         let mut down = json!({"type": if k.text.is_some() { "keyDown" } else { "rawKeyDown" }, "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk});
         if let Some(text) = &k.text {
@@ -1160,6 +1179,28 @@ document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = '<in
         page.eval("document.getElementById('pw').focus(); document.getElementById('k').focus()").await;
         assert_eq!(page.tool("type", json!({"text": "pw"})).await.err().as_deref(), no_field);
         assert_eq!(page.eval("document.getElementById('pw').value").await, json!(""));
+        // The same around fields in shadow roots, also closed ones that no script can see, and for keys.
+        for (name, inner) in [("light", "a<input id=pw type=password>"), ("open", "a<span id=x></span>"), ("closed", "a<span id=x></span>"), ("closed", "<b><span id=x></span></b>")] {
+            let script = if name == "light" { "window.pw = document.getElementById('pw')".to_string() } else { format!("const r = document.getElementById('x').attachShadow({{mode:'{name}'}}); r.innerHTML = '<input id=pw type=password>'; window.pw = r.getElementById('pw')") };
+            page.open_page(&format!("<title>e5</title><div id=k tabindex=0>{inner}</div><script>{script}</script>")).await;
+            page.eval("pw.focus(); document.getElementById('k').focus(); document.getElementById('k').contentEditable = 'true'").await;
+            let typed = page.tool("type", json!({"text": "pw"})).await.err();
+            let pressed = page.tool("key", json!({"keys": "a"})).await.err();
+            assert_eq!(page.eval("pw.value").await, json!(""), "{name} {inner}");
+            assert_eq!((typed.as_deref(), pressed.as_deref()), (no_field, no_field), "{name} {inner}");
+        }
+        // Select-all and empty editors take text, and a button takes keys after a password field.
+        for inner in ["x<b>y</b>", "", "<p><br></p>"] {
+            page.open_page(&format!("<title>e6</title><div id=k contenteditable>{inner}</div>")).await;
+            page.eval("document.getElementById('k').focus(); getSelection().selectAllChildren(document.getElementById('k'))").await;
+            page.tool("type", json!({"text": "ok"})).await.unwrap();
+            page.tool("key", json!({"keys": "a"})).await.unwrap();
+            assert_eq!(page.eval("document.getElementById('k').textContent").await, json!("oka"), "{inner}");
+        }
+        page.open_page("<title>e7</title><input id=pw type=password><button id=b onclick=\"document.title='pressed'\">b</button>").await;
+        page.eval("document.getElementById('pw').focus(); document.getElementById('b').focus()").await;
+        page.tool("key", json!({"keys": "Space"})).await.unwrap();
+        assert_eq!(page.eval("document.title").await, json!("pressed"));
         // An editor inside an open shadow root takes text.
         page.open_page(r##"<title>e4</title><div id="h"></div><script>document.getElementById('h').attachShadow({mode:'open'}).innerHTML = '<div id="e" contenteditable>x</div>';</script>"##).await;
         page.eval("document.getElementById('h').shadowRoot.getElementById('e').focus()").await;

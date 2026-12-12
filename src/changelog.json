@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.2.23",
+    "changes": [
+      { "type": "added", "en": "Built-in browser for Claude agents: an agent can open pages, read them, click, type and scroll while you watch it live beside the conversation. Every action waits for your approval, in every access mode. You log in yourself, and you can take over at any time. It needs Google Chrome, Edge, Brave or Chromium.", "pl": "Wbudowana przeglądarka dla agentów Claude: agent otwiera strony, czyta je, klika, pisze i przewija, a Ty widzisz to na żywo obok rozmowy. Każda akcja czeka na Twoją zgodę, w każdym trybie dostępu. Logujesz się sam i możesz przejąć przeglądarkę w każdej chwili. Potrzebna jest przeglądarka Google Chrome, Edge, Brave albo Chromium." },
+      { "type": "added", "en": "Agents: an Auto access mode. Claude runs what it judges safe and asks before risky actions. Existing Claude agents that asked by default or accepted edits move to it once; you can change it in Access.", "pl": "Agenci: tryb dostępu Auto. Claude sam wykonuje to, co uzna za bezpieczne, a przed ryzykownymi działaniami pyta. Dotychczasowi agenci Claude z trybem domyślnym lub akceptowaniem edycji przechodzą na niego jednorazowo; zmienisz to w ustawieniu Dostęp." },
+      { "type": "added", "en": "Agents: an \"Always ask\" list in Settings → Providers. Commands such as rm, sudo and git push ask in every access mode.", "pl": "Agenci: lista „Zawsze pytaj” w Ustawienia → Dostawcy. Polecenia takie jak rm, sudo czy git push wymagają zgody w każdym trybie dostępu." },
+      { "type": "added", "en": "Agents ask questions with clickable answers, and you can still write your own.", "pl": "Agenci zadają pytania z odpowiedziami do kliknięcia; nadal możesz wpisać własną." },
+      { "type": "improved", "en": "Agents: \"Always allow\" takes one click and also works for compound commands. More everyday read-only commands run without asking.", "pl": "Agenci: „Zawsze zezwalaj” to jedno kliknięcie i działa też dla złożonych poleceń. Więcej codziennych poleceń tylko do odczytu działa bez pytania." },
+      { "type": "fixed", "en": "Approvals: pressing Enter on Deny or another button in the approval box no longer allows the action. The keyboard answers only a box you can see whole and have had a second to read.", "pl": "Zatwierdzanie: Enter na przycisku „Odmów” lub innym w oknie zgody nie zatwierdza już akcji. Klawiatura odpowiada tylko na okno, które widać w całości od co najmniej sekundy." }
+    ]
+  },
+  {
     "version": "0.2.22",
     "changes": [
       { "type": "added", "en": "Agents can propose new OpenTerm agents from a chat: a card shows the name, mode and instructions, and the agent is created only when you click Add.", "pl": "Agenci mogą proponować nowych agentów OpenTerm z czatu: karta pokazuje nazwę, tryb i instrukcje, a agent powstaje dopiero po kliknięciu Dodaj." },

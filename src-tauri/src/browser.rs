@@ -109,12 +109,25 @@ pub(crate) struct Inner {
     // Chats that were deleted. Their ids never come back, and none of them gets a tab again: not for
     // a call still on its way, not for a pane still on screen.
     deleted: HashSet<String>,
+    // The process group of a browser that was told to quit, and when it is killed. Whoever waits for it
+    // has taken `child` out, so without this an exit of OpenTerm in that time would not know of it.
+    #[cfg(unix)]
+    quitting: Option<(i32, std::time::Instant)>,
 }
 
 impl Inner {
     /// Who holds the chat's browser; see `BrowserState::control`.
     pub(crate) fn control(&self, chat_id: &str) -> Control {
         if chat_id == USER_CHAT { Control::User } else { self.controls.get(chat_id).copied().unwrap_or(Control::Agent) }
+    }
+
+    /// Takes the browser out, for `quit`.
+    pub(crate) fn take_browser(&mut self) -> (Option<Cdp>, Option<Child>) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.as_ref().and_then(|c| c.id()) {
+            self.quitting = Some((pid as i32, std::time::Instant::now() + QUIT_WAIT));
+        }
+        (self.cdp.take(), self.child.take())
     }
 }
 
@@ -280,10 +293,28 @@ pub fn set_control(app: &AppHandle, chat_id: &str, control: Control) {
     app.state::<BrowserState>().set_control(chat_id, control);
 }
 
+/// Ends the note of a browser that is quitting. If the wait for it was cut off, as a call can be,
+/// the browser is killed now.
+#[cfg(unix)]
+struct QuitNote<'a>(&'a BrowserState, bool);
+
+#[cfg(unix)]
+impl Drop for QuitNote<'_> {
+    fn drop(&mut self) {
+        if let (Some((group, _)), false) = (self.0.inner.lock().unwrap().quitting.take(), self.1) {
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+    }
+}
+
 /// Asks the browser to quit and waits until it and every process it started are gone. Only then is
 /// what it saves with a delay, such as the cookies of a login made just before, on the disk. What has
-/// not quit in `QUIT_WAIT` is killed.
-pub(crate) async fn quit(cdp: Option<Cdp>, child: &mut Child) {
+/// not quit in `QUIT_WAIT` is killed. `cdp` and `child` come from `Inner::take_browser`.
+pub(crate) async fn quit(state: &BrowserState, cdp: Option<Cdp>, child: &mut Child) {
+    #[cfg(unix)]
+    let mut note = QuitNote(state, false);
+    #[cfg(not(unix))]
+    let _ = state;
     if let Some(cdp) = cdp {
         drop(cdp.start("Browser.close", json!({}), None));
     }
@@ -303,6 +334,10 @@ pub(crate) async fn quit(cdp: Option<Cdp>, child: &mut Child) {
         }
         kill_and_wait(child).await;
     }
+    #[cfg(unix)]
+    {
+        note.1 = true;
+    }
 }
 
 /// Called when OpenTerm exits, also for the restart after an update. Waits until the browser is gone.
@@ -315,10 +350,20 @@ async fn shutdown_with(state: &BrowserState) {
     let (cdp, child) = {
         let mut inner = state.inner.lock().unwrap();
         inner.tabs.clear();
-        (inner.cdp.take(), inner.child.take())
+        inner.take_browser()
     };
     if let Some(mut child) = child {
-        quit(cdp, &mut child).await;
+        quit(state, cdp, &mut child).await;
+    }
+    // One that is being cleared or replaced right now: let it have the rest of its time.
+    #[cfg(unix)]
+    loop {
+        let Some((group, until)) = state.inner.lock().unwrap().quitting else { return };
+        if std::time::Instant::now() >= until {
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -592,10 +637,11 @@ pub(crate) async fn restart(state: &BrowserState, installed: &Installed, profile
         let mut inner = state.inner.lock().unwrap();
         // Tabs of the old browser are gone with it.
         let (gone, sessions): (Vec<String>, Vec<String>) = inner.tabs.drain().map(|(chat, tab)| (chat, tab.session)).unzip();
-        (inner.cdp.take(), inner.child.take(), gone, sessions)
+        let (cdp, old) = inner.take_browser();
+        (cdp, old, gone, sessions)
     };
     if let Some(mut old) = old {
-        quit(cdp, &mut old).await;
+        quit(state, cdp, &mut old).await;
     }
     state.pane.forget_tabs(sessions);
     state.pane.gone(gone);
@@ -1142,6 +1188,58 @@ mod tests {
         let took = started.elapsed();
         assert!(took >= QUIT_WAIT && took < QUIT_WAIT + Duration::from_secs(1), "took {took:?}");
         tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!q.left(), "a browser process is left");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_an_exit_while_a_hung_browser_is_cleared_or_replaced_kills_it() {
+        for clearing in [true, false] {
+            let mut q = Quitting::new().await;
+            q.open("data:text/html,x").await;
+            unsafe { libc::kill(*q.pids.last().unwrap(), libc::SIGSTOP) };
+            if !clearing {
+                // the pipe is lost, so the browser is replaced
+                let (a, _) = tokio::io::duplex(64);
+                let (r, w) = tokio::io::split(a);
+                let dead = Cdp::new(w, r).0;
+                while !dead.closed() { tokio::time::sleep(Duration::from_millis(10)).await; }
+                q.state.inner.lock().unwrap().cdp = Some(dead);
+            }
+            let started = std::time::Instant::now();
+            let stop = async {
+                if clearing {
+                    let _ = crate::browser_pane::clear_data_with(&q.state, &q.profile, &q.profile.join("none")).await;
+                } else {
+                    assert!(restart(&q.state, &q.installed, &q.profile).await.is_err(), "a browser started during the exit");
+                }
+            };
+            let exit = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                shutdown_with(&q.state).await;
+                // what OpenTerm leaves when its process ends here
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                (started.elapsed(), q.left())
+            };
+            let (_, (took, left)) = tokio::join!(stop, exit);
+            assert!(!left, "clearing {clearing}: a browser process is left after {took:?}");
+            assert!(took < QUIT_WAIT + Duration::from_secs(1), "clearing {clearing}: took {took:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_wait_that_is_cut_off_kills_the_browser_and_forgets_it() {
+        let mut q = Quitting::new().await;
+        q.open("data:text/html,x").await;
+        unsafe { libc::kill(*q.pids.last().unwrap(), libc::SIGSTOP) };
+        let (cdp, child) = q.state.inner.lock().unwrap().take_browser();
+        let mut child = child.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), quit(&q.state, cdp, &mut child)).await.is_err());
+        // its number may belong to another program later, so nothing may be kept to kill
+        assert!(q.state.inner.lock().unwrap().quitting.is_none());
+        let _ = child.wait().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!q.left(), "a browser process is left");
     }
 

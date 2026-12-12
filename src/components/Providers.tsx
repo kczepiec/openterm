@@ -5,6 +5,7 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ChevronsUpDown, ChevronLeft, ChevronRight, LogIn, MoreHorizontal, Pencil, RefreshCw, Trash2, UserPlus } from "lucide-react";
 import { useT } from "../i18n";
+import { notify } from "../notify";
 import { Switch } from "./Views";
 import { codexRow, useCodexInstall, type CodexInstall } from "./codexInstall";
 import "./Providers.css";
@@ -258,6 +259,9 @@ export function ProvidersSettings({ onCommand }: { onCommand: (command: string, 
 /** Accounts whose sign-in waits for the Codex download; outside the component, so that leaving the page
  *  and coming back doesn't start a second one. */
 const waiting = new Set<string>();
+/** Accounts whose Codex came while the user was elsewhere: no tab opens over what they do now, the page
+ *  says that the sign-in is ready instead. */
+const ready = new Set<string>();
 
 function ProviderDetail({ kind, list, runtime, install, onInstallRemoved, pooled, setPooled, onBack, onCommand, reload, error }: {
   kind: Kind; list: Provider[]; runtime?: Runtime;
@@ -275,6 +279,8 @@ function ProviderDetail({ kind, list, runtime, install, onInstallRemoved, pooled
   const [msg, setMsg] = useState("");
   const cli = runtime?.path ?? null;
   const row = install && codexRow(install, list.length);
+  const here = useRef(false);
+  useEffect(() => { here.current = true; return () => { here.current = false; }; }, []);
   /** Accounts can be added and signed in: the CLI is here, or OpenTerm fetches it first. */
   const usable = !!cli || (!!install && !install.own);
 
@@ -291,13 +297,20 @@ function ProviderDetail({ kind, list, runtime, install, onInstallRemoved, pooled
   };
   /** Opens the sign-in tab, after the CLI is here. A failed download shows in the Runtime row. */
   const signIn = async (id: string, name: string) => {
+    ready.delete(id);
+    // the backend returns at once when some Codex is already there
     if (!cli) {
       if (waiting.has(id)) return;
       waiting.add(id);
       reload();
-      try { await invoke("codex_install_run"); } catch { return; } finally { waiting.delete(id); }
+      try { await invoke("codex_install_run", { signIn: true }); } catch { return; } finally { waiting.delete(id); }
       // removed while it waited
       if (!shared?.some((p) => p.id === id)) return;
+      if (!here.current) {
+        ready.add(id);
+        notify(t("providers.codexReady"), t("providers.codexReadyNote", { name }));
+        return;
+      }
     }
     onCommand(await invoke<string>("provider_login_command", { id }), t("providers.loginTab", { name }));
   };
@@ -354,7 +367,7 @@ function ProviderDetail({ kind, list, runtime, install, onInstallRemoved, pooled
                 {p.running > 0 && <span className="prov-busy" title={t("providers.inUse")} aria-label={t("providers.inUse")} />}
               </div>
               <div className="prov-meta">
-                {p.auth.logged_in ? (p.auth.email ?? (p.auth.method === "chatgpt" ? t("providers.viaChatgpt") : t("providers.signedIn"))) : t("providers.signedOut")}
+                {p.auth.logged_in ? (p.auth.email ?? (p.auth.method === "chatgpt" ? t("providers.viaChatgpt") : t("providers.signedIn"))) : t(ready.has(p.id) ? "providers.codexReady" : "providers.signedOut")}
                 {p.auth.subscription && <> · {PLAN[p.auth.subscription] ?? p.auth.subscription}</>}
               </div>
             </div>
@@ -374,7 +387,7 @@ function ProviderDetail({ kind, list, runtime, install, onInstallRemoved, pooled
               <button className="icon-btn sm ghost prov-more" title={t("providers.more")} onClick={() => { setMenu(menu === p.id ? "" : p.id); setConfirmDel(""); }}><MoreHorizontal size={15} /></button>
               {menu === p.id && (
                 <div className="prov-menu">
-                  <button disabled={!usable} onClick={() => { setMenu(""); login(p); }}><LogIn size={13} /> {p.auth.logged_in ? t("providers.signInAgain") : t("providers.signIn")}</button>
+                  <button disabled={!usable || waiting.has(p.id)} onClick={() => { setMenu(""); login(p); }}><LogIn size={13} /> {p.auth.logged_in ? t("providers.signInAgain") : t("providers.signIn")}</button>
                   <button onClick={() => { setMenu(""); setName(p.name); setRenaming(p.id); }}><Pencil size={13} /> {t("providers.rename")}</button>
                   <button className="danger" onClick={() => del(p.id)}><Trash2 size={13} /> {confirmDel === p.id ? t("providers.confirmRemove") : t("providers.remove")}</button>
                 </div>

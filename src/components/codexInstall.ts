@@ -8,7 +8,7 @@ export interface CodexInstall {
   /** the user has a Codex of their own, which is used instead */
   own: boolean;
   version: string | null;
-  phase: { state: "idle" | "checking" | "verifying" } | { state: "downloading"; percent: number } | { state: "failed"; error: string };
+  phase: { state: "idle" | "checking" | "elsewhere" | "verifying" } | { state: "downloading"; percent: number } | { state: "failed"; error: string };
   /** an older version that running turns still use */
   finishing: string | null;
   checked: number | null;
@@ -28,6 +28,7 @@ export function codexRow(s: CodexInstall, accounts: number): CodexRow {
   if (s.own) return { note: { key: "codexOwn" }, action: idle };
   switch (s.phase.state) {
     case "checking": return { note: { key: "codexChecking" }, action: null };
+    case "elsewhere": return { note: { key: "codexElsewhere" }, action: null };
     case "verifying": return { note: { key: "codexVerifying" }, action: null };
     case "downloading": return { note: { key: "codexDownloading", vars: { percent: s.phase.percent } }, action: null };
   }

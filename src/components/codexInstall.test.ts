@@ -13,6 +13,7 @@ describe("codexRow", () => {
   it("shows the work without an action", () => {
     expect(at({ phase: { state: "downloading", percent: 42 } })).toEqual({ note: { key: "codexDownloading", vars: { percent: 42 } }, action: null });
     expect(at({ version: "1.0.0", phase: { state: "checking" } })).toEqual({ note: { key: "codexChecking" }, action: null });
+    expect(at({ phase: { state: "elsewhere" } })).toEqual({ note: { key: "codexElsewhere" }, action: null });
     expect(at({ phase: { state: "verifying" } })).toEqual({ note: { key: "codexVerifying" }, action: null });
   });
   it("offers another try after a failure, with the reason", () => {

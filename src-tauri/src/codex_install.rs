@@ -5,7 +5,8 @@
 //! Each release file is checked against its size and sha256 first, then against OpenAI's Apple
 //! signature. The digest comes from the same place as the file, so the signature is what counts.
 //! Files are prepared in `.tmp/` and the finished version folder is moved into place in one step;
-//! `state.json` says which version is current.
+//! `state.json` says which version is current. A lock file beside the folder keeps a second OpenTerm
+//! process out while one works on it.
 
 use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
@@ -31,15 +32,32 @@ const FILES: [&str; 2] = ["codex", "codex-code-mode-host"];
 /// OpenAI's Apple Developer Team ID.
 const TEAM: &str = "2DC432GLL2";
 
+const CODESIGN: &str = "/usr/bin/codesign";
+
 const MAX_ARCHIVE: u64 = 400 << 20;
 const MAX_FILE: u64 = 1 << 30;
 const MAX_JSON: usize = 8 << 20;
-const DOWNLOAD_LIMIT: Duration = Duration::from_secs(3600);
+/// Long enough for a line of a few KB/s; a stalled one ends after a minute (`read_timeout`).
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(12 * 3600);
 /// The first start of a new binary is slow while macOS checks it.
 const START_LIMIT: Duration = Duration::from_secs(180);
 
 const DAY: i64 = 24 * 3600;
 const RETRY: i64 = 3600;
+
+/// When to check next, after a check that ended like this.
+fn next_check(now: i64, r: &Result<(), Fail>) -> i64 {
+    now + match r {
+        Err(Fail::Offline | Fail::RateLimited) => RETRY,
+        // the rest would only cost another download each hour
+        _ => DAY,
+    }
+}
+
+fn is_due(now: i64, due: i64) -> bool {
+    // further away than any delay: the clock was set back
+    now >= due || due - now > DAY
+}
 
 /// A release version, `X.Y.Z` only: a tag with anything more (alpha, beta) is not taken.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -61,6 +79,50 @@ impl fmt::Display for Version {
     }
 }
 
+/// Why a release or file was refused, or does not start. Kept in `state.json`, put into words only
+/// when shown, in the language of the app.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+enum Why {
+    NotStable,
+    NotARelease,
+    /// The release is older than the copy, whose files are damaged.
+    Older,
+    Missing(String),
+    Size(String),
+    NoDigest(String),
+    Digest(String),
+    Redirect,
+    Damaged,
+    OddArchive,
+    Signature(String),
+    NotHardened(String),
+    OtherVersion(String),
+    Exit(String),
+    System(String),
+}
+
+impl Why {
+    fn text(&self) -> String {
+        match self {
+            Why::NotStable => crate::t!("not a stable release", "to nie jest stabilne wydanie"),
+            Why::NotARelease => crate::t!("GitHub's answer is not a release", "odpowiedź GitHuba nie jest wydaniem"),
+            Why::Older => crate::t!("the latest release is older than the installed version, whose files are damaged", "najnowsze wydanie jest starsze niż zainstalowana wersja, której pliki są uszkodzone"),
+            Why::Missing(f) => crate::t!("the release has no {}", "w wydaniu brakuje pliku {}", f),
+            Why::Size(f) => crate::t!("{} has the wrong size", "{} ma zły rozmiar", f),
+            Why::NoDigest(f) => crate::t!("{} has no SHA-256", "{} nie ma sumy SHA-256", f),
+            Why::Digest(f) => crate::t!("{} has the wrong SHA-256", "{} ma złą sumę SHA-256", f),
+            Why::Redirect => crate::t!("the download was redirected to an unsafe address", "pobieranie przekierowano na niebezpieczny adres"),
+            Why::Damaged => crate::t!("the archive is damaged", "archiwum jest uszkodzone"),
+            Why::OddArchive => crate::t!("the archive holds something unexpected", "archiwum zawiera coś nieoczekiwanego"),
+            Why::Signature(f) => crate::t!("{} is not signed by OpenAI", "{} nie ma podpisu OpenAI", f),
+            Why::NotHardened(f) => crate::t!("{} is signed without Apple's hardened runtime", "{} podpisano bez zabezpieczenia hardened runtime firmy Apple", f),
+            Why::OtherVersion(f) => crate::t!("{} is of another version", "{} jest w innej wersji", f),
+            Why::Exit(code) => crate::t!("it stops with code {}", "kończy się kodem {}", code),
+            Why::System(e) => e.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 enum Fail {
     /// No answer, or the download broke off: worth another try later.
@@ -68,10 +130,14 @@ enum Fail {
     /// GitHub allows 60 questions an hour from one address.
     RateLimited,
     /// The release or a file failed a check.
-    Refused(String),
+    Refused(Why),
     /// Installed files that don't run.
-    Start(String),
+    Start(Why),
     Disk(String),
+    /// A check that could not be finished says nothing about the file.
+    Later,
+    /// The last ChatGPT account went away meanwhile, or a Codex of the user's own appeared.
+    Unneeded,
 }
 
 impl Fail {
@@ -79,9 +145,11 @@ impl Fail {
         match self {
             Fail::Offline => crate::t!("GitHub could not be reached. OpenTerm tries again later.", "Nie udało się połączyć z GitHubem. OpenTerm spróbuje ponownie później."),
             Fail::RateLimited => crate::t!("GitHub's hourly limit for this network is used up. OpenTerm tries again later.", "Godzinny limit GitHuba dla tej sieci jest wyczerpany. OpenTerm spróbuje ponownie później."),
-            Fail::Refused(why) => crate::t!("Not installed, a check failed: {}", "Nie zainstalowano, kontrola nie przeszła: {}", why),
-            Fail::Start(why) => crate::t!("The new version does not start: {}", "Nowa wersja się nie uruchamia: {}", why),
+            Fail::Refused(why) => crate::t!("Not installed, a check failed: {}", "Nie zainstalowano, kontrola nie przeszła: {}", why.text()),
+            Fail::Start(why) => crate::t!("The new version does not start: {}", "Nowa wersja się nie uruchamia: {}", why.text()),
+            Fail::Later => crate::t!("The check could not be finished. OpenTerm tries again later.", "Nie udało się dokończyć kontroli. OpenTerm spróbuje ponownie później."),
             Fail::Disk(why) => crate::t!("Could not save Codex: {}", "Nie udało się zapisać Codeksa: {}", why),
+            Fail::Unneeded => crate::t!("Codex is no longer needed", "Codex nie jest już potrzebny"),
         }
     }
 }
@@ -90,14 +158,12 @@ fn disk(e: impl fmt::Display) -> Fail {
     Fail::Disk(e.to_string())
 }
 
-fn refused(why: impl Into<String>) -> Fail {
-    Fail::Refused(why.into())
-}
-
 #[derive(Clone, PartialEq, Debug)]
 enum Phase {
     Idle,
     Checking,
+    /// Another OpenTerm process is at it.
+    Elsewhere,
     /// Percent of all files together.
     Downloading(u8),
     Verifying,
@@ -111,7 +177,22 @@ struct State {
     current: Option<String>,
     previous: Option<String>,
     /// A version that failed, and how: not fetched again until the user asks or a newer one is out.
+    /// One that can't be read (written by a newer OpenTerm) counts as none.
+    #[serde(deserialize_with = "lenient")]
     skip: Option<(String, Fail)>,
+}
+
+fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<(String, Fail)>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
+}
+
+impl State {
+    /// Versions name folders, so anything else in their place makes the whole file unreadable.
+    fn parse(s: &[u8]) -> Option<Self> {
+        let st: State = serde_json::from_slice(s).ok()?;
+        let plain = [&st.current, &st.previous].into_iter().flatten().all(|v| Version::parse(v).is_some());
+        plain.then_some(st)
+    }
 }
 
 #[derive(Deserialize)]
@@ -141,9 +222,9 @@ fn hex(bytes: &[u8]) -> String {
 /// The version of a stable release, or why it is not one.
 fn release_version(rel: &Release) -> Result<Version, Fail> {
     if rel.draft || rel.prerelease {
-        return Err(refused("not a stable release"));
+        return Err(Fail::Refused(Why::NotStable));
     }
-    rel.tag_name.strip_prefix("rust-v").and_then(Version::parse).ok_or_else(|| refused("not a stable release"))
+    rel.tag_name.strip_prefix("rust-v").and_then(Version::parse).ok_or_else(|| Fail::Refused(Why::NotStable))
 }
 
 /// One archive per file in `FILES`, by exact name, with a size and a sha256.
@@ -152,16 +233,16 @@ fn release_assets(rel: &Release) -> Result<Vec<(&'static str, Asset, String)>, F
         .iter()
         .map(|file| {
             let name = format!("{}.tar.gz", entry_name(file));
-            let a = rel.assets.iter().find(|a| a.name == name).ok_or_else(|| refused(format!("the release has no {name}")))?;
+            let a = rel.assets.iter().find(|a| a.name == name).ok_or_else(|| Fail::Refused(Why::Missing(name.clone())))?;
             if a.size == 0 || a.size > MAX_ARCHIVE {
-                return Err(refused(format!("{name} has an unexpected size")));
+                return Err(Fail::Refused(Why::Size(name)));
             }
             let digest = a
                 .digest
                 .as_deref()
                 .and_then(|d| d.strip_prefix("sha256:"))
                 .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
-                .ok_or_else(|| refused(format!("{name} has no sha256")))?;
+                .ok_or_else(|| Fail::Refused(Why::NoDigest(name.clone())))?;
             Ok((*file, a.clone(), digest.to_ascii_lowercase()))
         })
         .collect()
@@ -190,20 +271,22 @@ fn client(https: bool) -> Result<reqwest::Client, String> {
 }
 
 fn net(e: reqwest::Error) -> Fail {
-    if e.is_redirect() { refused("the download was redirected to an unsafe address") } else { Fail::Offline }
+    if e.is_redirect() { Fail::Refused(Why::Redirect) } else { Fail::Offline }
 }
 
 /// Takes the one expected file out of a release archive. Any other entry, path or link refuses the
 /// whole archive.
 fn unpack(archive: &Path, name: &str, to: &Path, max: u64) -> Result<(), Fail> {
-    let odd = |_| refused("the archive is damaged");
+    let odd = |_| Fail::Refused(Why::Damaged);
     let file = std::fs::File::open(archive).map_err(disk)?;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    // nothing in the archive can unpack to more than the one file it should hold
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file).take(max + (1 << 20)));
     let mut found = false;
-    for entry in tar.entries().map_err(odd)? {
+    // raw: long-name headers come as entries and are refused, instead of being read into memory
+    for entry in tar.entries().map_err(odd)?.raw(true) {
         let mut entry = entry.map_err(odd)?;
         if found || entry.header().entry_type() != tar::EntryType::Regular || *entry.path_bytes() != *name.as_bytes() || entry.size() > max {
-            return Err(refused("the archive holds something unexpected"));
+            return Err(Fail::Refused(Why::OddArchive));
         }
         let size = entry.size();
         let mut out = std::fs::File::create_new(to).map_err(disk)?;
@@ -218,7 +301,7 @@ fn unpack(archive: &Path, name: &str, to: &Path, max: u64) -> Result<(), Fail> {
             done += n as u64;
         }
         if done != size {
-            return Err(refused("the archive is damaged"));
+            return Err(Fail::Refused(Why::Damaged));
         }
         #[cfg(unix)]
         {
@@ -228,58 +311,98 @@ fn unpack(archive: &Path, name: &str, to: &Path, max: u64) -> Result<(), Fail> {
         out.sync_all().map_err(disk)?;
         found = true;
     }
-    if found { Ok(()) } else { Err(refused("the archive is empty")) }
+    if found { Ok(()) } else { Err(Fail::Refused(Why::Damaged)) }
+}
+
+/// Runs `codesign` and returns its exit code and what it printed. No answer is `Later`: that says
+/// nothing about the file.
+async fn codesign(program: &str, args: &[&str], file: &Path) -> Result<(i32, String), Fail> {
+    let mut c = tokio::process::Command::new(program);
+    c.args(args).arg(file).stdin(Stdio::null()).kill_on_drop(true);
+    match tokio::time::timeout(START_LIMIT, c.output()).await {
+        Ok(Ok(o)) => Ok((o.status.code().ok_or(Fail::Later)?, String::from_utf8_lossy(&o.stderr).into_owned())),
+        _ => Err(Fail::Later),
+    }
+}
+
+/// Whether the file is signed with the hardened runtime, as Apple requires for notarization. The
+/// requirement language can't ask for it.
+async fn hardened(program: &str, file: &Path) -> Result<bool, Fail> {
+    const RUNTIME: u32 = 0x10000;
+    let (code, text) = codesign(program, &["-d", "-vv"], file).await?;
+    if code != 0 {
+        return Err(Fail::Later);
+    }
+    let flags = text.lines().find(|l| l.starts_with("CodeDirectory ")).and_then(|l| l.split_once(" flags=0x")).map(|(_, f)| f);
+    let hex: String = flags.unwrap_or_default().chars().take_while(char::is_ascii_hexdigit).collect();
+    Ok(u32::from_str_radix(&hex, 16).is_ok_and(|f| f & RUNTIME != 0))
+}
+
+/// Apple's check that the file is whole and was signed by OpenAI's Developer ID as this program.
+/// Whether Apple revoked the certificate since is not asked.
+async fn signed_by_openai(program: &str, file: &Path, identifier: &str) -> Result<(), Fail> {
+    // the binary's own designated requirement: Apple's root, the Developer ID intermediate and
+    // leaf markers, and OpenAI's team
+    let req = format!(
+        "=identifier \"{identifier}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{TEAM}\""
+    );
+    match codesign(program, &["--verify", "--strict", "-R", &req], file).await?.0 {
+        0 => {}
+        // 1: the signature is bad or missing, 3: it is someone else's
+        1 | 3 => return Err(Fail::Refused(Why::Signature(identifier.into()))),
+        _ => return Err(Fail::Later),
+    }
+    if hardened(program, file).await? { Ok(()) } else { Err(Fail::Refused(Why::NotHardened(identifier.into()))) }
 }
 
 type Verify = for<'a> fn(&'a Path, &'a str) -> BoxFuture<'a, Result<(), Fail>>;
 
-/// Apple's check that the file is whole and was signed by OpenAI's Developer ID as this program.
 fn verify_openai<'a>(file: &'a Path, identifier: &'a str) -> BoxFuture<'a, Result<(), Fail>> {
-    Box::pin(async move {
-        // the binary's own designated requirement: Apple's root, the Developer ID intermediate and
-        // leaf markers, and OpenAI's team
-        let req = format!(
-            "=identifier \"{identifier}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
-             and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{TEAM}\""
-        );
-        let mut c = tokio::process::Command::new("/usr/bin/codesign");
-        c.args(["--verify", "--strict", "-R", &req]).arg(file).stdin(Stdio::null()).kill_on_drop(true);
-        match tokio::time::timeout(START_LIMIT, c.output()).await {
-            Ok(Ok(o)) if o.status.success() => Ok(()),
-            _ => Err(refused(format!("{identifier} is not signed by OpenAI"))),
-        }
-    })
+    Box::pin(signed_by_openai(CODESIGN, file, identifier))
+}
+
+/// Whether the helper was built as this version. It has no `--version`, but OpenAI's build puts its
+/// name and version side by side into the signed file. An older helper under a newer tag carries
+/// its own number, and one without any is refused too.
+fn helper_is(file: &Path, version: Version) -> Result<bool, Fail> {
+    let data = std::fs::read(file).map_err(disk)?;
+    let mark = format!("{}{version}", FILES[1]).into_bytes();
+    let more = |b: &u8| b.is_ascii_digit() || matches!(*b, b'.' | b'-' | b'+');
+    Ok(data.windows(mark.len()).enumerate().any(|(i, w)| w == mark && !data.get(i + mark.len()).is_some_and(more)))
 }
 
 enum Start {
     Ok,
     /// It ran and failed, or cannot run.
-    Broken(String),
+    Broken(Why),
     /// No answer in time; a busy Mac is no proof that the file is bad.
     Slow,
 }
 
-/// Runs `codex --version` with throwaway home folders (it writes into `CODEX_HOME`) and compares
-/// the answer: an older file published under a newer tag must not pass as the newer one.
-async fn starts(bin: &Path, version: Version, home: &Path) -> Start {
+/// Starts both programs of a version with throwaway home folders (`codex` writes into `CODEX_HOME`)
+/// and compares the version `codex` tells: an older file published under a newer tag must not pass
+/// as the newer one. The helper only has to run.
+async fn starts(dir: &Path, version: Version, home: &Path, limit: Duration) -> Start {
     if let Err(e) = std::fs::create_dir_all(home) {
-        return Start::Broken(e.to_string());
+        return Start::Broken(Why::System(e.to_string()));
     }
-    let mut c = tokio::process::Command::new(bin);
-    c.arg("--version").env("HOME", home).env("CODEX_HOME", home).current_dir(home).stdin(Stdio::null()).kill_on_drop(true);
-    match tokio::time::timeout(START_LIMIT, c.output()).await {
-        Err(_) => Start::Slow,
-        Ok(Err(e)) => Start::Broken(e.to_string()),
-        Ok(Ok(o)) if !o.status.success() => Start::Broken(o.status.to_string()),
-        Ok(Ok(o)) => {
-            let text = String::from_utf8_lossy(&o.stdout);
-            if text.split_whitespace().last() == Some(version.to_string().as_str()) {
-                Start::Ok
-            } else {
-                Start::Broken(format!("it is not version {version}"))
-            }
+    for (file, arg) in [(FILES[0], "--version"), (FILES[1], "--help")] {
+        let mut c = tokio::process::Command::new(dir.join(file));
+        c.arg(arg).env("HOME", home).env("CODEX_HOME", home).current_dir(home).stdin(Stdio::null()).kill_on_drop(true);
+        let out = match tokio::time::timeout(limit, c.output()).await {
+            Err(_) => return Start::Slow,
+            Ok(Err(e)) => return Start::Broken(Why::System(e.to_string())),
+            Ok(Ok(o)) => o,
+        };
+        if !out.status.success() {
+            return Start::Broken(Why::Exit(out.status.code().map_or_else(|| "signal".into(), |c| c.to_string())));
+        }
+        if file == FILES[0] && String::from_utf8_lossy(&out.stdout).split_whitespace().last() != Some(version.to_string().as_str()) {
+            return Start::Broken(Why::OtherVersion(file.into()));
         }
     }
+    Start::Ok
 }
 
 /// Versions under `root` that some process runs from: agent turns and sign-ins in a terminal tab.
@@ -306,6 +429,14 @@ impl Drop for Work {
 }
 
 type Notify = Box<dyn Fn(&Phase) + Send + Sync>;
+type Wanted = Box<dyn Fn() -> bool + Send + Sync>;
+
+struct Ended {
+    at: Instant,
+    /// The user wanted it, see `ensure`.
+    asked: bool,
+    result: Result<(), Fail>,
+}
 
 struct Installer {
     root: PathBuf,
@@ -315,21 +446,72 @@ struct Installer {
     verify: Verify,
     phase: Mutex<Phase>,
     /// One job at a time; holds how the last one ended, for callers that waited for it.
-    job: tokio::sync::Mutex<Option<(Instant, Result<(), Fail>)>>,
+    job: tokio::sync::Mutex<Option<Ended>>,
     notify: Notify,
+    /// Whether the copy is needed at all; asked before every request and before the move.
+    wanted: Wanted,
+    start_limit: Duration,
 }
 
 impl Installer {
-    fn new(root: PathBuf, notify: Notify) -> Result<Self, String> {
-        Self::with(root, API.into(), DOWNLOADS.into(), true, verify_openai, notify)
+    fn new(root: PathBuf, notify: Notify, wanted: Wanted) -> Result<Self, String> {
+        Self::with(root, API.into(), DOWNLOADS.into(), true, verify_openai, notify, wanted)
     }
 
-    fn with(root: PathBuf, api: String, downloads: String, https: bool, verify: Verify, notify: Notify) -> Result<Self, String> {
-        Ok(Installer { root, api, downloads, client: client(https)?, verify, phase: Mutex::new(Phase::Idle), job: Default::default(), notify })
+    fn with(root: PathBuf, api: String, downloads: String, https: bool, verify: Verify, notify: Notify, wanted: Wanted) -> Result<Self, String> {
+        Ok(Installer { root, api, downloads, client: client(https)?, verify, phase: Mutex::new(Phase::Idle), job: Default::default(), notify, wanted, start_limit: START_LIMIT })
     }
 
+    /// `None` when the file is there but can't be read.
+    fn saved_state(&self) -> Option<State> {
+        match std::fs::read(self.root.join("state.json")) {
+            Ok(s) => State::parse(&s),
+            Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(State::default),
+        }
+    }
+
+    /// The saved state. An unreadable one is made up from the two newest whole versions, so they stay
+    /// in use and nothing older replaces them.
     fn state(&self) -> State {
-        std::fs::read(self.root.join("state.json")).ok().and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default()
+        self.saved_state().unwrap_or_else(|| {
+            let mut v: Vec<Version> = self.versions().into_iter().map(|(v, _)| v).filter(|v| self.complete(Some(&v.to_string())).is_some()).collect();
+            v.sort();
+            State { current: v.pop().map(|v| v.to_string()), previous: v.pop().map(|v| v.to_string()), skip: None }
+        })
+    }
+
+    /// The version folders there are.
+    fn versions(&self) -> Vec<(Version, PathBuf)> {
+        let Ok(dirs) = std::fs::read_dir(&self.root) else { return vec![] };
+        dirs.filter_map(|e| e.ok()).filter_map(|e| Some((Version::parse(e.file_name().to_str()?)?, e.path()))).collect()
+    }
+
+    /// Takes the folder for this process, or `None` while another OpenTerm has it. The system lets go
+    /// of it when the file closes, so also when the app quits or crashes.
+    fn try_lock(&self) -> Result<Option<std::fs::File>, Fail> {
+        let mut name = self.root.file_name().unwrap_or_default().to_os_string();
+        name.push(".lock");
+        let path = self.root.with_file_name(name);
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).map_err(disk)?;
+        }
+        let f = std::fs::File::options().create(true).append(true).open(path).map_err(disk)?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(f)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(disk(e)),
+        }
+    }
+
+    /// Waits until no other OpenTerm works on the folder.
+    async fn lock(&self) -> Result<std::fs::File, Fail> {
+        loop {
+            if let Some(f) = self.try_lock()? {
+                return Ok(f);
+            }
+            self.set(Phase::Elsewhere);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     fn save(&self, st: &State) -> Result<(), Fail> {
@@ -367,12 +549,12 @@ impl Installer {
         self.complete(st.current.as_ref()).or_else(|| self.complete(st.previous.as_ref()))
     }
 
-    fn program(&self, v: Version) -> PathBuf {
-        self.root.join(v.to_string()).join(FILES[0])
+    fn folder(&self, v: Version) -> PathBuf {
+        self.root.join(v.to_string())
     }
 
     fn binary(&self) -> Option<PathBuf> {
-        self.version().map(|v| self.program(v))
+        self.version().map(|v| self.folder(v).join(FILES[0]))
     }
 
     /// An older version that something still runs on, after an update.
@@ -383,21 +565,35 @@ impl Installer {
 
     /// Installs the latest release unless it is already here. Callers that come while one is under
     /// way wait for it and get its result. `asked`: the user wants it, so a version that failed
-    /// before is tried again.
+    /// before is tried again; the failure of a job that nobody asked for doesn't count for them.
     async fn ensure(&self, asked: bool) -> Result<(), Fail> {
         let since = Instant::now();
         let mut job = self.job.lock().await;
-        if let Some((done, r)) = &*job {
-            if *done >= since {
-                return r.clone();
+        if let Some(e) = &*job {
+            if e.at >= since && (e.result.is_ok() || e.asked || !asked) {
+                return e.result.clone();
             }
         }
-        self.set(Phase::Checking);
-        let r = self.update(asked).await;
-        self.tidy();
-        self.set(match &r { Ok(()) => Phase::Idle, Err(f) => Phase::Failed(f.clone()) });
-        *job = Some((Instant::now(), r.clone()));
-        r
+        if !(self.wanted)() {
+            return Ok(());
+        }
+        let result = match self.lock().await {
+            Ok(_lock) => {
+                self.set(Phase::Checking);
+                let r = self.update(asked).await;
+                self.tidy();
+                if r == Err(Fail::Unneeded) { Ok(()) } else { r }
+            }
+            Err(f) => Err(f),
+        };
+        self.set(match &result { Ok(()) => Phase::Idle, Err(f) => Phase::Failed(f.clone()) });
+        *job = Some(Ended { at: Instant::now(), asked, result: result.clone() });
+        result
+    }
+
+    /// Ends a job that nobody needs any more.
+    fn still_wanted(&self) -> Result<(), Fail> {
+        if (self.wanted)() { Ok(()) } else { Err(Fail::Unneeded) }
     }
 
     async fn update(&self, asked: bool) -> Result<(), Fail> {
@@ -406,7 +602,8 @@ impl Installer {
         let mut st = self.state();
         if let Some(cur) = st.current.as_deref().and_then(Version::parse) {
             if version < cur || (version == cur && self.complete(st.current.as_ref()).is_some()) {
-                return Ok(());
+                // a damaged copy that this release may not replace
+                return self.version().map(|_| ()).ok_or(Fail::Refused(Why::Older));
             }
         }
         if let Some((_, fail)) = st.skip.as_ref().filter(|(v, _)| !asked && *v == version.to_string()) {
@@ -441,10 +638,10 @@ impl Installer {
         while let Some(c) = chunks.next().await {
             body.extend_from_slice(&c.map_err(net)?);
             if body.len() > MAX_JSON {
-                return Err(refused("GitHub's answer is too long"));
+                return Err(Fail::Refused(Why::NotARelease));
             }
         }
-        serde_json::from_slice(&body).map_err(|_| refused("GitHub's answer is not a release"))
+        serde_json::from_slice(&body).map_err(|_| Fail::Refused(Why::NotARelease))
     }
 
     fn work(&self) -> Result<Work, Fail> {
@@ -463,6 +660,7 @@ impl Installer {
         self.set(Phase::Downloading(0));
         let all = async {
             for (file, asset, digest) in assets {
+                self.still_wanted()?;
                 let archive = work.0.join(&asset.name);
                 let url = format!("{}/rust-v{version}/{}", self.downloads, asset.name);
                 self.download(&url, asset, digest, &archive, &mut done, total).await?;
@@ -481,16 +679,21 @@ impl Installer {
         for (file, ..) in assets {
             (self.verify)(&ready.join(file), file).await?;
         }
-        match starts(&ready.join(FILES[0]), version, &work.0.join("home")).await {
+        let helper = ready.join(FILES[1]);
+        if !tokio::task::spawn_blocking(move || helper_is(&helper, version)).await.map_err(disk)?? {
+            return Err(Fail::Refused(Why::OtherVersion(FILES[1].into())));
+        }
+        match starts(&ready, version, &work.0.join("home"), self.start_limit).await {
             Start::Ok => {}
             Start::Broken(why) => return Err(Fail::Start(why)),
-            Start::Slow => return Err(Fail::Start("no answer in time".into())),
+            Start::Slow => return Err(Fail::Later),
         }
+        self.still_wanted()?;
         let place = self.root.join(version.to_string());
         if place.exists() {
             // left from a version that stopped working or lost a file
             if in_use(&self.root).is_none_or(|u| u.contains(&version)) {
-                return Err(disk("this version is in use"));
+                return Err(Fail::Later);
             }
             std::fs::remove_dir_all(&place).map_err(disk)?;
         }
@@ -518,24 +721,20 @@ impl Installer {
             self.set(Phase::Downloading((*done * 100 / total.max(1)) as u8));
         }
         if size != asset.size {
-            return Err(refused(format!("{} has the wrong size", asset.name)));
+            return Err(Fail::Refused(Why::Size(asset.name.clone())));
         }
         if hex(&sha.finalize()) != digest {
-            return Err(refused(format!("{} has the wrong sha256", asset.name)));
+            return Err(Fail::Refused(Why::Digest(asset.name.clone())));
         }
         Ok(())
     }
 
-    /// Deletes versions that are neither current nor previous, unless something runs on them.
+    /// Deletes versions that are neither current nor previous, unless something runs on them. An
+    /// unreadable state file says nothing about what is old.
     fn tidy(&self) {
-        let st = self.state();
+        let Some(st) = self.saved_state() else { return };
         let keep: Vec<Version> = [&st.current, &st.previous].into_iter().flatten().filter_map(|v| Version::parse(v)).collect();
-        let Ok(dirs) = std::fs::read_dir(&self.root) else { return };
-        let old: Vec<(Version, PathBuf)> = dirs
-            .filter_map(|e| e.ok())
-            .filter_map(|e| Some((Version::parse(e.file_name().to_str()?)?, e.path())))
-            .filter(|(v, _)| !keep.contains(v))
-            .collect();
+        let old: Vec<(Version, PathBuf)> = self.versions().into_iter().filter(|(v, _)| !keep.contains(v)).collect();
         if old.is_empty() {
             return;
         }
@@ -546,18 +745,22 @@ impl Installer {
     }
 
     /// At app start: removes what a quit in the middle left, and goes back to the previous version
-    /// when the current one no longer starts.
+    /// when the current one no longer starts. Left to the other OpenTerm when one is at work.
     async fn start(&self) {
         let _job = self.job.lock().await;
+        if !self.root.exists() {
+            return;
+        }
+        let Ok(Some(_lock)) = self.try_lock() else { return };
         let _ = std::fs::remove_dir_all(self.root.join(".tmp"));
         self.tidy();
         let mut st = self.state();
         let Some(cur) = self.complete(st.current.as_ref()) else { return };
         let Ok(work) = self.work() else { return };
-        let Start::Broken(why) = starts(&self.program(cur), cur, &work.0).await else { return };
+        let Start::Broken(why) = starts(&self.folder(cur), cur, &work.0, self.start_limit).await else { return };
         let previous = self.complete(st.previous.as_ref());
         let back = match previous {
-            Some(p) => matches!(starts(&self.program(p), p, &work.0).await, Start::Ok).then(|| p.to_string()),
+            Some(p) => matches!(starts(&self.folder(p), p, &work.0, self.start_limit).await, Start::Ok).then(|| p.to_string()),
             None => None,
         };
         // with nothing to go back to, the same version may be fetched afresh
@@ -565,14 +768,16 @@ impl Installer {
         let _ = self.save(&st);
     }
 
-    /// Deletes the whole copy; refused while something runs on it.
-    async fn remove(&self) -> Result<(), Fail> {
+    /// Deletes the whole copy; refused while something runs on it or another OpenTerm works on it.
+    async fn remove(&self) -> Result<(), String> {
+        let busy = || crate::t!("Codex is in use. Try again when its turns and sign-ins have ended.", "Codex jest w użyciu. Spróbuj ponownie, gdy skończą się jego tury i logowania.");
         let mut job = self.job.lock().await;
+        let _lock = self.try_lock().map_err(|f| f.text())?.ok_or_else(busy)?;
         if in_use(&self.root).is_none_or(|u| !u.is_empty()) {
-            return Err(disk(crate::i18n::tr("it is in use", "jest w użyciu")));
+            return Err(busy());
         }
         if self.root.exists() {
-            std::fs::remove_dir_all(&self.root).map_err(disk)?;
+            std::fs::remove_dir_all(&self.root).map_err(|e| crate::t!("Could not remove Codex: {}", "Nie udało się usunąć Codeksa: {}", e))?;
         }
         *job = None;
         self.set(Phase::Idle);
@@ -604,16 +809,6 @@ impl Shared {
     }
 }
 
-/// OpenTerm downloads and updates its copy only for a saved Codex provider, and only when the user
-/// has no Codex of their own.
-fn wanted(provider: bool, own: bool) -> bool {
-    provider && !own
-}
-
-fn wanted_now(app: &AppHandle) -> bool {
-    wanted(crate::providers::has_codex(app), crate::providers::own_codex().is_some())
-}
-
 /// The `codex` of OpenTerm's own copy, when it is installed.
 pub fn binary() -> Option<PathBuf> {
     SHARED.get()?.installer.binary()
@@ -631,17 +826,17 @@ pub fn args(bin: &Path) -> &'static [&'static str] {
     if ours { &["-c", "check_for_update_on_startup=false"] } else { &[] }
 }
 
-/// Checks at start and then once a day; a failed check is mostly repeated after an hour.
+/// Checks at start and then once a day, or an hour later when GitHub did not answer.
 pub fn init(app: &AppHandle) {
     if !SUPPORTED {
         return;
     }
     let Ok(data) = app.path().app_data_dir() else { return };
-    let events = app.clone();
+    let (events, owner) = (app.clone(), app.clone());
     let notify = Box::new(move |p: &Phase| {
         let _ = events.emit("codex-install", PhaseView::from(p));
     });
-    let Ok(installer) = Installer::new(data.join("cli").join("codex"), notify) else { return };
+    let Ok(installer) = Installer::new(data.join("cli").join("codex"), notify, Box::new(move || crate::providers::codex_wanted(&owner))) else { return };
     let shared = Arc::new(Shared { installer, checked: Mutex::new(None) });
     if SHARED.set(shared.clone()).is_err() {
         return;
@@ -651,13 +846,9 @@ pub fn init(app: &AppHandle) {
         shared.installer.start().await;
         let mut due = 0;
         loop {
-            if now() >= due && wanted_now(&app) {
-                due = now()
-                    + match shared.ensure(false).await {
-                        // a full disk would only cost another download
-                        Ok(()) | Err(Fail::Disk(_)) => DAY,
-                        Err(_) => RETRY,
-                    };
+            if is_due(now(), due) && crate::providers::codex_wanted(&app) {
+                let r = shared.ensure(false).await;
+                due = next_check(now(), &r);
             }
             // short steps of wall-clock time: a sleeping Mac stops long timers
             tokio::time::sleep(Duration::from_secs(300)).await;
@@ -670,6 +861,7 @@ pub fn init(app: &AppHandle) {
 enum PhaseView {
     Idle,
     Checking,
+    Elsewhere,
     Downloading { percent: u8 },
     Verifying,
     Failed { error: String },
@@ -680,6 +872,7 @@ impl From<&Phase> for PhaseView {
         match p {
             Phase::Idle => PhaseView::Idle,
             Phase::Checking => PhaseView::Checking,
+            Phase::Elsewhere => PhaseView::Elsewhere,
             Phase::Downloading(percent) => PhaseView::Downloading { percent: *percent },
             Phase::Verifying => PhaseView::Verifying,
             Phase::Failed(f) => PhaseView::Failed { error: f.text() },
@@ -718,30 +911,32 @@ pub async fn codex_install_status() -> Status {
     }
 }
 
-/// Installs or updates now and returns when it is done: the sign-in step of a new account,
-/// "Check now" and "Try again".
+/// Installs or updates now and returns when it is done: "Check now", "Try again" and, with
+/// `sign_in`, the sign-in step of an account, which only needs some Codex to be there.
 #[tauri::command]
-pub async fn codex_install_run(app: AppHandle) -> Result<(), String> {
-    let s = SHARED.get().cloned().ok_or("not available on this system")?;
-    if !wanted_now(&app) {
+pub async fn codex_install_run(sign_in: Option<bool>) -> Result<(), String> {
+    if sign_in == Some(true) && (binary().is_some() || crate::providers::own_codex().is_some()) {
         return Ok(());
     }
+    let s = SHARED.get().cloned().ok_or_else(|| crate::t!("OpenTerm can't install Codex on this system", "OpenTerm nie może zainstalować Codeksa w tym systemie"))?;
     s.ensure(true).await.map_err(|f| f.text())
 }
 
 /// Deletes OpenTerm's copy once no Codex account is left.
 #[tauri::command]
 pub async fn codex_install_remove(app: AppHandle) -> Result<(), String> {
-    let s = SHARED.get().cloned().ok_or("not available on this system")?;
+    let s = SHARED.get().cloned().ok_or_else(|| crate::t!("OpenTerm has no Codex of its own", "OpenTerm nie ma własnego Codeksa"))?;
     if crate::providers::has_codex(&app) {
         return Err(crate::i18n::tr("A ChatGPT account still uses it", "Konto ChatGPT nadal z niej korzysta").into());
     }
-    s.installer.remove().await.map_err(|f| f.text())
+    s.installer.remove().await
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    fn odd_why() -> Why { Why::OddArchive }
+    fn odd_archive() -> Fail { Fail::Refused(odd_why()) }
     use serde_json::{json, Value};
     use std::collections::HashMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -807,7 +1002,8 @@ mod tests {
             let mut assets = vec![];
             for f in FILES {
                 let name = format!("{}.tar.gz", entry_name(f));
-                let data = archive(&[(&entry_name(f), script.as_bytes())]);
+                // the helper is known by the version OpenAI builds into it
+                let data = archive(&[(&entry_name(f), format!("{script}\n# codex-code-mode-host{v}\n").as_bytes())]);
                 assets.push(json!({ "name": name, "size": data.len(), "digest": format!("sha256:{}", hex(&Sha256::digest(&data))) }));
                 self.set(&file_path(v, f), Reply::Body(data));
             }
@@ -817,7 +1013,15 @@ mod tests {
         }
         fn latest(&self, rel: &Value) { self.set("/latest", Reply::Body(rel.to_string().into_bytes())); }
         fn installer(&self, dir: &Temp) -> Installer {
-            Installer::with(dir.0.clone(), format!("{}/latest", self.base), format!("{}/dl", self.base), false, |_, _| Box::pin(async { Ok(()) }), Box::new(|_| {})).unwrap()
+            Installer::with(dir.0.clone(), format!("{}/latest", self.base), format!("{}/dl", self.base), false, |_, _| Box::pin(async { Ok(()) }), Box::new(|_| {}), Box::new(|| true)).unwrap()
+        }
+        /// Serves this as one file of a version and puts its size and digest into the release.
+        fn swap(&self, rel: &mut Value, v: &str, n: usize, script: &str) {
+            let data = archive(&[(&entry_name(FILES[n]), script.as_bytes())]);
+            rel["assets"][n]["size"] = json!(data.len());
+            rel["assets"][n]["digest"] = json!(format!("sha256:{}", hex(&Sha256::digest(&data))));
+            self.set(&file_path(v, FILES[n]), Reply::Body(data));
+            self.latest(rel);
         }
     }
 
@@ -837,7 +1041,12 @@ mod tests {
             v
         }
     }
-    impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("lock"));
+        }
+    }
 
     /// A tar.gz whose entry names go in as they are, odd ones too.
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -867,13 +1076,6 @@ mod tests {
         for bad in ["1.2", "1.2.3-alpha.1", "1.2.3.4", "../1.2.3", "+1.2.3", "", "1..3", "01.2.3"] {
             assert!(Version::parse(bad).is_none(), "{bad}");
         }
-    }
-
-    #[test]
-    fn only_wanted_with_a_provider_and_no_own_copy() {
-        assert!(wanted(true, false));
-        assert!(!wanted(false, false), "no Codex provider: no request");
-        assert!(!wanted(true, true), "the user's own Codex is used");
     }
 
     #[tokio::test]
@@ -1047,13 +1249,6 @@ mod tests {
         s.installer(&d).start().await;
         assert_eq!(d.names(), ["1.0.0", "state.json"]);
         assert_eq!(s.installer(&d).binary().unwrap(), d.0.join("1.0.0/codex"));
-        // a broken state file is the same as none
-        std::fs::write(d.0.join("state.json"), "{\"current\":\"../../x\"").unwrap();
-        assert_eq!(i.binary(), None);
-        std::fs::write(d.0.join("state.json"), "{\"current\":\"../../x\"}").unwrap();
-        assert_eq!(i.binary(), None);
-        i.ensure(false).await.unwrap();
-        assert_eq!(i.binary().unwrap(), d.0.join("1.0.0/codex"));
     }
 
     #[tokio::test]
@@ -1155,7 +1350,7 @@ mod tests {
     async fn only_openais_signature_passes() {
         let (s, d) = (Server::start().await, Temp::new());
         // the checks as the app runs them, on a release with the right digest and no signature
-        let i = Installer::with(d.0.clone(), format!("{}/latest", s.base), format!("{}/dl", s.base), false, verify_openai, Box::new(|_| {})).unwrap();
+        let i = Installer::with(d.0.clone(), format!("{}/latest", s.base), format!("{}/dl", s.base), false, verify_openai, Box::new(|_| {}), Box::new(|| true)).unwrap();
         s.publish("1.0.0", &hello("1.0.0"));
         assert!(matches!(i.ensure(true).await, Err(Fail::Refused(_))));
         assert_eq!((i.binary(), d.names()), (None, vec!["state.json".to_string()]));
@@ -1170,6 +1365,224 @@ mod tests {
         assert!(verify_openai(&f, "codex").await.is_err());
     }
 
+    #[tokio::test]
+    async fn an_unreadable_state_deletes_nothing() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let i = s.installer(&d);
+        for v in ["1.0.0", "1.0.1"] {
+            s.publish(v, &hello(v));
+            i.ensure(false).await.unwrap();
+        }
+        for broken in ["{\"current\":\"1.0.1\"", "{\"current\":\"../../x\"}", "{\"current\":7}"] {
+            std::fs::write(d.0.join("state.json"), broken).unwrap();
+            let i = s.installer(&d);
+            i.start().await;
+            assert_eq!(d.names(), ["1.0.0", "1.0.1", "state.json"], "{broken}");
+            // the newest one there is used, and stays the floor
+            assert_eq!(i.binary(), Some(d.0.join("1.0.1/codex")), "{broken}");
+            s.publish("1.0.0", &hello("1.0.0"));
+            let n = s.hits("/dl/");
+            i.ensure(true).await.unwrap();
+            assert_eq!(s.hits("/dl/"), n, "{broken}");
+        }
+        // a failure kind that a newer OpenTerm added costs only that field
+        std::fs::write(d.0.join("state.json"), "{\"current\":\"1.0.0\",\"previous\":\"1.0.1\",\"skip\":[\"1.0.2\",{\"Novel\":1}]}").unwrap();
+        assert_eq!(i.state(), State { current: Some("1.0.0".into()), previous: Some("1.0.1".into()), skip: None });
+    }
+
+    /// Not a test of its own: the second process of `two_processes_install_once`.
+    #[tokio::test]
+    #[ignore = "started by two_processes_install_once"]
+    async fn second_process() {
+        let Ok(arg) = std::env::var("OPENTERM_TEST_SECOND") else { return };
+        let (base, root) = arg.split_once(' ').unwrap();
+        let seen: Arc<Mutex<Vec<Phase>>> = Arc::default();
+        let log = seen.clone();
+        let i = Installer::with(root.into(), format!("{base}/latest"), format!("{base}/dl"), false, |_, _| Box::pin(async { Ok(()) }), Box::new(move |p| log.lock().unwrap().push(p.clone())), Box::new(|| true)).unwrap();
+        i.start().await;
+        i.ensure(false).await.unwrap();
+        assert_eq!(i.binary().unwrap(), Path::new(root).join("1.0.0/codex"));
+        assert!(seen.lock().unwrap().contains(&Phase::Elsewhere));
+    }
+
+    #[tokio::test]
+    async fn two_processes_install_once() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let root = d.0.join("codex");
+        s.publish("1.0.0", &hello("1.0.0"));
+        let path = file_path("1.0.0", FILES[1]);
+        let Some(Reply::Body(data)) = s.routes.lock().unwrap().get(&path).cloned() else { panic!() };
+        s.set(&path, Reply::Slow(data, 2500));
+        let i = Installer { root: root.clone(), ..s.installer(&d) };
+        let second = async {
+            // the first one is in the middle of its download
+            while s.hits(&path) == 0 { tokio::time::sleep(Duration::from_millis(20)).await; }
+            assert!(Installer { root: root.clone(), ..s.installer(&d) }.remove().await.is_err(), "not removed under the other one");
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "codex_install::tests::second_process", "--ignored", "--nocapture"])
+                .env("OPENTERM_TEST_SECOND", format!("{} {}", s.base, root.display()))
+                .output().await.unwrap()
+        };
+        let (a, b) = tokio::join!(i.ensure(false), second);
+        assert_eq!(a, Ok(()));
+        assert!(b.status.success(), "{}{}", String::from_utf8_lossy(&b.stdout), String::from_utf8_lossy(&b.stderr));
+        assert_eq!(s.hits("/dl/"), 2, "downloaded once");
+        assert!(i.binary().is_some());
+    }
+
+    #[test]
+    fn a_small_archive_cannot_grow_in_memory() {
+        fn peak() -> u64 {
+            let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+            u.ru_maxrss as u64 // bytes on macOS
+        }
+        let d = Temp::new();
+        let (tgz, name) = (d.0.join("a.tgz"), entry_name("codex"));
+        for kind in [tar::EntryType::GNULongName, tar::EntryType::GNULongLink, tar::EntryType::XHeader, tar::EntryType::Regular] {
+            const SIZE: u64 = 120 << 20;
+            let mut b = tar::Builder::new(flate2::write::GzEncoder::new(std::fs::File::create(&tgz).unwrap(), flate2::Compression::fast()));
+            let mut h = tar::Header::new_gnu();
+            h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            h.set_entry_type(kind);
+            h.set_size(SIZE);
+            h.set_cksum();
+            b.append(&h, std::io::repeat(b'a').take(SIZE)).unwrap();
+            b.into_inner().unwrap().finish().unwrap();
+            assert!(tgz.metadata().unwrap().len() < 4 << 20);
+            let before = peak();
+            let r = unpack(&tgz, &name, &d.0.join("out"), 1000);
+            assert!(peak() - before < 40 << 20, "{kind:?} took {} MB", (peak() - before) >> 20);
+            assert_eq!(r, Err(odd_archive()), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_helper_must_be_of_the_same_version_and_start() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let i = s.installer(&d);
+        let mut rel = s.publish("1.0.1", &hello("1.0.1"));
+        for (what, script) in [
+            ("older", "#!/bin/sh\n# codex-code-mode-host1.0.0\n"),
+            ("longer", "#!/bin/sh\n# codex-code-mode-host1.0.10\n"),
+            ("pre-release", "#!/bin/sh\n# codex-code-mode-host1.0.1-alpha.2\n"),
+            ("unnamed", "#!/bin/sh\n# 1.0.1\n"),
+        ] {
+            s.swap(&mut rel, "1.0.1", 1, script);
+            assert!(matches!(i.ensure(true).await, Err(Fail::Refused(_))), "{what}");
+        }
+        s.swap(&mut rel, "1.0.1", 1, "#!/bin/sh\n# codex-code-mode-host1.0.1\nexit 4\n");
+        assert!(matches!(i.ensure(true).await, Err(Fail::Start(_))));
+        assert_eq!(i.binary(), None);
+        s.swap(&mut rel, "1.0.1", 1, "#!/bin/sh\n# codex-code-mode-host1.0.1\n");
+        i.ensure(true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_check_without_an_answer_is_not_held_against_the_version() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let mut i = s.installer(&d);
+        i.start_limit = Duration::from_millis(300);
+        s.publish("1.0.0", "#!/bin/sh\nexec /bin/sleep 5\n");
+        assert_eq!(i.ensure(false).await, Err(Fail::Later));
+        assert_eq!(i.state().skip, None);
+        assert_eq!(signed_by_openai("/nowhere/codesign", Path::new("/bin/ls"), "codex").await, Err(Fail::Later));
+        // killed before it could say anything
+        let killed = d.0.join("killed");
+        std::fs::write(&killed, "#!/bin/sh\nkill -9 $$\n").unwrap();
+        std::fs::set_permissions(&killed, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(signed_by_openai(killed.to_str().unwrap(), Path::new("/bin/ls"), "codex").await, Err(Fail::Later));
+    }
+
+    #[tokio::test]
+    async fn a_users_try_is_more_than_the_automatic_one_it_joins() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let i = s.installer(&d);
+        s.publish("1.0.0", "#!/bin/sh\nexit 1\n");
+        assert!(i.ensure(false).await.is_err());
+        s.publish("1.0.0", &hello("1.0.0"));
+        let Some(Reply::Body(rel)) = s.routes.lock().unwrap().get("/latest").cloned() else { panic!() };
+        s.set("/latest", Reply::Slow(rel, 150));
+        let (auto, asked) = tokio::join!(i.ensure(false), i.ensure(true));
+        assert!(auto.is_err());
+        asked.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_damaged_copy_with_only_an_older_release_is_a_failure() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let i = s.installer(&d);
+        s.publish("1.0.1", &hello("1.0.1"));
+        i.ensure(false).await.unwrap();
+        std::fs::remove_file(d.0.join("1.0.1/codex")).unwrap();
+        s.publish("1.0.0", &hello("1.0.0"));
+        assert!(matches!(i.ensure(true).await, Err(Fail::Refused(_))));
+        assert_eq!(i.binary(), None);
+    }
+
+    #[test]
+    fn checks_come_daily_and_survive_a_clock_change() {
+        let refused = || Fail::Refused(odd_why());
+        for r in [Ok(()), Err(refused()), Err(Fail::Later), Err(disk("full"))] { assert_eq!(next_check(1000, &r), 1000 + DAY, "{r:?}"); }
+        for f in [Fail::Offline, Fail::RateLimited] { assert_eq!(next_check(1000, &Err(f)), 1000 + RETRY); }
+        assert!(is_due(DAY, DAY) && !is_due(DAY - 1, DAY));
+        assert!(is_due(1000, 1000 + 30 * DAY), "the clock was set back");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_without_a_provider_or_with_an_own_codex() {
+        let (s, d) = (Server::start().await, Temp::new());
+        s.publish("1.0.0", &hello("1.0.0"));
+        let (store, dirs) = (d.0.join("providers.json"), vec![d.0.join("bin")]);
+        let wanted = { let (store, dirs) = (store.clone(), dirs.clone()); move || crate::providers::codex_wanted_in(&store, &dirs) };
+        let mut i = s.installer(&d);
+        i.root = d.0.join("cli");
+        i.wanted = Box::new(wanted);
+        let account = |kind: &str| std::fs::write(&store, json!({ "accounts": [{ "id": "a", "name": "A", "kind": kind }] }).to_string()).unwrap();
+        for asked in [false, true] {
+            i.ensure(asked).await.unwrap();
+            account("claude");
+            i.ensure(asked).await.unwrap();
+            account("codex");
+            std::fs::create_dir_all(&dirs[0]).unwrap();
+            std::fs::write(dirs[0].join("codex"), "own").unwrap();
+            i.ensure(asked).await.unwrap();
+            std::fs::remove_file(dirs[0].join("codex")).unwrap();
+            std::fs::remove_file(&store).unwrap();
+        }
+        assert_eq!(s.log.lock().unwrap().len(), 0);
+        account("codex");
+        i.ensure(false).await.unwrap();
+        assert!(i.binary().is_some());
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_account_stops_the_download() {
+        let (s, d) = (Server::start().await, Temp::new());
+        let mut i = s.installer(&d);
+        s.publish("1.0.0", &hello("1.0.0"));
+        let log = s.log.clone();
+        let first = file_path("1.0.0", FILES[0]);
+        // the account goes away while the first file is on its way
+        i.wanted = Box::new(move || !log.lock().unwrap().iter().any(|r| r.contains(&first)));
+        i.ensure(true).await.unwrap();
+        assert_eq!((s.hits("/dl/"), i.binary()), (1, None));
+        assert!(matches!(i.phase(), Phase::Idle));
+        assert!(!d.0.join(".tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn the_hardened_runtime_is_told_from_the_signature() {
+        let d = Temp::new();
+        let f = d.0.join("codex");
+        std::fs::copy("/bin/ls", &f).unwrap();
+        for (extra, on) in [(&["-s", "-"][..], false), (&["-s", "-", "-o", "runtime"][..], true)] {
+            assert!(std::process::Command::new(CODESIGN).arg("--force").args(extra).arg(&f).output().unwrap().status.success());
+            assert_eq!(hardened(CODESIGN, &f).await, Ok(on));
+        }
+        assert!(hardened("/nowhere/codesign", &f).await.is_err());
+    }
+
     /// The real download from OpenAI into a temp folder:
     /// `cargo test --lib codex_install::tests::real_release -- --ignored --nocapture`
     #[tokio::test]
@@ -1178,7 +1591,7 @@ mod tests {
         let d = Temp::new();
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let log = seen.clone();
-        let i = Installer::new(d.0.clone(), Box::new(move |p| log.lock().unwrap().push(format!("{p:?}")))).unwrap();
+        let i = Installer::new(d.0.clone(), Box::new(move |p| log.lock().unwrap().push(format!("{p:?}"))), Box::new(|| true)).unwrap();
         let t = Instant::now();
         i.ensure(false).await.unwrap();
         let bin = i.binary().unwrap();
@@ -1188,6 +1601,10 @@ mod tests {
             verify_openai(&p, f).await.unwrap();
             println!("{f}: {} bytes, signature ok", p.metadata().unwrap().len());
         }
+        // the helper is this version and no other
+        let v = i.version().unwrap();
+        assert_eq!(helper_is(&bin.with_file_name(FILES[1]), v), Ok(true));
+        assert_eq!(helper_is(&bin.with_file_name(FILES[1]), Version([v.0[0], v.0[1], v.0[2] + 1])), Ok(false));
         // each file passes only as itself
         assert!(verify_openai(&bin, FILES[1]).await.is_err());
         // one changed byte breaks the signature

@@ -103,7 +103,7 @@ Existing files are not moved when you pick another folder.
 - **Each agent has an access level** that maps to the CLI's own permission modes.
 - **The MCP server is off by default.** When on, it listens on `127.0.0.1` only and requires a bearer token.
 - **Update checks** read `latest.json` from GitHub and listen to the public [ntfy.sh](https://ntfy.sh) topic `openterm-releases`. A message there only triggers a check: every update must pass the signature check before it installs.
-- **Codex downloads** come from OpenAI's GitHub releases over HTTPS, only while a ChatGPT account is saved and no Codex of your own is found. A file installs only with the right SHA-256 and OpenAI's Apple signature, and never over a newer version. The requests carry nothing about you.
+- **Codex downloads** come from OpenAI's GitHub releases over HTTPS, only while a ChatGPT account is saved and no Codex of your own is found. A file installs only with the right SHA-256, OpenAI's Apple signature and the version of its release, and never over a newer version. The requests carry nothing about you.
 - **Where data lives**: app data in `~/Library/Application Support/app.openterm.terminal`, agent work in the agents folder above.
 
 ## Install

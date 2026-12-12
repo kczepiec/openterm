@@ -95,6 +95,12 @@ struct Store {
     ask_always: Option<Vec<String>>,
 }
 
+impl Store {
+    fn has_codex(&self) -> bool {
+        self.accounts.iter().any(|e| e.kind == Kind::Codex)
+    }
+}
+
 #[derive(Serialize, Default)]
 pub struct AuthStatus {
     logged_in: bool,
@@ -154,7 +160,11 @@ fn parse_store(s: &str) -> Store {
 }
 
 fn load(app: &AppHandle) -> Store {
-    store_path(app).ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| parse_store(&s)).unwrap_or_default()
+    store_path(app).map(|p| load_from(&p)).unwrap_or_default()
+}
+
+fn load_from(p: &Path) -> Store {
+    std::fs::read_to_string(p).map(|s| parse_store(&s)).unwrap_or_default()
 }
 
 fn save(app: &AppHandle, st: &Store) -> Result<(), String> {
@@ -168,6 +178,14 @@ fn save(app: &AppHandle, st: &Store) -> Result<(), String> {
 
 /// A CLI the user installed. GUI apps get a minimal PATH, so look in the usual install places too.
 fn own_bin(kind: Kind) -> Option<PathBuf> {
+    bin_in(kind, &cli_dirs())
+}
+
+fn bin_in(kind: Kind, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().map(|d| d.join(kind.bin())).find(|p| p.is_file())
+}
+
+fn cli_dirs() -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     let mut dirs: Vec<PathBuf> =
         std::env::var("PATH").unwrap_or_default().split(':').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
@@ -179,7 +197,7 @@ fn own_bin(kind: Kind) -> Option<PathBuf> {
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
     ]);
-    dirs.into_iter().map(|d| d.join(kind.bin())).find(|p| p.is_file())
+    dirs
 }
 
 /// The user's own CLI, else the Codex that OpenTerm installed.
@@ -193,7 +211,17 @@ pub(crate) fn own_codex() -> Option<PathBuf> {
 
 /// Whether a ChatGPT (Codex) account is saved.
 pub(crate) fn has_codex(app: &AppHandle) -> bool {
-    load(app).accounts.iter().any(|e| e.kind == Kind::Codex)
+    load(app).has_codex()
+}
+
+/// Whether OpenTerm should keep a Codex of its own: for a saved ChatGPT account, and only when the
+/// user has no Codex themselves.
+pub(crate) fn codex_wanted(app: &AppHandle) -> bool {
+    store_path(app).is_ok_and(|p| codex_wanted_in(&p, &cli_dirs()))
+}
+
+pub(crate) fn codex_wanted_in(store: &Path, dirs: &[PathBuf]) -> bool {
+    load_from(store).has_codex() && bin_in(Kind::Codex, dirs).is_none()
 }
 
 fn cli(kind: Kind) -> Result<PathBuf, String> {

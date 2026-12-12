@@ -68,7 +68,7 @@ export function BrowserSettings() {
             </label>
             <span className="bs-acts">
               <button className="btn sm ghost" disabled={busy} onClick={() => setConfirm(false)}>{t("browser.cancel")}</button>
-              <button className="btn sm agv-danger" disabled={busy} onClick={clear}>{t("browser.clearDataDelete")}</button>
+              <button className="btn sm agv-danger" disabled={busy} onClick={clear}>{t(shots ? "browser.clearDataDeleteShots" : "browser.clearDataDelete")}</button>
             </span>
           </div>
         )}

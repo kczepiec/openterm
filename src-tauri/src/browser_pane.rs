@@ -734,10 +734,11 @@ pub async fn clear_data_with(state: &BrowserState, root: &Path, cache: &Path) ->
     let (cdp, child, chats, sessions) = {
         let mut inner = state.inner.lock().unwrap();
         let (chats, sessions): (Vec<String>, Vec<String>) = inner.tabs.drain().map(|(chat, tab)| (chat, tab.session)).unzip();
-        (inner.cdp.take(), inner.child.take(), chats, sessions)
+        let (cdp, child) = inner.take_browser();
+        (cdp, child, chats, sessions)
     };
     if let Some(mut child) = child {
-        browser::quit(cdp, &mut child).await;
+        browser::quit(state, cdp, &mut child).await;
     }
     state.pane().forget_tabs(sessions);
     let (profile, cache) = (remove_profile(root).await, remove_profile(cache).await);

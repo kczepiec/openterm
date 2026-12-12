@@ -4,7 +4,8 @@
 //! screenshot is in it twice, and once more as a file beside it. A conversation is changed only when
 //! OpenTerm started it (`SESSIONS` lists them) and no turn runs in it; any other that holds browser
 //! screenshots is left alone and counted. The format is the CLI's own, so whatever does not look as
-//! expected leaves the file as it is.
+//! expected leaves the whole conversation as it is: all its records are cleaned and its picture files
+//! deleted, or none.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
@@ -21,6 +22,10 @@ const TOOL: &str = "mcp__openterm_board__browser_screenshot";
 const NOTE: &str = r#"{"type":"text","text":"[You saw this screenshot. The user has since removed it.]"}"#;
 /// The file, in the app's config folder, that lists the Claude sessions OpenTerm started, one id a line.
 const SESSIONS: &str = "claude-sessions.txt";
+/// How the CLI begins and ends the line that names a saved picture.
+const SOURCE: (&str, &str) = ("[Image: source: ", "]");
+/// How it names the pictures of OpenTerm's own server; the screenshot is the only tool with one.
+const BLOB: &str = "mcp-openterm_board-blob-";
 
 /// What a removal did, or would do.
 #[derive(Serialize, Default, Debug, PartialEq)]
@@ -31,7 +36,7 @@ pub struct Report {
     pub unsure: usize,
     /// Conversations left alone because an agent is working in them.
     pub busy: usize,
-    /// Conversations left alone because their record could not be read or changed.
+    /// Conversations left alone because something in them could not be read, changed or safely deleted.
     pub failed: usize,
 }
 
@@ -125,8 +130,8 @@ struct Cleaned {
     text: String,
     /// The calls whose picture was taken out.
     calls: HashSet<String>,
-    /// What the CLI wrote about where it saved the pictures.
-    sources: Vec<String>,
+    /// The files the CLI saved them in, as the record names them.
+    files: HashSet<PathBuf>,
 }
 
 /// Where `part`, a slice of `line`, lies in it.
@@ -167,7 +172,7 @@ fn blocks<'a>(row: &Row<'a>) -> Vec<&'a RawValue> {
 
 /// A tool's answer with one note in place of its picture. `Ok(None)` when it has none, an error when
 /// it has a block of a kind this does not know. The pictures and the lines about them go to the lists.
-fn without_picture(raw: Option<&RawValue>, pictures: &mut Vec<String>, sources: &mut Vec<String>) -> Result<Option<String>, ()> {
+fn without_picture(raw: Option<&RawValue>, pictures: &mut HashSet<String>, files: &mut HashSet<PathBuf>) -> Result<Option<String>, ()> {
     // an error or a refusal is plain text
     let Some(list) = items(raw) else { return Ok(None) };
     let (mut kept, mut note_at) = (Vec::new(), None);
@@ -176,10 +181,18 @@ fn without_picture(raw: Option<&RawValue>, pictures: &mut Vec<String>, sources: 
         let block = value(raw).ok_or(())?;
         match block["type"].as_str() {
             Some("image") => {
-                pictures.push(block["source"]["data"].as_str().ok_or(())?.to_string());
+                pictures.insert(block["source"]["data"].as_str().ok_or(())?.to_string());
                 note_at.get_or_insert(kept.len());
             }
-            Some("text") if block["text"].as_str().is_some_and(|t| t.starts_with("[Image: source:")) => sources.push(block["text"].as_str().unwrap_or("").to_string()),
+            Some("text") if block["text"].as_str().is_some_and(|t| t.starts_with(SOURCE.0)) => {
+                let file = block["text"].as_str().and_then(|t| t.strip_prefix(SOURCE.0)?.strip_suffix(SOURCE.1)).map(PathBuf::from).ok_or(())?;
+                // a name that is not found again in other records could not be looked for there
+                let name = file.file_name().and_then(|n| n.to_str()).ok_or(())?;
+                if names(name) != HashSet::from([name.to_string()]) {
+                    return Err(());
+                }
+                files.insert(file);
+            }
             Some("text") => kept.push(raw.get()),
             _ => unknown = true,
         }
@@ -190,6 +203,23 @@ fn without_picture(raw: Option<&RawValue>, pictures: &mut Vec<String>, sources: 
     }
     kept.insert(at, NOTE);
     Ok(Some(format!("[{}]", kept.join(","))))
+}
+
+/// The names of pictures saved by the CLI that `text` mentions anywhere.
+fn names(text: &str) -> HashSet<String> {
+    let end = |t: &str| t.find(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c))).unwrap_or(t.len());
+    text.match_indices("mcp-").map(|(at, _)| text[at..][..end(&text[at..])].trim_end_matches('.').to_string()).collect()
+}
+
+/// Whether the user wrote this row: the CLI gives tool answers the same type.
+fn from_user(line: &str) -> bool {
+    let Ok(row) = serde_json::from_str::<Value>(line) else { return false };
+    row["type"] == "user" && row["toolUseResult"].is_null() && !row["message"]["content"].as_array().is_some_and(|all| all.iter().any(|b| b["type"] == "tool_result"))
+}
+
+/// Whether the answer `block` names a picture of our server.
+fn names_ours(block: &Value) -> bool {
+    block["content"].as_array().is_some_and(|all| all.iter().any(|b| b["text"].as_str().is_some_and(|t| t.starts_with(SOURCE.0) && t.contains(BLOB))))
 }
 
 /// The record `text` without the browser's screenshots. Everything else stays byte for byte. An error
@@ -203,23 +233,30 @@ fn clean(text: &str) -> Result<Cleaned, ()> {
             shots.extend(calls.filter_map(|b| b["id"].as_str().map(String::from)));
         }
     }
-    let mut out = Cleaned { text: String::with_capacity(text.len()), calls: HashSet::new(), sources: vec![] };
+    let mut out = Cleaned { text: String::with_capacity(text.len()), calls: HashSet::new(), files: HashSet::new() };
+    let mut pictures = HashSet::new();
     for (n, line) in text.split('\n').enumerate() {
         if n > 0 {
             out.text.push('\n');
         }
-        if shots.is_empty() || !line.contains("tool_result") {
+        if !line.contains("tool_result") {
             out.text.push_str(line);
             continue;
         }
         let row: Row = serde_json::from_str(line).map_err(|_| ())?;
         let blocks = blocks(&row);
-        let (mut edits, mut pictures) = (Vec::new(), Vec::new());
+        let mut edits = Vec::new();
         for raw in &blocks {
             let block = value(raw).ok_or(())?;
-            let Some(id) = block["tool_use_id"].as_str().filter(|id| block["type"] == "tool_result" && shots.contains(*id)) else { continue };
+            let Some(id) = block["tool_use_id"].as_str().filter(|id| block["type"] == "tool_result" && shots.contains(*id)) else {
+                // a screenshot whose call is not in this record
+                if names_ours(&block) {
+                    return Err(());
+                }
+                continue;
+            };
             let content = serde_json::from_str::<Content>(raw.get()).map_err(|_| ())?.content;
-            if let (Some(new), Some(old)) = (without_picture(content, &mut pictures, &mut out.sources)?, content) {
+            if let (Some(new), Some(old)) = (without_picture(content, &mut pictures, &mut out.files)?, content) {
                 edits.push((range_in(line, old.get()), new));
                 out.calls.insert(id.to_string());
             }
@@ -229,7 +266,7 @@ fn clean(text: &str) -> Result<Cleaned, ()> {
             continue;
         }
         // the copy names no call, so it must be clear whose it is
-        if let Some(new) = without_picture(row.copy, &mut pictures, &mut out.sources)? {
+        if let Some(new) = without_picture(row.copy, &mut pictures, &mut out.files)? {
             if blocks.len() != 1 {
                 return Err(());
             }
@@ -241,125 +278,271 @@ fn clean(text: &str) -> Result<Cleaned, ()> {
             new.replace_range(range, &with);
         }
         // nor may the row still name a saved picture: its file would stay
-        if serde_json::from_str::<Row>(&new).is_err() || pictures.iter().any(|p| new.contains(p.as_str())) || new.contains("/tool-results/") {
+        if serde_json::from_str::<Row>(&new).is_err() || new.contains("/tool-results/") {
             return Err(());
         }
         out.text.push_str(&new);
     }
+    // no other row may hold one of the pictures, unless the user attached it
+    if out.text.split('\n').any(|line| pictures.iter().any(|p| line.contains(p.as_str())) && !from_user(line)) {
+        return Err(());
+    }
     Ok(out)
 }
 
-/// Puts `new` in place of the record and deletes its picture files in `pictures`, unless the record
-/// changed since `before` was read. A picture that cannot be deleted leaves the record as it is, so the
-/// next try still finds it. The date stays, because the CLI deletes old records by it.
-fn replace(path: &Path, new: &Cleaned, before: &std::fs::Metadata, pictures: &Path) -> std::io::Result<()> {
-    let temp = path.with_file_name(format!(".openterm-{}.tmp", uuid::Uuid::new_v4()));
-    let written = (|| {
+/// A record and how it was when it was read.
+struct Record {
+    path: PathBuf,
+    before: std::fs::Metadata,
+}
+
+impl Record {
+    fn changed(&self) -> bool {
+        !self.path.symlink_metadata().is_ok_and(|now| now.len() == self.before.len() && now.modified().ok() == self.before.modified().ok())
+    }
+
+    /// Writes the cleaned record to a temp file beside it. The date stays, because the CLI deletes old
+    /// records by it.
+    fn write_temp(&self, temp: &Path) -> std::io::Result<HashSet<String>> {
+        let cleaned = clean(&std::fs::read_to_string(&self.path)?).map_err(|()| std::io::ErrorKind::InvalidData)?;
         let mut options = std::fs::File::options();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&temp)?;
-        file.write_all(new.text.as_bytes())?;
-        file.set_modified(before.modified()?)?;
+        let mut file = options.open(temp)?;
+        file.write_all(cleaned.text.as_bytes())?;
+        file.set_modified(self.before.modified()?)?;
         file.sync_all()?;
-        let now = path.symlink_metadata()?;
-        if now.len() != before.len() || now.modified()? != before.modified()? {
-            return Err(std::io::ErrorKind::ResourceBusy.into());
-        }
-        delete_pictures(pictures, &new.sources)?;
-        std::fs::rename(&temp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        Ok(cleaned.calls)
     }
-    written
 }
 
-/// Deletes the picture files that `sources` name, only regular files that lie in `dir`.
-fn delete_pictures(dir: &Path, sources: &[String]) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // `file_type` does not follow a link
-        if name.starts_with("mcp-") && entry.file_type()?.is_file() && sources.iter().any(|s| s.contains(&format!("/{name}]"))) {
-            std::fs::remove_file(entry.path())?;
+/// Files that are deleted when this is dropped, if they are still there.
+struct Temps(Vec<PathBuf>);
+
+impl Drop for Temps {
+    fn drop(&mut self) {
+        for temp in &self.0 {
+            let _ = std::fs::remove_file(temp);
         }
     }
-    Ok(())
+}
+
+/// Cleans all records of one conversation and deletes its picture `files`. Nothing is deleted before
+/// every record is ready, and a file that cannot be deleted leaves the records as they are, so the next
+/// try still finds it. Returns the calls cleaned, and whether all went well.
+fn clean_all(records: &[Record], files: &HashSet<PathBuf>) -> (HashSet<String>, bool) {
+    let mut temps = Temps(vec![]);
+    let mut ready = vec![];
+    for record in records {
+        let temp = record.path.with_file_name(format!("{TEMP}{}.tmp", uuid::Uuid::new_v4()));
+        temps.0.push(temp.clone());
+        let Ok(calls) = record.write_temp(&temp) else { return (HashSet::new(), false) };
+        ready.push((record, temp, calls));
+    }
+    if records.iter().any(Record::changed) || files.iter().any(|file| std::fs::remove_file(file).is_err()) {
+        return (HashSet::new(), false);
+    }
+    let (mut done, mut all) = (HashSet::new(), true);
+    for (record, temp, calls) in ready {
+        if !record.changed() && std::fs::rename(&temp, &record.path).is_ok() {
+            done.extend(calls);
+        } else {
+            all = false;
+        }
+    }
+    (done, all)
 }
 
 // --- all records ---
 
-fn children(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect()
+/// How our temp files begin; a new id and `.tmp` follow.
+const TEMP: &str = ".openterm-";
+
+fn is_temp(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()?.strip_prefix(TEMP)?.strip_suffix(".tmp")).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 
-/// The records below `dir`, where a conversation's subagents are.
-fn records_below(dir: &Path, found: &mut Vec<PathBuf>) {
-    for path in children(dir) {
-        match path.symlink_metadata() {
-            Ok(meta) if meta.is_dir() => records_below(&path, found),
-            _ if path.extension().is_some_and(|e| e == "jsonl") => found.push(path),
-            _ => {}
+/// What lies in the account folders.
+#[derive(Default)]
+struct Found {
+    /// Each record and the session it belongs to.
+    records: Vec<(String, PathBuf)>,
+    /// Sessions, or folders, that could not be looked into. What is in them may name any picture.
+    closed: HashSet<String>,
+    /// Temp files a crash left.
+    temps: Vec<PathBuf>,
+}
+
+impl Found {
+    fn in_account(&mut self, account: &Path) {
+        for project in self.list(&account.join("projects"), None) {
+            for path in self.list(&project, None) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                // a copy the CLI set aside is named after its session too
+                let session = name.split('.').next().unwrap_or("").to_string();
+                if name.contains(".jsonl") {
+                    self.records.push((session, path));
+                } else if uuid::Uuid::parse_str(&name).is_ok() {
+                    if is_link(&path) || is_link(&path.join("tool-results")) {
+                        self.closed.insert(session.clone());
+                    }
+                    if !is_link(&path) {
+                        self.below(&session, &path.join("subagents"));
+                    }
+                }
+            }
         }
+    }
+
+    /// The records of a session's subagents.
+    fn below(&mut self, session: &str, dir: &Path) {
+        if is_link(dir) {
+            self.closed.insert(session.to_string());
+            return;
+        }
+        for path in self.list(dir, Some(session)) {
+            if path.extension().is_some_and(|e| e == "jsonl") {
+                self.records.push((session.to_string(), path));
+            } else if path.is_dir() {
+                self.below(session, &path);
+            }
+        }
+    }
+
+    fn list(&mut self, dir: &Path, session: Option<&str>) -> Vec<PathBuf> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let entries = std::fs::read_dir(dir).and_then(|all| all.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>, _>>());
+        let (temps, paths) = match entries {
+            Ok(paths) => paths.into_iter().partition(|p| is_temp(p)),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => (vec![], vec![]),
+            Err(_) => {
+                self.closed.insert(session.map_or_else(|| dir.display().to_string(), String::from));
+                (vec![], vec![])
+            }
+        };
+        self.temps.extend(temps);
+        paths
     }
 }
 
-/// An account's records: the session each belongs to, that session's folder, and the file. A copy the
-/// CLI set aside is named after its session too.
-fn records(account: &Path) -> Vec<(String, PathBuf, PathBuf)> {
-    let mut out = vec![];
-    for path in children(&account.join("projects")).iter().flat_map(|project| children(project)) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let session = name.split('.').next().unwrap_or("").to_string();
-        let folder = path.with_file_name(&session);
-        if name.contains(".jsonl") {
-            out.push((session, folder, path));
-        } else if name == session {
-            let mut found = vec![];
-            records_below(&folder.join("subagents"), &mut found);
-            out.extend(found.into_iter().map(|path| (session.clone(), folder.clone(), path)));
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
+}
+
+/// Where the picture files `named` by a conversation lie: in the session's `tool-results`, under any
+/// project folder, as the CLI may move a record and not its files. None when one is anywhere else or is
+/// no regular file, so it would stay behind.
+fn locate(dirs: &[PathBuf], session: &str, named: &HashSet<PathBuf>) -> Option<HashSet<PathBuf>> {
+    let mut found = HashSet::new();
+    let mut add = |path: PathBuf| match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.is_file() => path.canonicalize().is_ok_and(|real| { found.insert(real); true }),
+        _ => false,
+    };
+    let projects: Vec<PathBuf> = dirs.iter().flat_map(|dir| std::fs::read_dir(dir.join("projects")).into_iter().flatten().flatten().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+    for file in named {
+        let name = file.file_name()?;
+        if !projects.iter().all(|project| add(project.join(session).join("tool-results").join(name))) {
+            return None;
         }
     }
-    out
+    let elsewhere = named.iter().any(|file| match file.symlink_metadata() {
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Ok(_) => !file.canonicalize().is_ok_and(|real| found.contains(&real)),
+    });
+    (!elsewhere).then_some(found)
+}
+
+/// What the records of one conversation hold.
+#[derive(Default)]
+struct Conversation {
+    records: Vec<Record>,
+    calls: HashSet<String>,
+    files: HashSet<PathBuf>,
+    /// One of its records is not as expected.
+    odd: bool,
 }
 
 /// Goes through the records in the account folders `dirs`. Without `apply` nothing is changed.
 fn run(dirs: &[PathBuf], ledger: &Path, apply: bool) -> Report {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let ours = started_here(ledger);
+    let mut found = Found::default();
+    dirs.iter().for_each(|dir| found.in_account(dir));
+    if apply {
+        for temp in found.temps.iter().filter(|t| t.symlink_metadata().is_ok_and(|m| m.is_file())) {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+
+    // First read everything: whether a picture file may go depends on every other conversation.
     let mut seen = HashSet::new();
-    let (mut removed, mut unsure, mut working, mut failed) = (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
-    for (session, folder, path) in dirs.iter().flat_map(|dir| records(dir)) {
+    let mut conversations: HashMap<String, Conversation> = HashMap::new();
+    let mut named_by: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut closed = found.closed;
+    for (session, path) in found.records {
+        let Ok(before) = path.symlink_metadata() else { continue };
         // two accounts can share one folder
-        if !path.canonicalize().is_ok_and(|real| real.is_file() && seen.insert(real)) {
+        if before.is_dir() || (before.is_file() && !path.canonicalize().is_ok_and(|real| seen.insert(real))) {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                closed.insert(session);
+                continue;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let shots = text.contains(TOOL) || text.contains(BLOB);
+        let cleaned = shots.then(|| std::str::from_utf8(&bytes).map_err(|_| ()).and_then(clean)).filter(|c| !c.as_ref().is_ok_and(|c| c.calls.is_empty()));
+        // a record that stays as it is keeps what it names, also in the same conversation
+        let holder = if cleaned.is_some() { session.clone() } else { path.display().to_string() };
+        for name in names(&text) {
+            named_by.entry(name).or_default().insert(holder.clone());
+        }
+        let Some(cleaned) = cleaned else { continue };
+        let all = conversations.entry(session).or_default();
+        match cleaned {
+            Ok(new) if before.is_file() => {
+                all.calls.extend(new.calls);
+                all.files.extend(new.files);
+                all.records.push(Record { path, before });
+            }
+            _ => all.odd = true,
+        }
+    }
+
+    let (mut removed, mut unsure, mut working) = (0, 0, 0);
+    let mut failed = closed.clone();
+    for (session, all) in conversations {
+        if !ours.contains(&session) {
+            unsure += 1;
             continue;
         }
         let _gate = apply.then(|| GATE.blocking_write());
-        let Ok(before) = path.symlink_metadata() else { continue };
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        if !String::from_utf8_lossy(&bytes).contains(TOOL) {
+        if busy().lock().unwrap().contains_key(&session) {
+            working += 1;
             continue;
         }
-        let cleaned = std::str::from_utf8(&bytes).map_err(|_| ()).and_then(clean);
-        if cleaned.as_ref().is_ok_and(|c| c.calls.is_empty()) {
-            continue;
-        }
-        if !ours.contains(&session) {
-            unsure.insert(session);
-        } else if busy().lock().unwrap().contains_key(&session) {
-            working.insert(session);
-        } else {
-            let done = match &cleaned {
-                Ok(new) if before.is_file() => !apply || replace(&path, new, &before, &folder.join("tool-results")).is_ok(),
-                _ => false,
-            };
-            match cleaned {
-                Ok(new) if done => removed.extend(new.calls.into_iter().map(|call| (session.clone(), call))),
-                _ => { failed.insert(session); }
-            }
+        let name = |file: &PathBuf| file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // with something closed it is not known who else names the files
+        let free = all.files.is_empty() || (closed.is_empty() && all.files.iter().all(|f| named_by.get(&name(f)).is_some_and(|by| by.len() == 1)));
+        let files = if all.odd || !free || closed.contains(&session) { None } else { locate(dirs, &session, &all.files) };
+        let (done, ok) = match files {
+            Some(files) if apply => clean_all(&all.records, &files),
+            Some(_) => (all.calls, true),
+            None => (HashSet::new(), false),
+        };
+        removed += done.len();
+        if !ok {
+            failed.insert(session);
         }
     }
-    Report { removed: removed.len(), unsure: unsure.len(), busy: working.len(), failed: failed.len() }
+    Report { removed, unsure, busy: working, failed: failed.len() }
 }
 
 fn ledger_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -423,7 +606,7 @@ mod tests {
 
         /// A conversation with one browser screenshot, its picture file, and a picture the user attached.
         fn conversation(&self, session: &str) -> (PathBuf, PathBuf) {
-            let file = self.picture(session, "mcp-openterm_board-blob-1-a.png");
+            let file = self.picture(session, &format!("mcp-openterm_board-blob-1-{}.png", &session[..8]));
             let mut rows = vec![json!({"type": "user", "sessionId": session, "message": {"role": "user", "content": [image(), {"type": "text", "text": "look"}]}})];
             rows.extend(shot("t1", &file));
             rows.push(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "A red page."}]}}));
@@ -573,29 +756,171 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn links_are_never_changed_and_only_the_sessions_own_picture_files_are_deleted() {
+    fn a_record_that_is_a_link_is_never_changed() {
         let f = Fake::new();
-        // a record that is a link to a file elsewhere
         let linked = id();
         let outside = f.base.join("outside.jsonl");
-        std::fs::write(&outside, shot("t", Path::new("/x.png")).iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(&outside, shot("t", Path::new("/x/mcp-openterm_board-blob-3-x.png")).iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
         std::os::unix::fs::symlink(&outside, f.project().join(format!("{linked}.jsonl"))).unwrap();
         f.own(&linked);
-        // a row that names a file elsewhere, and a link in the session's own folder
+        let before = read(&outside);
+        assert_eq!(f.run(true), FAILED);
+        assert_eq!(read(&outside), before);
+    }
+
+    const FAILED: Report = Report { removed: 0, unsure: 0, busy: 0, failed: 1 };
+
+    /// The conversation must stay as it is, be reported, and lose none of its picture files.
+    fn assert_left(f: &Fake, want: Report, unchanged: &[&Path], what: &str) {
+        let before: Vec<Vec<u8>> = unchanged.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        assert_eq!(f.run(false), want, "{what}, counted");
+        assert_eq!(f.run(true), want, "{what}");
+        for (path, before) in unchanged.iter().zip(before) {
+            assert!(std::fs::read(path).is_ok_and(|now| now == before), "{what}: {} changed", path.display());
+        }
+    }
+
+    #[test]
+    fn a_picture_a_fork_still_names_stays_and_so_does_the_record() {
+        let f = Fake::new();
+        let (session, fork) = (id(), id());
+        let (path, file) = f.conversation(&session);
+        f.own(&session);
+        let fork = f.write(&format!("{fork}.jsonl"), &shot("t1", &file));
+        assert_left(&f, Report { unsure: 1, ..FAILED }, &[&path, &file, &fork], "a fork");
+        // once the fork is gone nothing holds the picture
+        std::fs::remove_file(fork).unwrap();
+        assert_eq!(f.run(true), Report { removed: 1, ..Default::default() });
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_picture_another_conversation_only_mentions_stays() {
+        let f = Fake::new();
+        let session = id();
+        let (path, file) = f.conversation(&session);
+        f.own(&session);
+        let talk = f.write(&format!("{}.jsonl", id()), &[json!({"type": "user", "message": {"content": format!("see {}.", file.display())}})]);
+        assert_left(&f, FAILED, &[&path, &file, &talk], "a mention");
+    }
+
+    #[test]
+    fn a_record_of_the_same_conversation_that_stays_keeps_the_picture_it_names() {
+        let f = Fake::new();
+        let session = id();
+        let file = f.picture(&session, "mcp-openterm_board-blob-6-s.png");
+        let sub = f.write(&format!("{session}/subagents/agent-1.jsonl"), &shot("s", &file));
+        let main = f.write(&format!("{session}.jsonl"), &[json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("It is in {}", file.display())}]}})]);
+        f.own(&session);
+        assert_left(&f, FAILED, &[&sub, &main, &file], "a mention in the main record");
+    }
+
+    #[test]
+    fn one_bad_record_keeps_the_whole_conversation_and_its_pictures() {
+        let f = Fake::new();
+        let session = id();
+        let (path, file) = f.conversation(&session);
+        f.own(&session);
+        std::fs::File::options().append(true).open(&path).unwrap().write_all(b"{\"type\":\"us").unwrap();
+        let copy = f.write(&format!("{session}.orphaned-17-ab.jsonl"), &shot("t1", &file));
+        assert_left(&f, FAILED, &[&path, &file, &copy], "a half-written record and a good copy");
+    }
+
+    #[test]
+    fn a_picture_is_found_under_another_project_folder_and_one_elsewhere_keeps_the_record() {
+        let f = Fake::new();
+        // the CLI moved the record to another project, and left the session's folder
+        let session = id();
+        let moved = f.base.join("account/projects/-other").join(&session).join("tool-results/mcp-openterm_board-blob-5-m.png");
+        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        std::fs::write(&moved, "png").unwrap();
+        let path = f.write(&format!("{session}.jsonl"), &shot("a", &moved));
+        f.own(&session);
+        assert_eq!(f.run(true), Report { removed: 1, ..Default::default() });
+        assert!(!moved.exists() && !read(&path).contains(PICTURE));
+        // a file that is there, but not in a folder of this session
         let session = id();
         let elsewhere = f.base.join("mcp-openterm_board-blob-9-z.png");
         std::fs::write(&elsewhere, "png").unwrap();
-        let link = f.picture(&session, "mcp-openterm_board-blob-1-a.png");
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-        let other = f.picture(&session, "mcp-openterm_board-blob-2-b.png");
-        let rows: Vec<Value> = shot("a", &elsewhere).into_iter().chain(shot("b", &link)).collect();
-        f.write(&format!("{session}.jsonl"), &rows);
+        let path = f.write(&format!("{session}.jsonl"), &shot("a", &elsewhere));
         f.own(&session);
-        let before = read(&outside);
-        assert_eq!(f.run(true), Report { removed: 2, failed: 1, ..Default::default() });
-        assert_eq!(read(&outside), before);
-        assert!(elsewhere.exists() && other.exists());
+        assert_left(&f, FAILED, &[&path, &elsewhere], "a file elsewhere");
+        // a file that is gone already holds nothing up
+        std::fs::remove_file(&elsewhere).unwrap();
+        assert_eq!(f.run(true), Report { removed: 1, ..Default::default() });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_among_a_sessions_files_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        for what in ["the picture", "tool-results", "the session folder"] {
+            let f = Fake::new();
+            let (session, other) = (id(), id());
+            let name = "mcp-openterm_board-blob-1-a.png";
+            let target = f.picture(&other, name);
+            let folder = f.project().join(&session);
+            match what {
+                "the picture" => { std::fs::create_dir_all(folder.join("tool-results")).unwrap(); symlink(&target, folder.join("tool-results").join(name)).unwrap(); }
+                "tool-results" => { std::fs::create_dir_all(&folder).unwrap(); symlink(target.parent().unwrap(), folder.join("tool-results")).unwrap(); }
+                _ => symlink(f.project().join(&other), &folder).unwrap(),
+            }
+            let path = f.write(&format!("{session}.jsonl"), &shot("a", &folder.join("tool-results").join(name)));
+            f.own(&session);
+            assert_left(&f, FAILED, &[&path, &target], what);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_read_is_reported_and_keeps_every_picture_it_might_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let f = Fake::new();
+        let (locked, session) = (id(), id());
+        let (unreadable, _) = f.conversation(&locked);
+        f.own(&locked);
+        mode(&unreadable, 0o000);
+        assert_eq!(f.run(true), FAILED);
+        let (path, file) = f.conversation(&session);
+        f.own(&session);
+        assert_left(&f, Report { failed: 2, ..FAILED }, &[&path, &file], "an unreadable record");
+        mode(&unreadable, 0o600);
+        // a folder that cannot be listed
+        let folder = f.base.join("account/projects/-locked");
+        std::fs::create_dir_all(&folder).unwrap();
+        mode(&folder, 0o000);
+        let report = f.run(true);
+        mode(&folder, 0o700);
+        assert_eq!(report, Report { failed: 3, ..FAILED });
+        assert_eq!(f.run(true), Report { removed: 2, ..Default::default() });
+    }
+
+    #[test]
+    fn a_screenshot_that_cannot_be_placed_or_stays_elsewhere_in_the_record_is_reported() {
+        let f = Fake::new();
+        let file = Path::new("/x/mcp-openterm_board-blob-7-q.png");
+        let mut again = shot("t", file);
+        again.push(json!({"type": "progress", "data": {"message": answer("t", json!([image()]))}}));
+        for (what, rows) in [("an answer without its call", vec![shot("t", file).remove(1)]), ("the picture in another row", again)] {
+            let session = id();
+            let path = f.write(&format!("{session}.jsonl"), &rows);
+            f.own(&session);
+            assert_left(&f, FAILED, &[&path], what);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_copy_a_crash_left_is_removed_and_other_files_are_not() {
+        let f = Fake::new();
+        let session = id();
+        let ours = [f.write(&format!(".openterm-{}.tmp", id()), &[]), f.write(&format!("{session}/subagents/.openterm-{}.tmp", id()), &[])];
+        let others = [f.write(".openterm-notes.tmp", &[]), f.write(&format!("{}.tmp", id()), &[])];
+        f.run(false);
+        assert!(ours.iter().all(|p| p.exists()), "counting deletes nothing");
+        assert_eq!(f.run(true), Report::default());
+        assert!(!ours.iter().any(|p| p.exists()) && others.iter().all(|p| p.exists()));
     }
 
     #[cfg(unix)]
@@ -618,15 +943,16 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_changed_meanwhile_is_not_replaced() {
+    fn a_record_that_changed_meanwhile_keeps_the_conversation_as_it_is() {
         let f = Fake::new();
-        let (path, file) = f.conversation(&id());
-        let before = path.metadata().unwrap();
-        let new = clean(&read(&path)).unwrap();
+        let session = id();
+        let (path, file) = f.conversation(&session);
+        let copy = f.write(&format!("{session}.orphaned-17-ab.jsonl"), &shot("t1", &file));
+        let records = [&copy, &path].map(|p| Record { path: p.clone(), before: p.metadata().unwrap() });
         std::fs::File::options().append(true).open(&path).unwrap().write_all(b"{}\n").unwrap();
-        assert!(replace(&path, &new, &before, file.parent().unwrap()).is_err());
-        assert!(read(&path).contains(PICTURE) && file.exists());
-        assert_eq!(std::fs::read_dir(f.project()).unwrap().count(), 2, "a temp file is left");
+        assert_eq!(clean_all(&records, &HashSet::from([file.clone()])), (HashSet::new(), false));
+        assert!(read(&path).contains(PICTURE) && read(&copy).contains(PICTURE) && file.exists());
+        assert_eq!(std::fs::read_dir(f.project()).unwrap().count(), 3, "a temp file is left");
     }
 
     #[tokio::test(flavor = "multi_thread")]

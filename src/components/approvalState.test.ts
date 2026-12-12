@@ -3,7 +3,7 @@ import type { Agent, ApprovalItem, Chat } from "./agentChat";
 import { patternLabel, parsePatterns, saveAllows, suggestList } from "./approvalState";
 import { browserBox, browserHeadline, browserLines, redactForStorage, storedApprovalInput, storedAddress, stripQuery } from "./approvalState";
 import agents from "../locales/agents";
-import { approvalKey, pageText, applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, enterAllows, isRefused, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
+import { approvalKey, pageText, applyAnswer, askAnswer, askAnswers, askQuestions, closeStale, emptyPick, isRefused, keysAnswer, saveAllow, SKIPPED, storedInput, waitingChats } from "./approvalState";
 
 const q = (request: string, state: ApprovalItem["state"] = "pending"): ApprovalItem =>
   ({ role: "approval", request, tool: "Bash", input: { command: "git push" }, risk: "medium", reasons: [], state });
@@ -56,12 +56,6 @@ it("big inputs are cut before they are saved", () => {
   expect(s.file_path).toBe("/a");
   expect((s.content as string).length).toBeLessThan(2100);
   expect(JSON.stringify(s).length).toBeLessThan(3000);
-});
-
-it("Enter never allows a high-risk question, nor one just shown", () => {
-  expect(enterAllows("high", 0, 5000)).toBe(false);
-  expect(enterAllows("medium", 1000, 1500)).toBe(false);
-  expect(enterAllows("medium", 1000, 2200)).toBe(true);
 });
 
 describe("agent questions", () => {
@@ -337,28 +331,39 @@ describe("pageText limit", () => {
   });
 });
 
-describe("approvalKey", () => {
-  const base = { key: "Enter", shiftKey: false, repeat: false, onBox: true, risk: "low", visibleSince: 0 as number | null, now: 5000 };
-  it("Enter on the box itself allows a low-risk request that has been visible for a second", () => expect(approvalKey(base)).toBe("allow"));
-  it("Enter on a button inside the box does nothing: the button does its own action", () => {
-    expect(approvalKey({ ...base, onBox: false })).toBeNull();
-  });
-  it("Enter does not allow a high-risk request, one visible less than a second, or with Shift", () => {
-    expect(approvalKey({ ...base, risk: "high" })).toBeNull();
-    expect(approvalKey({ ...base, now: 500 })).toBeNull();
+describe("approvalKey: what a key in an open box asks for", () => {
+  const base = { key: "Enter", shiftKey: false, repeat: false, at: "box" as "box" | "field" | "button", mode: "ask" as "ask" | "always" | "deny", risk: "low" };
+  it("Enter on the box itself allows, but not a high-risk request, and not with Shift", () => {
+    expect(approvalKey(base)).toBe("allow");
+    expect(approvalKey({ ...base, risk: "high" })).toBe("nothing");
     expect(approvalKey({ ...base, shiftKey: true })).toBeNull();
   });
-  it("a held Enter (auto-repeat) does nothing", () => expect(approvalKey({ ...base, repeat: true })).toBeNull());
-  it("Escape denies from anywhere in the box", () => {
+  it("Enter on a button is the button's own action", () => expect(approvalKey({ ...base, at: "button" })).toBeNull());
+  it("Enter in a field saves the pattern or denies with the reason", () => {
+    expect(approvalKey({ ...base, at: "field", mode: "always" })).toBe("always");
+    expect(approvalKey({ ...base, at: "field", mode: "deny" })).toBe("deny");
+  });
+  it("Escape denies from anywhere in the box, and goes back from a field", () => {
     expect(approvalKey({ ...base, key: "Escape" })).toBe("deny");
-    expect(approvalKey({ ...base, key: "Escape", onBox: false })).toBe("deny");
+    expect(approvalKey({ ...base, key: "Escape", at: "button" })).toBe("deny");
+    expect(approvalKey({ ...base, key: "Escape", at: "field", mode: "deny" })).toBe("back");
+    expect(approvalKey({ ...base, key: "Escape", at: "field", mode: "always" })).toBe("back");
   });
-  it("Space and other keys do nothing here", () => {
+  it("a held key (auto-repeat) does nothing, on a button too", () => {
+    for (const at of ["box", "field", "button"] as const) for (const key of ["Enter", "Escape"]) for (const mode of ["ask", "always", "deny"] as const) {
+      expect(approvalKey({ ...base, key, at, mode, repeat: true })).toBe("nothing");
+    }
+  });
+  it("Space and other keys mean nothing here", () => {
     expect(approvalKey({ ...base, key: " " })).toBeNull();
-    expect(approvalKey({ ...base, key: " ", onBox: false })).toBeNull();
+    expect(approvalKey({ ...base, key: " ", at: "button" })).toBeNull();
   });
-  it("a box that is not visible (visibleSince null) answers to no key, Escape included", () => {
-    expect(approvalKey({ ...base, visibleSince: null })).toBeNull();
-    expect(approvalKey({ ...base, visibleSince: null, key: "Escape" })).toBeNull();
+});
+
+describe("keysAnswer: the one rule for every answer made with the keyboard", () => {
+  it("only on a box the user sees", () => expect(keysAnswer(null, 5000)).toBe(false));
+  it("only once it has been seen for a second", () => {
+    expect(keysAnswer(1000, 1500)).toBe(false);
+    expect(keysAnswer(1000, 2000)).toBe(true);
   });
 });

@@ -121,7 +121,7 @@
 .ac-head-title { font-size: 14px; font-weight: 600; letter-spacing: -.005em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ac-head-sub { font-size: 12px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.ac-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 28px 12px; display: flex; flex-direction: column; gap: 22px; }
+.ac-scroll { container-type: size; flex: 1; min-height: 0; overflow-y: auto; padding: 24px 28px 12px; display: flex; flex-direction: column; gap: 22px; }
 .ac-turn { display: flex; flex-direction: column; gap: 14px; }
 .ac-reply { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; max-width: 760px; }
 .ac-who { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--text-soft); }

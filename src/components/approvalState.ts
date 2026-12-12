@@ -273,17 +273,20 @@ export function redactForStorage(chats: Chat[]): Chat[] {
     : c));
 }
 
-/** Enter allows only a question that is not high risk and has been on screen for a second, so a keystroke meant for the composer can't. */
-export function enterAllows(risk: string, shownAt: number, now: number): boolean {
-  return risk !== "high" && now - shownAt >= 1000;
+/** What a key asks for in an open approval box; whether it may is `keysAnswer`. "nothing" is a key that is
+ *  ours but does nothing: one that is held down (so the press that closed a field or an overlay never
+ *  goes on to answer), and Enter on a high-risk box. Null is not ours: a focused button does its own action. */
+export function approvalKey(a: { key: string; shiftKey: boolean; repeat: boolean; at: "box" | "field" | "button"; mode: "ask" | "always" | "deny"; risk: string }): "allow" | "always" | "deny" | "back" | "nothing" | null {
+  if (a.key !== "Enter" && a.key !== "Escape") return null;
+  if (a.repeat) return "nothing";
+  if (a.key === "Escape") return a.mode === "ask" ? "deny" : "back";
+  if (a.at === "field") return a.mode === "always" ? "always" : "deny";
+  if (a.at === "button" || a.mode !== "ask" || a.shiftKey) return null;
+  return a.risk === "high" ? "nothing" : "allow";
 }
 
-/** What a key does in an open approval box. Nothing acts while the box is not visible (`visibleSince` is
- *  null: see boxVisible.ts). Enter acts only on the box itself (a focused button does its own action), not
- *  when held down, and only once the box has been visible for a second. Escape denies from anywhere in it. */
-export function approvalKey(a: { key: string; shiftKey: boolean; repeat: boolean; onBox: boolean; risk: string; visibleSince: number | null; now: number }): "allow" | "deny" | null {
-  if (a.visibleSince === null) return null;
-  if (a.key === "Escape") return "deny";
-  if (a.key === "Enter" && !a.shiftKey && !a.repeat && a.onBox && enterAllows(a.risk, a.visibleSince, a.now)) return "allow";
-  return null;
+/** The rule for every answer made with the keyboard, allow, always and deny alike: the user has seen the
+ *  whole box (boxVisible.ts) for a second. `seenSince` is null while they do not. */
+export function keysAnswer(seenSince: number | null, now: number): boolean {
+  return seenSince !== null && now - seenSince >= 1000;
 }

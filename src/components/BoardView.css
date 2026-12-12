@@ -108,3 +108,5 @@
 /* the card's task thread: keep the header clear of the messages scrolling under it */
 .bv-drawer .agv-sub { padding-bottom: 8px; }
 .bv-drawer .agv-sub + .ac-scroll { -webkit-mask-image: linear-gradient(to bottom, transparent, #000 20px); mask-image: linear-gradient(to bottom, transparent, #000 20px); }
+/* an approval box scrolled into view stops below that fade */
+.bv-drawer .apv, .bv-drawer .apv-head { scroll-margin-top: 20px; }

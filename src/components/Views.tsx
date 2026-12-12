@@ -394,7 +394,7 @@ export function SettingsView({ settings, setSettings, shell, onClose, initialTab
   const current = SETTINGS_TABS.find((x) => x.id === tab)!;
   return (
     <div className="overlay set-overlay" onMouseDown={onClose}>
-      <div className="set-dialog" role="dialog" aria-label={t("common.settings")} onMouseDown={(e) => e.stopPropagation()}>
+      <div className="set-dialog" role="dialog" tabIndex={-1} aria-label={t("common.settings")} onMouseDown={(e) => e.stopPropagation()}>
         <aside className="set-side">
           <div className="set-side-title">{t("common.settings")}</div>
           {SETTINGS_TABS.map((x) => (

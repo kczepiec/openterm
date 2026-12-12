@@ -186,6 +186,28 @@ export default function App() {
   const [projects, setProjectsState] = useState<string[] | null>(() => load<string[] | null>("projects", null));
   const [favSnippets, setFavSnippetsState] = useState<string[]>(() => load("snippetFavorites", []));
   const [pendingRun, setPendingRun] = useState<{ snippet: RunnableSnippet; enter: boolean } | null>(null);
+
+  // A modal covers the whole app: what is behind it is inert, the focus moves into it, and goes back
+  // when it closes (unless closing it put the focus somewhere else).
+  const newsOpen = !onboarding && news.length > 0;
+  const covered = settingsOpen || palette || !!pendingRun || onboarding || tourOn || newsOpen;
+  const modals = useRef<HTMLDivElement>(null);
+  const wasCovered = useRef(false);
+  const behind = useRef<Element | null>(null);
+  // read before the commit makes the app inert, which takes the focus away
+  if (covered && !wasCovered.current) behind.current = document.activeElement;
+  useLayoutEffect(() => {
+    const free = () => { const at = document.activeElement; return !at || at === document.body || at === modals.current || !!at.closest("[inert]"); };
+    if (covered && free()) (modals.current?.querySelector<HTMLElement>("[role=dialog]") ?? modals.current)?.focus();
+    // after the key that closed it: an Enter would go on to press the button that gets the focus
+    if (!covered && wasCovered.current) setTimeout(() => {
+      if (wasCovered.current || !free()) return;
+      if (behind.current instanceof HTMLElement && behind.current !== document.body) behind.current.focus({ preventScroll: true });
+      // open since the start (release notes, onboarding): the terminal could not take the focus then
+      else if (view === "terminal") focusedPane()?.term.focus();
+    });
+    wasCovered.current = covered;
+  }, [covered, settingsOpen, palette, pendingRun, onboarding, tourOn, newsOpen]);
   const [conns, setConnsState] = useState<SshConn[]>([]);
   const [sshStatus, setSshStatus] = useState<Record<string, boolean | undefined>>({});
 
@@ -424,7 +446,8 @@ export default function App() {
     if (!pane) return;
     setView("terminal");
     api.ptyWrite(pane.ptyId, enter ? text + "\r" : text);
-    pane.term.focus();
+    // after the commit: while a dialog that runs this is still open, the terminal is inert
+    setTimeout(() => pane.term.focus());
   }, []);
 
   /** Snippets with {{placeholders}} or destructive commands go through the dialog first. */
@@ -547,7 +570,7 @@ export default function App() {
   return (
     <div className={`app ${isMac ? "mac" : "win"} ${fullscreen ? "fullscreen" : ""} ${theme.light ? "light" : ""}`}>
       {/* ---------- top bar ---------- */}
-      <div className="topbar" data-tauri-drag-region>
+      <div className="topbar" data-tauri-drag-region inert={covered}>
         <div className="brand" data-tauri-drag-region>
           <OpenTermLogo size={22} />
           <span data-tauri-drag-region>OpenTerm</span>
@@ -585,7 +608,7 @@ export default function App() {
         </div>
       </div>
 
-      <div className="body">
+      <div className="body" inert={covered}>
         {/* ---------- sidebar ---------- */}
         <nav className={`sidebar${slim ? " slim" : ""}`}>
           <div className="side-label">{t("app.workspace")}</div>
@@ -758,15 +781,17 @@ export default function App() {
         </div>
       </div>
 
-      {pendingRun && <SnippetRunDialog snippet={pendingRun.snippet} enter={pendingRun.enter} onRun={sendToTerminal} onClose={() => setPendingRun(null)} />}
-      {palette && <CommandPalette commands={commands} dynamic={dynamicCommands} onClose={() => setPalette(false)} />}
-      {onboarding && (
-        <Onboarding nav={NAV} hidden={settings.hiddenNav} setHidden={(hiddenNav) => patchSettings({ hiddenNav })}
-          onDone={(tour) => { setOnboarding(false); save("onboarded", true); if (tour) startTour(); }} />
-      )}
-      {tourOn && <Tour onClose={() => setTourOn(false)} />}
-      {!onboarding && news.length > 0 && <WhatsNew entries={news} onClose={() => setNews([])} />}
-      {settingsOpen && <SettingsView settings={settings} setSettings={setSettings} shell={shell} initialTab={settingsTab} nav={NAV} onGuide={startTour} onCommand={(command, title) => openTab({ command, title })} onClose={() => { setSettingsOpen(false); setSettingsTab("look"); }} />}
+      <div ref={modals} className="modals" tabIndex={-1}>
+        {pendingRun && <SnippetRunDialog snippet={pendingRun.snippet} enter={pendingRun.enter} onRun={sendToTerminal} onClose={() => setPendingRun(null)} />}
+        {palette && <CommandPalette commands={commands} dynamic={dynamicCommands} onClose={() => setPalette(false)} />}
+        {onboarding && (
+          <Onboarding nav={NAV} hidden={settings.hiddenNav} setHidden={(hiddenNav) => patchSettings({ hiddenNav })}
+            onDone={(tour) => { setOnboarding(false); save("onboarded", true); if (tour) startTour(); }} />
+        )}
+        {tourOn && <Tour onClose={() => setTourOn(false)} />}
+        {newsOpen && <WhatsNew entries={news} onClose={() => setNews([])} />}
+        {settingsOpen && <SettingsView settings={settings} setSettings={setSettings} shell={shell} initialTab={settingsTab} nav={NAV} onGuide={startTour} onCommand={(command, title) => openTab({ command, title })} onClose={() => { setSettingsOpen(false); setSettingsTab("look"); }} />}
+      </div>
     </div>
   );
 }
